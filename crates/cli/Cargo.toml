@@ -24,8 +24,14 @@ path = "src/bin/jve.rs"
 javal-env-core = { workspace = true, features = ["ipc"] }
 anyhow.workspace = true
 clap.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+hex.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

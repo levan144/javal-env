@@ -7,6 +7,11 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+    # curve25519-dalek AVX-512 backend bug. Versions 4.0-4.1.3 only use that
+    # backend on nightly with an explicit cfg; release builds use stable.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend is never enabled on stable builds" },
+]
 
 [licenses]
 version = 2

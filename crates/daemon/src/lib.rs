@@ -3,16 +3,21 @@
 
 #![forbid(unsafe_code)]
 
+pub mod installer;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use javal_env_core::ipc::{IpcError, Listener, ServerStream, read_message, write_message};
+use javal_env_core::paths::Paths;
 use javal_env_core::rpc::{
-    Id, PingResult, Request, Response, RpcError, StatusResult, code, method,
+    Id, InstallParams, InstalledResult, PingResult, RemoveParams, Request, Response, RpcError,
+    StatusResult, ToolFilter, code, method,
 };
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
-use tokio::sync::watch;
+use tokio::sync::{Mutex, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
@@ -21,18 +26,22 @@ use tracing::{debug, info, warn};
 pub struct State {
     started: Instant,
     endpoint: String,
-    data_dir: String,
+    paths: Paths,
     shutdown: watch::Sender<bool>,
+    /// Installs and removals run one at a time so two clients cannot race
+    /// on the same version folder.
+    installs: Mutex<()>,
 }
 
 impl State {
-    pub fn new(endpoint: String, data_dir: String) -> Arc<Self> {
+    pub fn new(endpoint: String, paths: Paths) -> Arc<Self> {
         let (shutdown, _) = watch::channel(false);
         Arc::new(Self {
             started: Instant::now(),
             endpoint,
-            data_dir,
+            paths,
             shutdown,
+            installs: Mutex::new(()),
         })
     }
 
@@ -115,7 +124,7 @@ where
             Err(e) => return Err(e),
         };
         let resp = match serde_json::from_value::<Request>(raw) {
-            Ok(req) => dispatch(req, &state),
+            Ok(req) => dispatch(req, &state).await,
             Err(e) => Response::err(None, RpcError::new(code::INVALID_REQUEST, e.to_string())),
         };
         write_message(stream.get_mut(), &resp).await?;
@@ -123,7 +132,7 @@ where
 }
 
 /// Route one request to its handler.
-pub fn dispatch(req: Request, state: &State) -> Response {
+pub async fn dispatch(req: Request, state: &State) -> Response {
     if req.jsonrpc != "2.0" {
         return Response::err(
             Some(req.id),
@@ -140,18 +149,79 @@ pub fn dispatch(req: Request, state: &State) -> Response {
             pid: std::process::id(),
             uptime_secs: state.started.elapsed().as_secs(),
             endpoint: state.endpoint.clone(),
-            data_dir: state.data_dir.clone(),
+            data_dir: state.paths.data_dir().display().to_string(),
         }),
         method::SHUTDOWN => {
             state.request_shutdown();
             Ok(Value::Null)
         }
+        method::VERSIONS_INSTALLED => match params::<ToolFilter>(req.params) {
+            Ok(p) => {
+                let paths = state.paths.clone();
+                blocking(move || installer::installed(&paths, p.tool.as_deref()))
+                    .await
+                    .and_then(|versions| to_value(InstalledResult { versions }))
+            }
+            Err(e) => Err(e),
+        },
+        method::VERSIONS_AVAILABLE => match params::<ToolFilter>(req.params) {
+            Ok(p) => {
+                let paths = state.paths.clone();
+                blocking(move || installer::available(&paths, p.tool.as_deref()))
+                    .await
+                    .and_then(to_value)
+            }
+            Err(e) => Err(e),
+        },
+        method::VERSIONS_INSTALL => match params::<InstallParams>(req.params) {
+            Ok(p) => {
+                let _guard = state.installs.lock().await;
+                let paths = state.paths.clone();
+                blocking(move || installer::install(&paths, &p.tool, p.version.as_deref()))
+                    .await
+                    .and_then(to_value)
+            }
+            Err(e) => Err(e),
+        },
+        method::VERSIONS_REMOVE => match params::<RemoveParams>(req.params) {
+            Ok(p) => {
+                let _guard = state.installs.lock().await;
+                let paths = state.paths.clone();
+                blocking(move || installer::remove(&paths, &p.tool, &p.version))
+                    .await
+                    .map(|()| Value::Null)
+            }
+            Err(e) => Err(e),
+        },
         other => Err(RpcError::new(
             code::METHOD_NOT_FOUND,
             format!("unknown method `{other}`"),
         )),
     };
     respond(req.id, result)
+}
+
+/// Decode params; missing params count as `{}`.
+fn params<T: DeserializeOwned>(raw: Value) -> Result<T, RpcError> {
+    let raw = if raw.is_null() {
+        Value::Object(Default::default())
+    } else {
+        raw
+    };
+    serde_json::from_value(raw).map_err(|e| RpcError::new(code::INVALID_PARAMS, e.to_string()))
+}
+
+/// Run blocking installer work off the async workers.
+async fn blocking<T, F>(f: F) -> Result<T, RpcError>
+where
+    F: FnOnce() -> Result<T, installer::InstallError> + Send + 'static,
+    T: Send + 'static,
+{
+    match tokio::task::spawn_blocking(f).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(RpcError::new(e.code(), e.to_string())),
+        Err(e) => Err(RpcError::new(code::INTERNAL_ERROR, e.to_string())),
+    }
 }
 
 fn to_value<T: serde::Serialize>(v: T) -> Result<Value, RpcError> {

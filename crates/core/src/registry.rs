@@ -1,0 +1,459 @@
+//! The version registry: a signed index of downloadable tool versions.
+//!
+//! The registry is two static files under a base URL:
+//!
+//! - `index.json`: the [`Index`], listing tools, versions and one archive per
+//!   platform with its SHA-256 and size.
+//! - `index.json.sig`: a [`SignatureFile`] with Ed25519 signatures over the
+//!   exact bytes of `index.json`.
+//!
+//! A client accepts an index only if a trusted key signed it, it has not
+//! expired, and its `serial` is not lower than the last one it accepted.
+//! That blocks tampering, stale mirrors and rollback to an older index that
+//! still lists vulnerable versions.
+
+use std::collections::BTreeMap;
+
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+use crate::version::{Version, VersionRequest};
+
+/// Where the official registry will be served from.
+pub const DEFAULT_REGISTRY_URL: &str = "https://env.javal.ge/registry/v1/";
+
+/// Public keys (hex) of the official registry. Empty until the signing key
+/// is created; until then only keys from `config.toml` or
+/// `JAVAL_ENV_TRUSTED_KEYS` are trusted.
+pub const OFFICIAL_KEYS: &[&str] = &[];
+
+/// File names under the registry base URL.
+pub const INDEX_FILE: &str = "index.json";
+pub const SIGNATURE_FILE: &str = "index.json.sig";
+
+/// Index schema understood by this build.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Largest archive the registry may list (2 GiB).
+pub const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+#[derive(Debug, Error)]
+pub enum RegistryError {
+    #[error("no trusted registry keys are configured")]
+    NoTrustedKeys,
+    #[error("invalid public key `{0}`")]
+    BadKey(String),
+    #[error("index signature is missing or not made by a trusted key")]
+    BadSignature,
+    #[error("invalid signature file: {0}")]
+    BadSignatureFile(serde_json::Error),
+    #[error("invalid index: {0}")]
+    BadIndex(String),
+    #[error("index schema {0} is not supported; update Javal Env")]
+    UnsupportedSchema(u32),
+    #[error("index expired (expires {expires}, now {now})")]
+    Expired { expires: u64, now: u64 },
+    #[error("index serial {got} is older than the last accepted serial {min}")]
+    Rollback { got: u64, min: u64 },
+}
+
+/// The registry index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Index {
+    pub schema: u32,
+    /// Increases with every published index.
+    pub serial: u64,
+    /// Unix time (seconds) after which the index must not be used.
+    pub expires: u64,
+    #[serde(default)]
+    pub tools: BTreeMap<String, ToolEntry>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolEntry {
+    #[serde(default)]
+    pub versions: Vec<VersionEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VersionEntry {
+    pub version: String,
+    /// Platform key (see [`current_platform`]) to archive.
+    pub platforms: BTreeMap<String, Artifact>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Artifact {
+    /// `https://` URL, or a path relative to the registry base URL.
+    pub url: String,
+    /// Lowercase hex SHA-256 of the archive.
+    pub sha256: String,
+    /// Archive size in bytes.
+    pub size: u64,
+    #[serde(default)]
+    pub format: ArchiveFormat,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArchiveFormat {
+    #[default]
+    Zip,
+}
+
+/// Detached signatures over `index.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignatureFile {
+    pub signatures: Vec<SignatureEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignatureEntry {
+    /// [`key_id`] of the signing key.
+    pub key_id: String,
+    /// Hex Ed25519 signature.
+    pub signature: String,
+}
+
+/// Platform key for this build, e.g. `windows-x86_64`.
+pub fn current_platform() -> String {
+    format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// Short identifier of a public key: first 8 bytes of its SHA-256, hex.
+pub fn key_id(key: &VerifyingKey) -> String {
+    hex::encode(&Sha256::digest(key.as_bytes())[..8])
+}
+
+/// Parse a hex Ed25519 public key.
+pub fn parse_public_key(hex_key: &str) -> Result<VerifyingKey, RegistryError> {
+    let bytes: [u8; 32] = hex::decode(hex_key.trim())
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| RegistryError::BadKey(hex_key.to_owned()))?;
+    VerifyingKey::from_bytes(&bytes).map_err(|_| RegistryError::BadKey(hex_key.to_owned()))
+}
+
+/// Sign `index_bytes` with `key`, adding to any signatures already present.
+pub fn sign(
+    index_bytes: &[u8],
+    key: &SigningKey,
+    existing: Option<SignatureFile>,
+) -> SignatureFile {
+    let mut file = existing.unwrap_or_default();
+    let id = key_id(&key.verifying_key());
+    file.signatures.retain(|s| s.key_id != id);
+    file.signatures.push(SignatureEntry {
+        key_id: id,
+        signature: hex::encode(key.sign(index_bytes).to_bytes()),
+    });
+    file
+}
+
+/// Check signatures, schema, expiry and serial, then parse and validate the index.
+pub fn verify_index(
+    index_bytes: &[u8],
+    signature_bytes: &[u8],
+    trusted_keys: &[String],
+    now: u64,
+    min_serial: u64,
+) -> Result<Index, RegistryError> {
+    if trusted_keys.is_empty() {
+        return Err(RegistryError::NoTrustedKeys);
+    }
+    let keys = trusted_keys
+        .iter()
+        .map(|k| parse_public_key(k))
+        .collect::<Result<Vec<_>, _>>()?;
+    let sigs: SignatureFile =
+        serde_json::from_slice(signature_bytes).map_err(RegistryError::BadSignatureFile)?;
+
+    let signed = sigs.signatures.iter().any(|entry| {
+        let Some(key) = keys.iter().find(|k| key_id(k) == entry.key_id) else {
+            return false;
+        };
+        let Some(sig) = hex::decode(&entry.signature)
+            .ok()
+            .and_then(|b| <[u8; 64]>::try_from(b).ok())
+        else {
+            return false;
+        };
+        key.verify(index_bytes, &Signature::from_bytes(&sig))
+            .is_ok()
+    });
+    if !signed {
+        return Err(RegistryError::BadSignature);
+    }
+
+    // Read the schema first so a newer format gives a clear message.
+    #[derive(Deserialize)]
+    struct Head {
+        schema: u32,
+    }
+    let head: Head =
+        serde_json::from_slice(index_bytes).map_err(|e| RegistryError::BadIndex(e.to_string()))?;
+    if head.schema != SCHEMA_VERSION {
+        return Err(RegistryError::UnsupportedSchema(head.schema));
+    }
+    let index: Index =
+        serde_json::from_slice(index_bytes).map_err(|e| RegistryError::BadIndex(e.to_string()))?;
+    if index.expires <= now {
+        return Err(RegistryError::Expired {
+            expires: index.expires,
+            now,
+        });
+    }
+    if index.serial < min_serial {
+        return Err(RegistryError::Rollback {
+            got: index.serial,
+            min: min_serial,
+        });
+    }
+    index.validate()?;
+    Ok(index)
+}
+
+impl Index {
+    fn validate(&self) -> Result<(), RegistryError> {
+        let bad = |msg: String| Err(RegistryError::BadIndex(msg));
+        for (tool, entry) in &self.tools {
+            if !is_valid_name(tool) {
+                return bad(format!("invalid tool name `{tool}`"));
+            }
+            for v in &entry.versions {
+                if Version::parse(&v.version).is_none() || !is_valid_name(&v.version) {
+                    return bad(format!("invalid version `{}` for {tool}", v.version));
+                }
+                for (platform, a) in &v.platforms {
+                    let what = format!("{tool} {} ({platform})", v.version);
+                    if a.sha256.len() != 64
+                        || !a
+                            .sha256
+                            .bytes()
+                            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                    {
+                        return bad(format!("{what}: sha256 must be 64 lowercase hex chars"));
+                    }
+                    if a.size == 0 || a.size > MAX_ARCHIVE_BYTES {
+                        return bad(format!("{what}: size {} out of range", a.size));
+                    }
+                    let relative = !a.url.contains("://");
+                    if relative && (a.url.starts_with('/') || a.url.split('/').any(|p| p == "..")) {
+                        return bad(format!("{what}: relative url must stay under the registry"));
+                    }
+                    if !relative && !a.url.starts_with("https://") {
+                        return bad(format!("{what}: url must use https"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Versions of `tool` available for `platform`, highest first.
+    pub fn versions(&self, tool: &str, platform: &str) -> Vec<String> {
+        let mut out: Vec<Version> = self
+            .tools
+            .get(tool)
+            .map(|t| {
+                t.versions
+                    .iter()
+                    .filter(|v| v.platforms.contains_key(platform))
+                    .filter_map(|v| Version::parse(&v.version))
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort();
+        out.reverse();
+        out.into_iter().map(|v| v.to_string()).collect()
+    }
+
+    /// The highest version of `tool` matching `request` for `platform`.
+    pub fn find(
+        &self,
+        tool: &str,
+        request: &VersionRequest,
+        platform: &str,
+    ) -> Option<(&VersionEntry, &Artifact)> {
+        self.tools
+            .get(tool)?
+            .versions
+            .iter()
+            .filter_map(|v| {
+                let parsed = Version::parse(&v.version)?;
+                let artifact = v.platforms.get(platform)?;
+                request.matches(&parsed).then_some((parsed, v, artifact))
+            })
+            .max_by(|a, b| a.0.cmp(&b.0))
+            .map(|(_, v, a)| (v, a))
+    }
+}
+
+/// Names used as folder names: letters, digits, `.`, `-`, `_`, no leading dot.
+pub fn is_valid_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && !s.starts_with('.')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PLATFORM: &str = "windows-x86_64";
+
+    fn key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    fn sample_index(serial: u64, expires: u64) -> Vec<u8> {
+        let sha = "a".repeat(64);
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema": 1,
+            "serial": serial,
+            "expires": expires,
+            "tools": {
+                "php": { "versions": [
+                    { "version": "8.3.14", "platforms": { PLATFORM: { "url": "php/php-8.3.14.zip", "sha256": sha, "size": 10 } } },
+                    { "version": "8.3.9", "platforms": { PLATFORM: { "url": "https://example.test/php-8.3.9.zip", "sha256": sha, "size": 10 } } },
+                    { "version": "8.4.1", "platforms": { "linux-x86_64": { "url": "php-8.4.1.zip", "sha256": sha, "size": 10 } } }
+                ]}
+            }
+        }))
+        .expect("json")
+    }
+
+    fn trusted(k: &SigningKey) -> Vec<String> {
+        vec![hex::encode(k.verifying_key().as_bytes())]
+    }
+
+    fn sig_bytes(index: &[u8], k: &SigningKey) -> Vec<u8> {
+        serde_json::to_vec(&sign(index, k, None)).expect("json")
+    }
+
+    #[test]
+    fn accepts_valid_signed_index() {
+        let k = key(1);
+        let idx = sample_index(5, 2_000);
+        let index = verify_index(&idx, &sig_bytes(&idx, &k), &trusted(&k), 1_000, 5).expect("ok");
+        assert_eq!(index.serial, 5);
+        assert_eq!(index.versions("php", PLATFORM), vec!["8.3.14", "8.3.9"]);
+        let req = VersionRequest::parse("8.3").expect("req");
+        let (v, a) = index.find("php", &req, PLATFORM).expect("found");
+        assert_eq!(v.version, "8.3.14");
+        assert_eq!(a.format, ArchiveFormat::Zip);
+        let req = VersionRequest::parse("8.4").expect("req");
+        assert!(
+            index.find("php", &req, PLATFORM).is_none(),
+            "8.4 has no windows build"
+        );
+    }
+
+    #[test]
+    fn rejects_untrusted_or_tampered() {
+        let k = key(1);
+        let other = key(2);
+        let idx = sample_index(5, 2_000);
+        let sig = sig_bytes(&idx, &other);
+        assert!(matches!(
+            verify_index(&idx, &sig, &trusted(&k), 1_000, 0),
+            Err(RegistryError::BadSignature)
+        ));
+
+        let sig = sig_bytes(&idx, &k);
+        let mut tampered = idx.clone();
+        let pos = tampered
+            .iter()
+            .position(|b| *b == b'5')
+            .expect("serial digit");
+        tampered[pos] = b'9';
+        assert!(matches!(
+            verify_index(&tampered, &sig, &trusted(&k), 1_000, 0),
+            Err(RegistryError::BadSignature)
+        ));
+        assert!(matches!(
+            verify_index(&idx, &sig, &[], 1_000, 0),
+            Err(RegistryError::NoTrustedKeys)
+        ));
+    }
+
+    #[test]
+    fn any_trusted_signature_is_enough() {
+        let (k1, k2) = (key(1), key(2));
+        let idx = sample_index(1, 2_000);
+        let both = sign(&idx, &k2, Some(sign(&idx, &k1, None)));
+        assert_eq!(both.signatures.len(), 2);
+        let bytes = serde_json::to_vec(&both).expect("json");
+        verify_index(&idx, &bytes, &trusted(&k2), 1_000, 0).expect("k2 trusted");
+    }
+
+    #[test]
+    fn rejects_expired_and_rollback() {
+        let k = key(1);
+        let idx = sample_index(5, 2_000);
+        let sig = sig_bytes(&idx, &k);
+        assert!(matches!(
+            verify_index(&idx, &sig, &trusted(&k), 2_000, 0),
+            Err(RegistryError::Expired { .. })
+        ));
+        assert!(matches!(
+            verify_index(&idx, &sig, &trusted(&k), 1_000, 6),
+            Err(RegistryError::Rollback { got: 5, min: 6 })
+        ));
+    }
+
+    #[test]
+    fn rejects_unsafe_entries() {
+        let k = key(1);
+        let sha = "b".repeat(64);
+        for (url, size, sha) in [
+            ("http://example.test/a.zip", 10, sha.as_str()),
+            ("../../evil.zip", 10, sha.as_str()),
+            ("/abs.zip", 10, sha.as_str()),
+            ("a.zip", 0, sha.as_str()),
+            ("a.zip", 10, "ABC"),
+        ] {
+            let idx = serde_json::to_vec(&serde_json::json!({
+                "schema": 1, "serial": 1, "expires": 2_000,
+                "tools": { "php": { "versions": [
+                    { "version": "8.3.1", "platforms": { PLATFORM: { "url": url, "sha256": sha, "size": size } } }
+                ]}}
+            }))
+            .expect("json");
+            let res = verify_index(&idx, &sig_bytes(&idx, &k), &trusted(&k), 1_000, 0);
+            assert!(
+                matches!(res, Err(RegistryError::BadIndex(_))),
+                "{url} {size} {sha}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_newer_schema_clearly() {
+        let k = key(1);
+        let idx = br#"{"schema":2,"serial":1,"expires":2000,"future":true}"#;
+        assert!(matches!(
+            verify_index(idx, &sig_bytes(idx, &k), &trusted(&k), 1_000, 0),
+            Err(RegistryError::UnsupportedSchema(2))
+        ));
+    }
+
+    #[test]
+    fn name_rules() {
+        assert!(is_valid_name("8.3.14"));
+        assert!(is_valid_name("php"));
+        for bad in ["", "..", ".hidden", "a/b", "a\\b", "x y"] {
+            assert!(!is_valid_name(bad), "{bad}");
+        }
+    }
+}

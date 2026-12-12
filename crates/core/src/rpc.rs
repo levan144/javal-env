@@ -14,6 +14,17 @@ pub mod method {
     pub const STATUS: &str = "daemon.status";
     /// Ask the daemon to exit gracefully. Result: `null`.
     pub const SHUTDOWN: &str = "daemon.shutdown";
+    /// Installed tool versions. Params: [`super::ToolFilter`].
+    /// Result: [`super::InstalledResult`].
+    pub const VERSIONS_INSTALLED: &str = "versions.installed";
+    /// Versions offered by the signed registry for this platform.
+    /// Params: [`super::ToolFilter`]. Result: [`super::AvailableResult`].
+    pub const VERSIONS_AVAILABLE: &str = "versions.available";
+    /// Download, verify and unpack a version. Params: [`super::InstallParams`].
+    /// Result: [`super::InstallResult`].
+    pub const VERSIONS_INSTALL: &str = "versions.install";
+    /// Delete an installed version. Params: [`super::RemoveParams`]. Result: `null`.
+    pub const VERSIONS_REMOVE: &str = "versions.remove";
 }
 
 /// Standard and application error codes.
@@ -23,6 +34,12 @@ pub mod code {
     pub const METHOD_NOT_FOUND: i64 = -32601;
     pub const INVALID_PARAMS: i64 = -32602;
     pub const INTERNAL_ERROR: i64 = -32603;
+    /// The registry index could not be fetched or failed verification.
+    pub const REGISTRY: i64 = -32001;
+    /// The requested tool or version does not exist.
+    pub const NOT_FOUND: i64 = -32002;
+    /// Download, verification or unpacking failed.
+    pub const INSTALL_FAILED: i64 = -32003;
 }
 
 /// Request id. Notifications (no id) are not used by Javal Env.
@@ -131,6 +148,63 @@ pub struct StatusResult {
     pub uptime_secs: u64,
     pub endpoint: String,
     pub data_dir: String,
+}
+
+/// Optional tool filter, e.g. `{"tool": "php"}`; omit for every tool.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolFilter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledVersion {
+    pub tool: String,
+    pub version: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledResult {
+    pub versions: Vec<InstalledVersion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AvailableTool {
+    pub tool: String,
+    /// Highest first.
+    pub versions: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AvailableResult {
+    pub platform: String,
+    pub registry: String,
+    pub serial: u64,
+    pub tools: Vec<AvailableTool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallParams {
+    pub tool: String,
+    /// Version or prefix (`8`, `8.3`, `8.3.14`); omit for the latest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallResult {
+    #[serde(flatten)]
+    pub installed: InstalledVersion,
+    /// `false` when that exact version was already installed.
+    pub downloaded: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveParams {
+    pub tool: String,
+    /// Exact installed version.
+    pub version: String,
 }
 
 #[cfg(test)]

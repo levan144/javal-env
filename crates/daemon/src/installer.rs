@@ -1,0 +1,606 @@
+//! Version installs: fetch the signed registry index, download an archive,
+//! verify it and unpack it into `versions/<tool>/<version>/`.
+//!
+//! Everything here is blocking I/O; the daemon runs it on the blocking pool.
+//!
+//! Safety rules:
+//! - The index is used only after [`verify_index`] accepts its signature,
+//!   expiry and serial. The highest accepted serial is stored so an attacker
+//!   cannot serve an older, still-signed index later.
+//! - An archive is unpacked only after its size and SHA-256 match the index.
+//! - Zip entries must stay inside the target folder; links are refused.
+//! - Work happens in a staging folder that is renamed into place at the end,
+//!   so a failed or interrupted install never leaves a half-written version.
+
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use javal_env_core::config::Config;
+use javal_env_core::paths::Paths;
+use javal_env_core::registry::{
+    ArchiveFormat, Artifact, INDEX_FILE, Index, SIGNATURE_FILE, current_platform, is_valid_name,
+    verify_index,
+};
+use javal_env_core::rpc::{AvailableResult, AvailableTool, InstallResult, InstalledVersion, code};
+use javal_env_core::version::{Version, VersionRequest, installed_versions};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use tracing::info;
+
+/// Largest index or signature file we accept.
+const MAX_INDEX_BYTES: u64 = 16 * 1024 * 1024;
+/// Cap on the unpacked size of one archive (zip bomb guard).
+const MAX_UNPACKED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+/// Written into every installed version folder.
+pub const INSTALL_RECORD: &str = ".javal-env-install.json";
+
+#[derive(Debug, Error)]
+pub enum InstallError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    Registry(String),
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl InstallError {
+    /// JSON-RPC error code for this failure.
+    pub fn code(&self) -> i64 {
+        match self {
+            Self::Invalid(_) => code::INVALID_PARAMS,
+            Self::NotFound(_) => code::NOT_FOUND,
+            Self::Registry(_) => code::REGISTRY,
+            Self::Failed(_) => code::INSTALL_FAILED,
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, InstallError>;
+
+fn io_err(what: impl std::fmt::Display) -> impl FnOnce(io::Error) -> InstallError {
+    move |e| InstallError::Failed(format!("{what}: {e}"))
+}
+
+/// What we remember about the registry between runs.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct RegistryState {
+    /// Highest index serial accepted so far, per registry URL.
+    #[serde(default)]
+    serials: std::collections::BTreeMap<String, u64>,
+}
+
+/// Saved next to each installed version.
+#[derive(Debug, Serialize, Deserialize)]
+struct InstallRecord {
+    tool: String,
+    version: String,
+    url: String,
+    sha256: String,
+    installed_at: u64,
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
+fn load_config(paths: &Paths) -> Result<Config> {
+    Config::load(&paths.config_file()).map_err(|e| InstallError::Invalid(e.to_string()))
+}
+
+fn check_tool(tool: &str) -> Result<()> {
+    if is_valid_name(tool) {
+        Ok(())
+    } else {
+        Err(InstallError::Invalid(format!("invalid tool name `{tool}`")))
+    }
+}
+
+/// Fetch and verify the registry index named by the config.
+pub fn load_index(paths: &Paths) -> Result<(Index, String)> {
+    let config = load_config(paths)?;
+    let base = config.registry_url();
+    let keys = config.trusted_keys();
+    let state_file = paths.data_dir().join("registry").join("state.json");
+    let mut state: RegistryState = match fs::read(&state_file) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Err(_) => RegistryState::default(),
+    };
+    let min_serial = state.serials.get(&base).copied().unwrap_or(0);
+
+    let index_bytes = fetch_bytes(&format!("{base}{INDEX_FILE}"), MAX_INDEX_BYTES)?;
+    let sig_bytes = fetch_bytes(&format!("{base}{SIGNATURE_FILE}"), MAX_INDEX_BYTES)?;
+    let index = verify_index(&index_bytes, &sig_bytes, &keys, now_secs(), min_serial)
+        .map_err(|e| InstallError::Registry(format!("registry {base}: {e}")))?;
+
+    if index.serial > min_serial {
+        state.serials.insert(base.clone(), index.serial);
+        let dir = state_file.parent().unwrap_or(paths.data_dir());
+        fs::create_dir_all(dir).map_err(io_err(format!("creating {}", dir.display())))?;
+        let text = serde_json::to_vec_pretty(&state)
+            .map_err(|e| InstallError::Failed(format!("encoding registry state: {e}")))?;
+        write_atomic(&state_file, &text)?;
+    }
+    Ok((index, base))
+}
+
+/// Versions the registry offers for this platform.
+pub fn available(paths: &Paths, tool: Option<&str>) -> Result<AvailableResult> {
+    if let Some(t) = tool {
+        check_tool(t)?;
+    }
+    let (index, base) = load_index(paths)?;
+    let platform = current_platform();
+    let tools = index
+        .tools
+        .keys()
+        .filter(|t| tool.is_none_or(|want| want == t.as_str()))
+        .map(|t| AvailableTool {
+            tool: t.clone(),
+            versions: index.versions(t, &platform),
+        })
+        .filter(|t| !t.versions.is_empty())
+        .collect();
+    Ok(AvailableResult {
+        platform,
+        registry: base,
+        serial: index.serial,
+        tools,
+    })
+}
+
+/// Installed versions, sorted by tool then highest version first.
+pub fn installed(paths: &Paths, tool: Option<&str>) -> Result<Vec<InstalledVersion>> {
+    let root = paths.versions_dir();
+    let tools: Vec<String> = match tool {
+        Some(t) => {
+            check_tool(t)?;
+            vec![t.to_owned()]
+        }
+        None => match fs::read_dir(&root) {
+            Ok(entries) => {
+                let mut names: Vec<String> = entries
+                    .filter_map(|e| e.ok())
+                    .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                    .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+                    .filter(|n| is_valid_name(n))
+                    .collect();
+                names.sort();
+                names
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(io_err(format!("reading {}", root.display()))(e)),
+        },
+    };
+    let mut out = Vec::new();
+    for t in tools {
+        let mut versions: Vec<Version> = installed_versions(&root, &t)
+            .map_err(io_err(format!("reading {}", root.join(&t).display())))?
+            .iter()
+            .filter(|v| is_valid_name(v))
+            .filter_map(|v| Version::parse(v))
+            .collect();
+        versions.sort();
+        for v in versions.into_iter().rev() {
+            let version = v.to_string();
+            out.push(InstalledVersion {
+                path: root.join(&t).join(&version).display().to_string(),
+                tool: t.clone(),
+                version,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Install the best registry match for `tool` and `request`.
+pub fn install(paths: &Paths, tool: &str, request: Option<&str>) -> Result<InstallResult> {
+    check_tool(tool)?;
+    let req_text = request.unwrap_or("latest");
+    let req = VersionRequest::parse(req_text)
+        .ok_or_else(|| InstallError::Invalid(format!("invalid version `{req_text}`")))?;
+    let (index, base) = load_index(paths)?;
+    let platform = current_platform();
+    let (entry, artifact) = index.find(tool, &req, &platform).ok_or_else(|| {
+        InstallError::NotFound(format!(
+            "no {tool} {req_text} for {platform} in the registry"
+        ))
+    })?;
+    let version = entry.version.clone();
+    let target = paths.versions_dir().join(tool).join(&version);
+    let installed = InstalledVersion {
+        tool: tool.to_owned(),
+        version: version.clone(),
+        path: target.display().to_string(),
+    };
+    if target.is_dir() {
+        return Ok(InstallResult {
+            installed,
+            downloaded: false,
+        });
+    }
+
+    let url = artifact_url(&base, artifact);
+    info!(%tool, %version, %url, "installing");
+    let tmp_root = paths.data_dir().join("tmp");
+    fs::create_dir_all(&tmp_root).map_err(io_err(format!("creating {}", tmp_root.display())))?;
+    let staging = tempfile::Builder::new()
+        .prefix("install-")
+        .tempdir_in(&tmp_root)
+        .map_err(io_err(format!(
+            "creating a folder in {}",
+            tmp_root.display()
+        )))?;
+
+    let archive = staging.path().join("archive");
+    download_verified(&url, artifact, &archive)?;
+    let unpacked = staging.path().join("unpacked");
+    match artifact.format {
+        ArchiveFormat::Zip => extract_zip(&archive, &unpacked)?,
+    }
+    let record = InstallRecord {
+        tool: tool.to_owned(),
+        version: version.clone(),
+        url,
+        sha256: artifact.sha256.clone(),
+        installed_at: now_secs(),
+    };
+    let text = serde_json::to_vec_pretty(&record)
+        .map_err(|e| InstallError::Failed(format!("encoding install record: {e}")))?;
+    fs::write(unpacked.join(INSTALL_RECORD), text)
+        .map_err(io_err(format!("writing {INSTALL_RECORD}")))?;
+
+    let parent = paths.versions_dir().join(tool);
+    fs::create_dir_all(&parent).map_err(io_err(format!("creating {}", parent.display())))?;
+    fs::rename(&unpacked, &target).map_err(io_err(format!(
+        "moving {} into {}",
+        unpacked.display(),
+        target.display()
+    )))?;
+    info!(%tool, %version, path = %target.display(), "installed");
+    Ok(InstallResult {
+        installed,
+        downloaded: true,
+    })
+}
+
+/// Delete an installed version.
+pub fn remove(paths: &Paths, tool: &str, version: &str) -> Result<()> {
+    check_tool(tool)?;
+    if !is_valid_name(version) {
+        return Err(InstallError::Invalid(format!(
+            "invalid version `{version}`"
+        )));
+    }
+    let target = paths.versions_dir().join(tool).join(version);
+    if !target.is_dir() {
+        return Err(InstallError::NotFound(format!(
+            "{tool} {version} is not installed"
+        )));
+    }
+    // Move aside first so the version disappears at once, then delete.
+    let tmp_root = paths.data_dir().join("tmp");
+    fs::create_dir_all(&tmp_root).map_err(io_err(format!("creating {}", tmp_root.display())))?;
+    let trash = tmp_root.join(format!(
+        "remove-{tool}-{version}-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default()
+    ));
+    fs::rename(&target, &trash).map_err(io_err(format!(
+        "removing {} (is it in use?)",
+        target.display()
+    )))?;
+    fs::remove_dir_all(&trash).map_err(io_err(format!("deleting {}", trash.display())))?;
+    info!(%tool, %version, "removed");
+    Ok(())
+}
+
+fn artifact_url(base: &str, artifact: &Artifact) -> String {
+    if artifact.url.contains("://") {
+        artifact.url.clone()
+    } else {
+        format!("{base}{}", artifact.url)
+    }
+}
+
+/// `file://` URLs map to local paths (mirrors and tests); everything else goes
+/// over HTTPS.
+fn open_url(url: &str, limit: u64) -> Result<Box<dyn Read>> {
+    if let Some(path) = file_url_path(url) {
+        let file = File::open(&path).map_err(io_err(format!("opening {}", path.display())))?;
+        return Ok(Box::new(file.take(limit)));
+    }
+    if !url.starts_with("https://") {
+        return Err(InstallError::Invalid(format!(
+            "refusing `{url}`: only https:// and file:// are allowed"
+        )));
+    }
+    let resp = agent()
+        .get(url)
+        .call()
+        .map_err(|e| InstallError::Failed(format!("downloading {url}: {e}")))?;
+    Ok(Box::new(
+        resp.into_body().into_with_config().limit(limit).reader(),
+    ))
+}
+
+fn agent() -> ureq::Agent {
+    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+    ureq::Agent::config_builder()
+        .tls_config(
+            TlsConfig::builder()
+                .provider(TlsProvider::NativeTls)
+                .root_certs(RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .user_agent(format!("javal-env/{}", javal_env_core::VERSION))
+        .build()
+        .into()
+}
+
+fn file_url_path(url: &str) -> Option<PathBuf> {
+    let rest = url.strip_prefix("file://")?;
+    // `file:///C:/x` on Windows becomes `C:/x`.
+    let bytes = rest.as_bytes();
+    if bytes.len() > 2 && bytes[0] == b'/' && bytes[2] == b':' && bytes[1].is_ascii_alphabetic() {
+        return Some(PathBuf::from(&rest[1..]));
+    }
+    Some(PathBuf::from(rest))
+}
+
+fn fetch_bytes(url: &str, limit: u64) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut reader = open_url(url, limit + 1).map_err(|e| match e {
+        InstallError::Failed(msg) => InstallError::Registry(msg),
+        other => other,
+    })?;
+    reader
+        .read_to_end(&mut out)
+        .map_err(|e| InstallError::Registry(format!("reading {url}: {e}")))?;
+    if out.len() as u64 > limit {
+        return Err(InstallError::Registry(format!(
+            "{url} is larger than {limit} bytes"
+        )));
+    }
+    Ok(out)
+}
+
+/// Stream `url` into `dest`, checking size and SHA-256 against the index.
+fn download_verified(url: &str, artifact: &Artifact, dest: &Path) -> Result<()> {
+    let mut reader = open_url(url, artifact.size + 1)?;
+    let mut file = File::create(dest).map_err(io_err(format!("creating {}", dest.display())))?;
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| InstallError::Failed(format!("downloading {url}: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > artifact.size {
+            return Err(InstallError::Failed(format!(
+                "{url} is larger than the {} bytes the registry lists",
+                artifact.size
+            )));
+        }
+        hasher.update(&buf[..n]);
+        file.write_all(&buf[..n])
+            .map_err(io_err(format!("writing {}", dest.display())))?;
+    }
+    file.sync_all()
+        .map_err(io_err(format!("writing {}", dest.display())))?;
+    if total != artifact.size {
+        return Err(InstallError::Failed(format!(
+            "{url}: got {total} bytes, registry lists {}",
+            artifact.size
+        )));
+    }
+    let got = hex::encode(hasher.finalize());
+    if got != artifact.sha256 {
+        return Err(InstallError::Failed(format!(
+            "{url}: SHA-256 mismatch (got {got}, registry lists {})",
+            artifact.sha256
+        )));
+    }
+    Ok(())
+}
+
+/// Unpack `archive` into `dest`. If every entry sits under one top folder,
+/// that folder is stripped so `php-8.3.14-win/php.exe` lands at `dest/php.exe`.
+pub fn extract_zip(archive: &Path, dest: &Path) -> Result<()> {
+    let file = File::open(archive).map_err(io_err(format!("opening {}", archive.display())))?;
+    let mut zip = zip::ZipArchive::new(file)
+        .map_err(|e| InstallError::Failed(format!("reading {}: {e}", archive.display())))?;
+    let zip_err = |e: zip::result::ZipError| {
+        InstallError::Failed(format!("reading {}: {e}", archive.display()))
+    };
+
+    // Collect safe relative paths first.
+    let mut names = Vec::with_capacity(zip.len());
+    for i in 0..zip.len() {
+        let entry = zip.by_index(i).map_err(zip_err)?;
+        let shown = entry
+            .name()
+            .map(|n| n.into_owned())
+            .unwrap_or_else(|_| format!("#{i}"));
+        if entry.is_symlink() {
+            return Err(InstallError::Failed(format!(
+                "archive entry `{}` is a link; links are not allowed",
+                shown
+            )));
+        }
+        let Some(path) = entry.enclosed_name() else {
+            return Err(InstallError::Failed(format!(
+                "archive entry `{}` escapes the install folder",
+                shown
+            )));
+        };
+        if path
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+        {
+            return Err(InstallError::Failed(format!(
+                "archive entry `{}` has an unsafe path",
+                shown
+            )));
+        }
+        names.push((path, entry.is_dir()));
+    }
+    let strip = common_root(&names);
+
+    fs::create_dir_all(dest).map_err(io_err(format!("creating {}", dest.display())))?;
+    let mut unpacked: u64 = 0;
+    for (i, (path, is_dir)) in names.iter().enumerate() {
+        let rel = match &strip {
+            Some(root) => path.strip_prefix(root).unwrap_or(path),
+            None => path.as_path(),
+        };
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let out = dest.join(rel);
+        if *is_dir {
+            fs::create_dir_all(&out).map_err(io_err(format!("creating {}", out.display())))?;
+            continue;
+        }
+        if let Some(parent) = out.parent() {
+            fs::create_dir_all(parent).map_err(io_err(format!("creating {}", parent.display())))?;
+        }
+        let mut entry = zip.by_index(i).map_err(zip_err)?;
+        let mut target =
+            File::create(&out).map_err(io_err(format!("creating {}", out.display())))?;
+        let room = MAX_UNPACKED_BYTES.saturating_sub(unpacked);
+        let copied = io::copy(&mut (&mut entry).take(room + 1), &mut target)
+            .map_err(io_err(format!("unpacking {}", out.display())))?;
+        unpacked += copied;
+        if unpacked > MAX_UNPACKED_BYTES {
+            return Err(InstallError::Failed(format!(
+                "{} unpacks to more than {MAX_UNPACKED_BYTES} bytes",
+                archive.display()
+            )));
+        }
+        #[cfg(unix)]
+        if let Some(mode) = entry.unix_mode() {
+            use std::os::unix::fs::PermissionsExt;
+            // Keep the executable bits, drop setuid/setgid/sticky and
+            // group/world write.
+            let mode = mode & 0o755;
+            fs::set_permissions(&out, fs::Permissions::from_mode(mode | 0o600))
+                .map_err(io_err(format!("setting permissions on {}", out.display())))?;
+        }
+    }
+    Ok(())
+}
+
+/// The single top-level folder shared by every entry, if there is one.
+fn common_root(names: &[(PathBuf, bool)]) -> Option<PathBuf> {
+    let mut root: Option<&std::ffi::OsStr> = None;
+    for (path, is_dir) in names {
+        let mut comps = path.components();
+        let first = comps.next()?.as_os_str();
+        // A file at top level means there is no wrapping folder.
+        if comps.next().is_none() && !is_dir {
+            return None;
+        }
+        match root {
+            None => root = Some(first),
+            Some(r) if r == first => {}
+            Some(_) => return None,
+        }
+    }
+    root.map(PathBuf::from)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, bytes).map_err(io_err(format!("writing {}", tmp.display())))?;
+    fs::rename(&tmp, path).map_err(io_err(format!("writing {}", path.display())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn zip_with(entries: &[(&str, &[u8])]) -> tempfile::NamedTempFile {
+        let file = tempfile::NamedTempFile::new().expect("tmp");
+        let mut w = zip::ZipWriter::new(file.reopen().expect("reopen"));
+        for (name, data) in entries {
+            if name.ends_with('/') {
+                w.add_directory(*name, zip::write::SimpleFileOptions::default())
+                    .expect("dir");
+            } else {
+                w.start_file(*name, zip::write::SimpleFileOptions::default())
+                    .expect("start");
+                w.write_all(data).expect("write");
+            }
+        }
+        w.finish().expect("finish");
+        file
+    }
+
+    #[test]
+    fn strips_single_root_folder() {
+        let z = zip_with(&[
+            ("php-8.3/", b""),
+            ("php-8.3/php.exe", b"bin"),
+            ("php-8.3/ext/a.dll", b"ext"),
+        ]);
+        let out = tempfile::tempdir().expect("tmp");
+        extract_zip(z.path(), out.path()).expect("extract");
+        assert_eq!(fs::read(out.path().join("php.exe")).expect("read"), b"bin");
+        assert!(out.path().join("ext/a.dll").is_file());
+    }
+
+    #[test]
+    fn keeps_layout_without_single_root() {
+        let z = zip_with(&[("php.exe", b"bin"), ("ext/a.dll", b"ext")]);
+        let out = tempfile::tempdir().expect("tmp");
+        extract_zip(z.path(), out.path()).expect("extract");
+        assert!(out.path().join("php.exe").is_file());
+        assert!(out.path().join("ext/a.dll").is_file());
+    }
+
+    #[test]
+    fn refuses_path_traversal() {
+        let z = zip_with(&[("../evil.txt", b"x")]);
+        let out = tempfile::tempdir().expect("tmp");
+        let err = extract_zip(z.path(), &out.path().join("v")).expect_err("must fail");
+        assert!(err.to_string().contains("escapes"), "{err}");
+        assert!(!out.path().join("evil.txt").exists());
+    }
+
+    #[test]
+    fn file_urls() {
+        assert_eq!(
+            file_url_path("file:///tmp/reg/index.json"),
+            Some(PathBuf::from("/tmp/reg/index.json"))
+        );
+        assert_eq!(
+            file_url_path("file:///C:/reg/index.json"),
+            Some(PathBuf::from("C:/reg/index.json"))
+        );
+        assert_eq!(file_url_path("https://x"), None);
+    }
+
+    #[test]
+    fn plain_http_is_refused() {
+        let err = open_url("http://example.test/a.zip", 10)
+            .err()
+            .expect("refused");
+        assert_eq!(err.code(), code::INVALID_PARAMS);
+    }
+}

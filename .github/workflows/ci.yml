@@ -54,14 +54,14 @@ jobs:
         run: ls -la target/release | grep -E 'javal-env|jve' || true
 
   msrv:
-    name: MSRV (1.85)
+    name: MSRV (1.89)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.85
+      - uses: dtolnay/rust-toolchain@1.89
       - uses: Swatinem/rust-cache@v2
       # rust-toolchain.toml pins stable, so name the MSRV toolchain explicitly.
-      - run: cargo +1.85 check --workspace --all-targets --locked
+      - run: cargo +1.89 check --workspace --all-targets --locked
 
   deny:
     name: Dependencies (cargo-deny)

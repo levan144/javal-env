@@ -20,8 +20,8 @@ child processes; the desktop app, the CLI and the MCP server only send it reques
 
 | Crate | Role | Status |
 | --- | --- | --- |
-| `javal-env-core` | Paths, project files, version matching, JSON-RPC types, IPC transport (`ipc` feature) | Phase 0 |
-| `javal-env-daemon` | `javal-envd`: IPC server and request dispatch; later the supervisor | Phase 0 |
+| `javal-env-core` | Paths, config, project files, version matching, registry index and signatures, JSON-RPC types, IPC transport (`ipc` feature) | Phase 0, 1a |
+| `javal-env-daemon` | `javal-envd`: IPC server, request dispatch, installer; later the supervisor | Phase 0, 1a |
 | `javal-env-cli` | `javal-env` and `jve` binaries | Phase 0 |
 | `javal-env-shim` | Per-tool launcher that picks the project's version | Phase 0 |
 
@@ -36,7 +36,39 @@ are split out once their boundaries are stable.
   clients; the first instance is created exclusively, which blocks pipe squatting. The
   Unix socket is `0600` in a `0700` folder.
 - Framing: one JSON-RPC 2.0 message per line, at most 1 MiB.
-- Methods so far: `daemon.ping`, `daemon.status`, `daemon.shutdown`.
+- Methods so far: `daemon.ping`, `daemon.status`, `daemon.shutdown`,
+  `versions.installed`, `versions.available`, `versions.install`, `versions.remove`.
+- Error codes beyond JSON-RPC's own: `-32001` registry, `-32002` not found, `-32003`
+  install failed.
+
+## Version registry
+
+A registry is two static files under a base URL (default
+`https://env.javal.ge/registry/v1/`, override with `url` in `config.toml` or
+`JAVAL_ENV_REGISTRY`):
+
+- `index.json`: `schema`, `serial`, `expires` (unix seconds) and
+  `tools.<tool>.versions[].platforms.<os-arch>` = `{ url, sha256, size, format }`.
+  Artifact URLs are `https://` or relative to the base URL.
+- `index.json.sig`: `{ "signatures": [{ "key_id", "signature" }] }`, Ed25519 over the
+  exact bytes of `index.json`. `key_id` is the first 8 bytes of SHA-256 of the public key.
+
+The daemon accepts an index only if a trusted key signed it, it has not expired and its
+`serial` is not below the highest one it accepted before (stored in
+`<data>/registry/state.json`), which blocks rollback to an old index. Trusted keys are the
+built-in official keys (none until the official key exists), `trusted_keys` in
+`config.toml` and `JAVAL_ENV_TRUSTED_KEYS`.
+
+Install steps: pick the highest version matching the request for this platform, stream
+the archive into `<data>/tmp/install-*` while hashing, compare size and SHA-256, unzip
+(entries must stay inside the target, links refused, setuid bits dropped, 8 GiB cap,
+a single top folder is stripped), write `.javal-env-install.json`, then rename into
+`versions/<tool>/<version>`. Installs and removals run one at a time.
+`file://` registries work for mirrors and tests. HTTPS uses the OS TLS stack (SChannel on
+Windows) with the system root store.
+
+Publishing: `jve registry keygen --out key.hex` prints the public key;
+`jve registry sign index.json --key key.hex` writes or extends `index.json.sig`.
 
 ## Phase plan
 
@@ -61,3 +93,5 @@ are split out once their boundaries are stable.
 - **Ports:** Nginx on 80/443 and Apache on 8080/8443 by default; each site picks its
   server.
 - **Local domains:** `.test` only.
+- **MSRV 1.89:** required by the maintained `zip` crate (older releases have extraction
+  advisories).

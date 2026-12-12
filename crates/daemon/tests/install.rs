@@ -1,0 +1,255 @@
+//! Installs from a local `file://` registry signed with a test key, driven
+//! over the real IPC transport.
+
+use std::io::Write;
+use std::path::Path;
+
+use ed25519_dalek::SigningKey;
+use javal_env_core::ipc::{Endpoint, Listener, connect};
+use javal_env_core::paths::Paths;
+use javal_env_core::registry::{current_platform, sign};
+use javal_env_core::rpc::{AvailableResult, InstallResult, InstalledResult, code, method};
+use javal_env_daemon::installer::INSTALL_RECORD;
+use javal_env_daemon::{State, serve};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+fn test_endpoint(dir: &Path) -> Endpoint {
+    #[cfg(unix)]
+    {
+        Endpoint::new(dir.join("d.sock").to_string_lossy().into_owned())
+    }
+    #[cfg(windows)]
+    {
+        let _ = dir;
+        Endpoint::new(format!(
+            r"\\.\pipe\javal-env-install-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ))
+    }
+}
+
+fn file_url(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    if s.starts_with('/') {
+        format!("file://{s}/")
+    } else {
+        format!("file:///{s}/")
+    }
+}
+
+fn make_zip(path: &Path, files: &[(&str, &[u8])]) -> (String, u64) {
+    let file = std::fs::File::create(path).expect("create zip");
+    let mut w = zip::ZipWriter::new(file);
+    for (name, data) in files {
+        w.start_file(*name, zip::write::SimpleFileOptions::default())
+            .expect("start");
+        w.write_all(data).expect("write");
+    }
+    w.finish().expect("finish");
+    let bytes = std::fs::read(path).expect("read zip");
+    (hex::encode(Sha256::digest(&bytes)), bytes.len() as u64)
+}
+
+/// Write `index.json` and its signature into `dir`.
+fn publish(dir: &Path, key: &SigningKey, index: &Value) {
+    let bytes = serde_json::to_vec_pretty(index).expect("json");
+    std::fs::write(dir.join("index.json"), &bytes).expect("index");
+    let sig = serde_json::to_vec(&sign(&bytes, key, None)).expect("sig");
+    std::fs::write(dir.join("index.json.sig"), sig).expect("sig file");
+}
+
+fn index(serial: u64, entries: Value) -> Value {
+    json!({ "schema": 1, "serial": serial, "expires": 4_000_000_000u64, "tools": entries })
+}
+
+#[tokio::test]
+async fn install_list_remove_and_guards() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let reg = root.join("registry");
+    std::fs::create_dir_all(reg.join("php")).expect("mkdir");
+    let platform = current_platform();
+    let key = SigningKey::from_bytes(&[7; 32]);
+
+    let (sha_a, size_a) = make_zip(
+        &reg.join("php/php-8.3.14.zip"),
+        &[
+            ("php-8.3.14/php.txt", b"php 8.3.14"),
+            ("php-8.3.14/ext/x.dll", b"ext"),
+        ],
+    );
+    let (sha_b, size_b) = make_zip(&reg.join("php/php-8.3.9.zip"), &[("php.txt", b"php 8.3.9")]);
+    let (_, size_bad) = make_zip(&reg.join("bad.zip"), &[("x.txt", b"x")]);
+    publish(
+        &reg,
+        &key,
+        &index(
+            5,
+            json!({
+                "php": { "versions": [
+                    { "version": "8.3.14", "platforms": { &platform: { "url": "php/php-8.3.14.zip", "sha256": sha_a, "size": size_a } } },
+                    { "version": "8.3.9", "platforms": { &platform: { "url": "php/php-8.3.9.zip", "sha256": sha_b, "size": size_b } } }
+                ]},
+                "bad": { "versions": [
+                    { "version": "1.0.0", "platforms": { &platform: { "url": "bad.zip", "sha256": "0".repeat(64), "size": size_bad } } }
+                ]}
+            }),
+        ),
+    );
+
+    let paths = Paths::under(root.join("home"));
+    std::fs::create_dir_all(paths.config_dir()).expect("config dir");
+    std::fs::write(
+        paths.config_file(),
+        format!(
+            "[registry]\nurl = \"{}\"\ntrusted_keys = [\"{}\"]\n",
+            file_url(&reg),
+            hex::encode(key.verifying_key().as_bytes())
+        ),
+    )
+    .expect("config");
+
+    let endpoint = test_endpoint(root);
+    let listener = Listener::bind(&endpoint).await.expect("bind");
+    let state = State::new(endpoint.to_string(), paths.clone());
+    let server = tokio::spawn(serve(listener, state));
+    let mut c = connect(&endpoint).await.expect("connect");
+
+    // Available versions come from the verified index, highest first.
+    let avail: AvailableResult = c
+        .call_as(method::VERSIONS_AVAILABLE, json!({ "tool": "php" }))
+        .await
+        .expect("available");
+    assert_eq!(avail.serial, 5);
+    assert_eq!(avail.tools.len(), 1);
+    assert_eq!(avail.tools[0].versions, vec!["8.3.14", "8.3.9"]);
+
+    // A prefix installs the highest match; the root folder is stripped.
+    let r: InstallResult = c
+        .call_as(
+            method::VERSIONS_INSTALL,
+            json!({ "tool": "php", "version": "8.3" }),
+        )
+        .await
+        .expect("install");
+    assert!(r.downloaded);
+    assert_eq!(r.installed.version, "8.3.14");
+    let dir = paths.versions_dir().join("php").join("8.3.14");
+    assert_eq!(
+        std::fs::read(dir.join("php.txt")).expect("php.txt"),
+        b"php 8.3.14"
+    );
+    assert!(dir.join("ext").join("x.dll").is_file());
+    assert!(dir.join(INSTALL_RECORD).is_file());
+
+    // Installing again is a no-op.
+    let again: InstallResult = c
+        .call_as(
+            method::VERSIONS_INSTALL,
+            json!({ "tool": "php", "version": "8.3.14" }),
+        )
+        .await
+        .expect("install again");
+    assert!(!again.downloaded);
+
+    c.call_as::<InstallResult>(
+        method::VERSIONS_INSTALL,
+        json!({ "tool": "php", "version": "8.3.9" }),
+    )
+    .await
+    .expect("install 8.3.9");
+    let list: InstalledResult = c
+        .call_as(method::VERSIONS_INSTALLED, Value::Null)
+        .await
+        .expect("installed");
+    let names: Vec<_> = list.versions.iter().map(|v| v.version.as_str()).collect();
+    assert_eq!(names, vec!["8.3.14", "8.3.9"]);
+
+    // A hash mismatch fails and leaves nothing behind.
+    let err = c
+        .call(method::VERSIONS_INSTALL, json!({ "tool": "bad" }))
+        .await
+        .expect_err("hash mismatch");
+    assert!(err.to_string().contains("SHA-256 mismatch"), "{err}");
+    assert!(!paths.versions_dir().join("bad").join("1.0.0").exists());
+    let leftovers = std::fs::read_dir(paths.data_dir().join("tmp"))
+        .expect("tmp dir")
+        .count();
+    assert_eq!(leftovers, 0, "staging folders must be cleaned up");
+
+    // Unknown version.
+    let err = c
+        .call(
+            method::VERSIONS_INSTALL,
+            json!({ "tool": "php", "version": "7" }),
+        )
+        .await
+        .expect_err("not found");
+    assert!(
+        err.to_string().contains(&code::NOT_FOUND.to_string()),
+        "{err}"
+    );
+
+    // Bad tool names never touch the file system.
+    let err = c
+        .call(
+            method::VERSIONS_REMOVE,
+            json!({ "tool": "..", "version": "1" }),
+        )
+        .await
+        .expect_err("invalid");
+    assert!(
+        err.to_string().contains(&code::INVALID_PARAMS.to_string()),
+        "{err}"
+    );
+
+    // Remove, then removing again reports not installed.
+    c.call(
+        method::VERSIONS_REMOVE,
+        json!({ "tool": "php", "version": "8.3.9" }),
+    )
+    .await
+    .expect("remove");
+    assert!(!paths.versions_dir().join("php").join("8.3.9").exists());
+    let err = c
+        .call(
+            method::VERSIONS_REMOVE,
+            json!({ "tool": "php", "version": "8.3.9" }),
+        )
+        .await
+        .expect_err("gone");
+    assert!(
+        err.to_string().contains(&code::NOT_FOUND.to_string()),
+        "{err}"
+    );
+
+    // Rollback: an older index, even correctly signed, is refused.
+    publish(&reg, &key, &index(4, json!({})));
+    let err = c
+        .call(method::VERSIONS_AVAILABLE, Value::Null)
+        .await
+        .expect_err("rollback");
+    assert!(err.to_string().contains("older"), "{err}");
+
+    // A key that is not trusted is refused.
+    let other = SigningKey::from_bytes(&[9; 32]);
+    publish(&reg, &other, &index(6, json!({})));
+    let err = c
+        .call(method::VERSIONS_AVAILABLE, Value::Null)
+        .await
+        .expect_err("untrusted");
+    assert!(
+        err.to_string().contains(&code::REGISTRY.to_string()),
+        "{err}"
+    );
+
+    c.call(method::SHUTDOWN, Value::Null)
+        .await
+        .expect("shutdown");
+    server.await.expect("join").expect("serve");
+}
