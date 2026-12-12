@@ -158,14 +158,14 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// The first-party modules shipped with this build.
-    pub fn builtin() -> Self {
+    /// The first-party modules shipped with this build. Unit tests keep
+    /// them valid; the error path exists so a bad edit cannot panic.
+    pub fn builtin() -> Result<Self, ModuleError> {
         let manifests = BUILTIN_SOURCES
             .iter()
             .map(|(file, text)| Manifest::parse(file, text))
-            .collect::<Result<Vec<_>, _>>()
-            .expect("built-in manifests are checked by unit tests");
-        Self::from_manifests(manifests).expect("built-in manifests are checked by unit tests")
+            .collect::<Result<Vec<_>, _>>()?;
+        Self::from_manifests(manifests)
     }
 
     /// Build a catalog, refusing two modules that claim the same tool or
@@ -245,7 +245,7 @@ mod tests {
 
     #[test]
     fn builtin_manifests_are_valid_and_distinct() {
-        let c = Catalog::builtin();
+        let c = Catalog::builtin().expect("built-in manifests");
         assert_eq!(c.all().len(), BUILTIN_SOURCES.len());
         for id in DEFAULT_ENABLED {
             assert!(c.get(id).is_ok(), "{id}");

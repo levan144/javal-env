@@ -186,7 +186,7 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
                 let shim = state.shim_exe.clone();
                 blocking(move || {
                     let r = installer::install(&paths, &p.tool, p.version.as_deref())?;
-                    modules::sync_shims(&paths, shim.as_deref())?;
+                    modules::sync_shims_or_warn(&paths, shim.as_deref());
                     Ok(r)
                 })
                 .await
@@ -201,7 +201,8 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
                 let shim = state.shim_exe.clone();
                 blocking(move || {
                     installer::remove(&paths, &p.tool, &p.version)?;
-                    modules::sync_shims(&paths, shim.as_deref())
+                    modules::sync_shims_or_warn(&paths, shim.as_deref());
+                    Ok(())
                 })
                 .await
                 .map(|()| Value::Null)

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use javal_env_core::config::Config;
-use javal_env_core::module::{Catalog, Manifest, ShimMap, shim_map_path};
+use javal_env_core::module::{Catalog, Manifest, ShimMap, read_shim_map, shim_map_path};
 use javal_env_core::paths::Paths;
 use javal_env_core::rpc::ModuleInfo;
 use javal_env_core::version::{Version, installed_versions};
@@ -29,6 +29,10 @@ fn io_err(what: impl std::fmt::Display) -> impl FnOnce(io::Error) -> InstallErro
 
 fn load_config(paths: &Paths) -> Result<Config> {
     Config::load(&paths.config_file()).map_err(|e| InstallError::Invalid(e.to_string()))
+}
+
+fn catalog() -> Result<Catalog> {
+    Catalog::builtin().map_err(|e| InstallError::Failed(e.to_string()))
 }
 
 fn installed_sorted(paths: &Paths, tool: &str) -> Result<Vec<String>> {
@@ -64,20 +68,19 @@ fn info(paths: &Paths, m: &Manifest, enabled: &[String]) -> Result<ModuleInfo> {
 /// Every known module with its state.
 pub fn list(paths: &Paths) -> Result<Vec<ModuleInfo>> {
     let enabled = load_config(paths)?.enabled_modules();
-    Catalog::builtin()
+    catalog()?
         .all()
         .iter()
         .map(|m| info(paths, m, &enabled))
         .collect()
 }
 
-/// Fail unless `tool` belongs to an enabled module.
+/// Fail if `tool` belongs to a module that is off. Tools that no module
+/// claims (node, composer, ...) are always allowed.
 pub fn require_enabled(paths: &Paths, tool: &str) -> Result<()> {
-    let catalog = Catalog::builtin();
+    let catalog = catalog()?;
     let Some(m) = catalog.for_tool(tool) else {
-        return Err(InstallError::NotFound(format!(
-            "no module provides `{tool}`"
-        )));
+        return Ok(());
     };
     if load_config(paths)?.enabled_modules().contains(&m.id) {
         Ok(())
@@ -97,7 +100,7 @@ pub fn set_enabled(
     name: &str,
     on: bool,
 ) -> Result<ModuleInfo> {
-    let catalog = Catalog::builtin();
+    let catalog = catalog()?;
     let m = catalog
         .get(name)
         .map_err(|e| InstallError::NotFound(e.to_string()))?;
@@ -113,7 +116,8 @@ pub fn set_enabled(
         write_enabled(&paths.config_file(), &enabled)?;
         info!(module = %m.id, on, "module switched");
     }
-    sync_shims(paths, shim_exe)?;
+    // The switch is saved; a shim problem must not report it as failed.
+    sync_shims_or_warn(paths, shim_exe);
     info(paths, m, &enabled)
 }
 
@@ -153,7 +157,7 @@ fn write_enabled(path: &Path, enabled: &[String]) -> Result<()> {
 fn desired_shims(paths: &Paths) -> Result<ShimMap> {
     let enabled = load_config(paths)?.enabled_modules();
     let mut map = ShimMap::new();
-    for m in Catalog::builtin().all() {
+    for m in catalog()?.all() {
         if !enabled.contains(&m.id) || installed_sorted(paths, &m.tool)?.is_empty() {
             continue;
         }
@@ -168,6 +172,13 @@ fn shim_file_name(binary: &str) -> String {
     format!("{binary}{}", std::env::consts::EXE_SUFFIX)
 }
 
+/// [`sync_shims`] after a change that already happened: log, do not fail.
+pub fn sync_shims_or_warn(paths: &Paths, shim_exe: Option<&Path>) {
+    if let Err(e) = sync_shims(paths, shim_exe) {
+        warn!(error = %e, "could not update shims; they are retried at the next change or start");
+    }
+}
+
 /// Make the shims folder match the enabled modules and installed versions.
 /// Without `shim_exe` (tests, unusual installs) only `shims.json` is
 /// written.
@@ -176,24 +187,18 @@ pub fn sync_shims(paths: &Paths, shim_exe: Option<&Path>) -> Result<()> {
     fs::create_dir_all(&dir).map_err(io_err(format!("creating {}", dir.display())))?;
     let desired = desired_shims(paths)?;
     let wanted: BTreeSet<String> = desired.keys().map(|b| shim_file_name(b)).collect();
-    let map_name = shim_map_path(paths)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
 
-    // Remove shims that are no longer wanted.
-    for entry in fs::read_dir(&dir)
-        .map_err(io_err(format!("reading {}", dir.display())))?
-        .flatten()
-    {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name == map_name
-            || wanted.contains(&name.to_ascii_lowercase())
-            || !entry.file_type().is_ok_and(|t| t.is_file())
-        {
+    // Remove only shims this daemon made before (listed in the previous
+    // map); files the user put in the folder are left alone.
+    let previous = read_shim_map(&shim_map_path(paths));
+    for binary in previous.keys().filter(|b| !desired.contains_key(*b)) {
+        if !javal_env_core::registry::is_valid_name(binary) {
             continue;
         }
-        retire(paths, &entry.path())?;
+        let path = dir.join(shim_file_name(binary));
+        if path.is_file() {
+            retire(paths, &path)?;
+        }
     }
 
     if let Some(src) = shim_exe {
@@ -228,9 +233,13 @@ fn put_shim(paths: &Paths, bytes: &[u8], target: &Path) -> Result<()> {
             format!("setting permissions on {}", target.display()),
         ))?;
     }
-    if target.exists() {
+    // A rename replaces the old file atomically on Unix. Windows cannot
+    // replace a running exe, so the old one is moved aside first.
+    if cfg!(windows) && target.exists() {
         retire(paths, target)?;
     }
+    #[cfg(not(windows))]
+    let _ = paths;
     tmp.persist(target)
         .map_err(|e| InstallError::Failed(format!("writing {}: {}", target.display(), e.error)))?;
     Ok(())
@@ -295,6 +304,10 @@ mod tests {
         fs::write(&shim_exe, b"SHIM v1").expect("write");
         let shim = |b: &str| paths.shims_dir().join(shim_file_name(b));
 
+        // A shim the user made by hand is never touched.
+        fs::create_dir_all(paths.shims_dir()).expect("mkdir");
+        fs::write(shim("node"), b"user shim").expect("write");
+
         // Enabled by default but nothing installed: no shims.
         sync_shims(&paths, Some(&shim_exe)).expect("sync");
         assert!(!shim("php").exists());
@@ -326,15 +339,16 @@ mod tests {
             paths.versions_dir().join("php").join("8.3.14").is_dir(),
             "disabling keeps versions"
         );
+        assert_eq!(fs::read(shim("node")).expect("node"), b"user shim");
         assert!(matches!(
             require_enabled(&paths, "php"),
             Err(InstallError::Disabled(_))
         ));
         assert!(require_enabled(&paths, "mysql").is_ok());
-        assert!(matches!(
-            require_enabled(&paths, "nope"),
-            Err(InstallError::NotFound(_))
-        ));
+        assert!(
+            require_enabled(&paths, "node").is_ok(),
+            "tools without a module"
+        );
         assert!(set_enabled(&paths, None, "nope", true).is_err());
     }
 }

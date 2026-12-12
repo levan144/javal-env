@@ -178,7 +178,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Which { tool } => {
             let cwd = std::env::current_dir()?;
             // `jve which mysqld` looks inside the mysql versions.
-            let catalog = Catalog::builtin();
+            let catalog = Catalog::builtin()?;
             let owner = catalog.tool_for_binary(&tool).unwrap_or(&tool).to_owned();
             let r = resolve_binary(&paths, &cwd, &owner, &tool)?;
             if cli.json {
@@ -313,8 +313,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             } else if on {
                 println!("{} is on", m.name);
                 if m.installed.is_empty() {
-                    let short = m.id.strip_prefix(BUILTIN_PREFIX).unwrap_or(&m.id);
-                    println!("no version installed yet; try `jve install {short}`");
+                    println!("no version installed yet; try `jve install {}`", m.tool);
                 }
             } else {
                 println!("{} is off; installed versions were kept", m.name);
@@ -550,6 +549,20 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn module_commands_parse() {
+        let c = Cli::try_parse_from(["jve", "enable", "php"]).expect("enable");
+        assert!(matches!(c.command, Cmd::Enable { module } if module == "php"));
+        let c = Cli::try_parse_from(["jve", "disable", "ge.javal.env.apache"]).expect("disable");
+        assert!(matches!(c.command, Cmd::Disable { .. }));
+        assert!(matches!(
+            Cli::try_parse_from(["jve", "modules", "--json"])
+                .expect("modules")
+                .command,
+            Cmd::Modules
+        ));
     }
 
     #[test]
