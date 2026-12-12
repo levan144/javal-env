@@ -1,1 +1,88 @@
 # Javal Env
+
+A fast, lightweight local development environment manager for Windows, written in Rust.
+Run Nginx, Apache, PHP, MySQL, MariaDB and PostgreSQL side by side, switch versions per
+project, manage local sites with HTTPS, and let AI agents work with your stack over MCP.
+
+Website: [env.javal.ge](https://env.javal.ge)
+
+> **Status: early development (Phase 0).** The daemon, CLI and version shims exist;
+> services, sites, the desktop app and MCP are next. Not ready for daily use yet.
+
+## Goals
+
+- **Native and light:** no Docker, no Electron. A small Rust daemon supervises services;
+  the desktop app (Tauri + Svelte) unloads completely when its window is closed.
+- **Everything is a module:** web servers, PHP and databases are modules you can switch
+  off. A disabled module uses no memory.
+- **Versions per project:** any number of versions installed side by side; a project picks
+  its own through `javal-env.toml`.
+- **Secure by default:** services bind to `127.0.0.1`, the local API is reachable only by
+  your user, downloads are checksum- and signature-verified.
+- **AI-ready:** a built-in MCP server with per-tool permissions and an audit log.
+
+## Install
+
+Not released yet. To build from source you need Rust 1.85 or newer:
+
+```sh
+git clone https://github.com/levan144/javal-env
+cd javal-env
+cargo build --release
+```
+
+Binaries land in `target/release/`:
+
+| Binary | Purpose |
+| --- | --- |
+| `javal-env` (alias `jve`) | Command line |
+| `javal-envd` | Background daemon |
+| `javal-env-shim` | Launcher copied into the shims folder as `php.exe`, `mysql.exe`, ... |
+
+## Usage
+
+```sh
+jve daemon start      # start the background daemon
+jve daemon status     # pid, version, uptime
+jve paths             # where data, config, versions and logs live
+jve which php         # which PHP the current folder resolves to
+jve daemon stop
+```
+
+### Pinning versions per project
+
+Add `javal-env.toml` to the project root:
+
+```toml
+[tools]
+php = "8.3"     # highest installed 8.3.x
+node = "22"
+```
+
+`.tool-versions`, `.php-version`, `.nvmrc` and `.node-version` are read too. The nearest
+folder that names a tool wins.
+
+### Where files live
+
+| | Windows | Linux |
+| --- | --- | --- |
+| Data (versions, databases, logs) | `%LOCALAPPDATA%\Javal\Env` | `$XDG_DATA_HOME/javal-env` |
+| Settings | `%APPDATA%\Javal\Env` | `$XDG_CONFIG_HOME/javal-env` |
+
+Set `JAVAL_ENV_HOME` to keep everything in one folder (portable installs, testing).
+
+## Development
+
+See [AGENTS.md](AGENTS.md) for conventions and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+for the design.
+
+```sh
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+## License
+
+Javal Env is free and open source under the [Apache License 2.0](LICENSE). Up to 5 sites
+are free; a license from any-amount donation unlocks unlimited sites and extras.
