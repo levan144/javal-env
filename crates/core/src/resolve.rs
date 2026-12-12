@@ -1,0 +1,183 @@
+//! Find the executable that a tool name should run for a folder.
+//!
+//! Used by the shims (`php.exe` in the shims folder) and by
+//! `javal-env which`. Order: the nearest project request, otherwise the
+//! highest installed version.
+
+use std::path::{Path, PathBuf};
+
+use thiserror::Error;
+
+use crate::paths::Paths;
+use crate::project::{ProjectError, resolve_tool};
+use crate::version::{VersionRequest, best_match, installed_versions};
+
+#[derive(Debug, Error)]
+pub enum ResolveError {
+    #[error(transparent)]
+    Project(#[from] ProjectError),
+    #[error("{tool} {request} is requested by {file} but is not installed")]
+    NotInstalled {
+        tool: String,
+        request: String,
+        file: String,
+    },
+    #[error("no version of {0} is installed")]
+    NoneInstalled(String),
+    #[error("invalid version `{request}` for {tool} in {file}")]
+    BadRequest {
+        tool: String,
+        request: String,
+        file: String,
+    },
+    #[error("{tool} {version} is installed but has no executable named {tool}")]
+    MissingExecutable { tool: String, version: String },
+    #[error("tool name `{0}` is not allowed")]
+    BadToolName(String),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+/// The result of a lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolved {
+    pub tool: String,
+    pub version: String,
+    pub executable: PathBuf,
+    /// File that requested the version; `None` when the default was used.
+    pub requested_by: Option<PathBuf>,
+}
+
+/// Resolve `tool` for commands run in `cwd`.
+pub fn resolve_executable(paths: &Paths, cwd: &Path, tool: &str) -> Result<Resolved, ResolveError> {
+    if tool.is_empty()
+        || !tool
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(ResolveError::BadToolName(tool.to_owned()));
+    }
+    let versions_dir = paths.versions_dir();
+    let installed = installed_versions(&versions_dir, tool)?;
+    let requested = resolve_tool(cwd, tool)?;
+
+    let (request, source) = match &requested {
+        Some(r) => {
+            let parsed =
+                VersionRequest::parse(&r.version).ok_or_else(|| ResolveError::BadRequest {
+                    tool: tool.to_owned(),
+                    request: r.version.clone(),
+                    file: r.source.display().to_string(),
+                })?;
+            (parsed, Some(r.source.clone()))
+        }
+        None => (VersionRequest::Latest, None),
+    };
+
+    let version =
+        best_match(&request, installed.iter().map(String::as_str)).ok_or_else(
+            || match &requested {
+                Some(r) => ResolveError::NotInstalled {
+                    tool: tool.to_owned(),
+                    request: r.version.clone(),
+                    file: r.source.display().to_string(),
+                },
+                None => ResolveError::NoneInstalled(tool.to_owned()),
+            },
+        )?;
+    let version = version.to_string();
+    let root = versions_dir.join(tool).join(&version);
+    let executable = executable_candidates(&root, tool)
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| ResolveError::MissingExecutable {
+            tool: tool.to_owned(),
+            version: version.clone(),
+        })?;
+    Ok(Resolved {
+        tool: tool.to_owned(),
+        version,
+        executable,
+        requested_by: source,
+    })
+}
+
+fn executable_candidates(root: &Path, tool: &str) -> Vec<PathBuf> {
+    let file = format!("{tool}{}", std::env::consts::EXE_SUFFIX);
+    vec![root.join(&file), root.join("bin").join(&file)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn install(paths: &Paths, tool: &str, version: &str, in_bin: bool) -> PathBuf {
+        let mut dir = paths.versions_dir().join(tool).join(version);
+        if in_bin {
+            dir = dir.join("bin");
+        }
+        fs::create_dir_all(&dir).expect("mkdir");
+        let exe = dir.join(format!("{tool}{}", std::env::consts::EXE_SUFFIX));
+        fs::write(&exe, b"").expect("write");
+        exe
+    }
+
+    #[test]
+    fn uses_project_request_then_latest() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = Paths::under(tmp.path().join("home"));
+        install(&paths, "php", "8.2.27", false);
+        let want = install(&paths, "php", "8.3.14", false);
+        install(&paths, "php", "8.4.1", false);
+        let project = tmp.path().join("site");
+        fs::create_dir_all(&project).expect("mkdir");
+        fs::write(project.join("javal-env.toml"), "[tools]\nphp = \"8.3\"\n").expect("write");
+
+        let got = resolve_executable(&paths, &project, "php").expect("resolve");
+        assert_eq!(got.version, "8.3.14");
+        assert_eq!(got.executable, want);
+        assert!(got.requested_by.is_some());
+
+        let elsewhere = tmp.path().join("other");
+        fs::create_dir_all(&elsewhere).expect("mkdir");
+        let got = resolve_executable(&paths, &elsewhere, "php").expect("resolve");
+        assert_eq!(got.version, "8.4.1");
+        assert!(got.requested_by.is_none());
+    }
+
+    #[test]
+    fn finds_executables_in_bin() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = Paths::under(tmp.path());
+        let want = install(&paths, "mysql", "8.4.3", true);
+        let got = resolve_executable(&paths, tmp.path(), "mysql").expect("resolve");
+        assert_eq!(got.executable, want);
+    }
+
+    #[test]
+    fn reports_missing_request() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = Paths::under(tmp.path().join("home"));
+        install(&paths, "php", "8.2.27", false);
+        fs::write(
+            tmp.path().join("javal-env.toml"),
+            "[tools]\nphp = \"8.3\"\n",
+        )
+        .expect("write");
+        let err = resolve_executable(&paths, tmp.path(), "php").expect_err("missing");
+        assert!(matches!(err, ResolveError::NotInstalled { .. }), "{err}");
+    }
+
+    #[test]
+    fn rejects_path_like_tool_names() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = Paths::under(tmp.path());
+        for bad in ["", "../php", "php.exe", "a/b"] {
+            assert!(matches!(
+                resolve_executable(&paths, tmp.path(), bad),
+                Err(ResolveError::BadToolName(_))
+            ));
+        }
+    }
+}

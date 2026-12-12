@@ -1,0 +1,31 @@
+[package]
+name = "javal-env-cli"
+description = "Javal Env command line: `javal-env`, with the short alias `jve`."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "javal-env"
+path = "src/bin/javal-env.rs"
+
+[[bin]]
+name = "jve"
+path = "src/bin/jve.rs"
+
+[dependencies]
+javal-env-core = { workspace = true, features = ["ipc"] }
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

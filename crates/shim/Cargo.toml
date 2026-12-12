@@ -1,0 +1,23 @@
+[package]
+name = "javal-env-shim"
+description = "Tiny launcher placed as php.exe, mysql.exe, ... that runs the version a project asks for."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "javal-env-shim"
+path = "src/main.rs"
+
+[dependencies]
+javal-env-core.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[lints]
+workspace = true
