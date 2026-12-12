@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use javal_env_core::ipc::{IpcError, Listener, ServerStream, read_message, write_message};
 use javal_env_core::rpc::{
@@ -13,6 +13,7 @@ use javal_env_core::rpc::{
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 /// Shared, read-mostly daemon state.
@@ -45,9 +46,14 @@ impl State {
     }
 }
 
-/// Accept connections until shutdown is requested.
+/// How long open connections get to finish their current reply on shutdown.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+/// Accept connections until shutdown is requested, then close every
+/// connection and release the endpoint.
 pub async fn serve(mut listener: Listener, state: Arc<State>) -> Result<(), IpcError> {
     let mut stop = state.shutdown_signal();
+    let mut connections = JoinSet::new();
     info!(endpoint = %state.endpoint, "daemon listening");
     loop {
         tokio::select! {
@@ -55,15 +61,26 @@ pub async fn serve(mut listener: Listener, state: Arc<State>) -> Result<(), IpcE
                 match accepted {
                     Ok(stream) => {
                         let state = state.clone();
-                        tokio::spawn(async move { handle_connection(stream, state).await });
+                        connections.spawn(async move { handle_connection(stream, state).await });
                     }
                     Err(e) => warn!(error = %e, "accept failed"),
                 }
+                // Reap finished connections so the set does not grow.
+                while connections.try_join_next().is_some() {}
             }
             _ = stop.wait_for(|s| *s) => break,
         }
     }
     info!("daemon stopping");
+    // Stop accepting first, then let connections finish their last reply.
+    drop(listener);
+    let drained = tokio::time::timeout(SHUTDOWN_GRACE, async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await;
+    if drained.is_err() {
+        connections.shutdown().await;
+    }
     Ok(())
 }
 
@@ -79,8 +96,15 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut stream = BufReader::new(stream);
+    let mut stop = state.shutdown_signal();
     loop {
-        let raw: Value = match read_message(&mut stream).await {
+        // Replies are written before this point, so a client that asked for
+        // shutdown still gets its answer before the connection closes.
+        let next = tokio::select! {
+            next = read_message(&mut stream) => next,
+            _ = stop.wait_for(|s| *s) => return Ok(()),
+        };
+        let raw: Value = match next {
             Ok(Some(v)) => v,
             Ok(None) => return Ok(()),
             Err(IpcError::Json(e)) => {
