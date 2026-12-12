@@ -2,8 +2,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
-
 use anyhow::Context;
 use clap::Parser;
 use javal_env_core::ipc::{Endpoint, Listener};
@@ -50,10 +48,9 @@ async fn run(args: Args) -> anyhow::Result<()> {
         .unwrap_or_else(|| Endpoint::for_paths(&paths));
 
     let listener = Listener::bind(&endpoint).await?;
-    let state = State::new(
-        endpoint.to_string(),
-        display(paths.data_dir().to_path_buf()),
-    );
+    // Only the instance that owns the endpoint may clean up.
+    javal_env_daemon::installer::sweep_tmp(&paths);
+    let state = State::new(endpoint.to_string(), paths);
 
     let signal_state = state.clone();
     tokio::spawn(async move {
@@ -64,8 +61,4 @@ async fn run(args: Args) -> anyhow::Result<()> {
 
     serve(listener, state).await?;
     Ok(())
-}
-
-fn display(p: PathBuf) -> String {
-    p.to_string_lossy().into_owned()
 }

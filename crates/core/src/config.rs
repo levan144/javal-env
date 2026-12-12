@@ -1,0 +1,178 @@
+//! User settings from `config.toml`, with environment overrides.
+//!
+//! ```toml
+//! [registry]
+//! url = "https://env.javal.ge/registry/v1/"
+//! trusted_keys = ["<64 hex chars>"]   # in addition to the built-in keys
+//! ```
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::registry::{DEFAULT_REGISTRY_URL, OFFICIAL_KEYS};
+
+/// Registry URL override.
+pub const REGISTRY_ENV: &str = "JAVAL_ENV_REGISTRY";
+/// Extra trusted registry keys, comma separated hex.
+pub const TRUSTED_KEYS_ENV: &str = "JAVAL_ENV_TRUSTED_KEYS";
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("cannot read {path}: {source}")]
+    Read {
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("invalid {path}: {source}")]
+    Parse {
+        path: String,
+        source: Box<toml::de::Error>,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    #[serde(default)]
+    pub registry: RegistryConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryConfig {
+    /// Base URL of the registry; `index.json` and `index.json.sig` live under it.
+    pub url: Option<String>,
+    /// Extra Ed25519 public keys (hex) trusted to sign the index.
+    #[serde(default)]
+    pub trusted_keys: Vec<String>,
+}
+
+impl Config {
+    /// Load `path`; a missing file means defaults.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(source) => {
+                return Err(ConfigError::Read {
+                    path: path.display().to_string(),
+                    source,
+                });
+            }
+        };
+        toml::from_str(&text).map_err(|source| ConfigError::Parse {
+            path: path.display().to_string(),
+            source: Box::new(source),
+        })
+    }
+
+    /// Registry URL after applying the environment override. Always ends with `/`.
+    pub fn registry_url(&self) -> String {
+        self.registry_url_with(std::env::var(REGISTRY_ENV).ok())
+    }
+
+    /// [`Self::registry_url`] with the environment value passed in.
+    pub fn registry_url_with(&self, env: Option<String>) -> String {
+        let url = env
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| self.registry.url.clone())
+            .unwrap_or_else(|| DEFAULT_REGISTRY_URL.to_owned());
+        let url = url.trim().to_owned();
+        if url.ends_with('/') {
+            url
+        } else {
+            format!("{url}/")
+        }
+    }
+
+    /// Built-in keys, keys from the file and keys from the environment.
+    pub fn trusted_keys(&self) -> Vec<String> {
+        self.trusted_keys_with(std::env::var(TRUSTED_KEYS_ENV).ok())
+    }
+
+    /// [`Self::trusted_keys`] with the environment value passed in.
+    pub fn trusted_keys_with(&self, env: Option<String>) -> Vec<String> {
+        let mut keys: Vec<String> = OFFICIAL_KEYS.iter().map(|k| (*k).to_owned()).collect();
+        keys.extend(
+            self.registry
+                .trusted_keys
+                .iter()
+                .map(|k| k.trim().to_owned()),
+        );
+        if let Some(extra) = env {
+            keys.extend(
+                extra
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|k| !k.is_empty())
+                    .map(str::to_owned),
+            );
+        }
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_overrides_registry_url_and_adds_slash() {
+        let mut c = Config::default();
+        assert_eq!(c.registry_url_with(None), DEFAULT_REGISTRY_URL);
+        c.registry.url = Some("https://mirror.test/reg".into());
+        assert_eq!(c.registry_url_with(None), "https://mirror.test/reg/");
+        assert_eq!(
+            c.registry_url_with(Some("".into())),
+            "https://mirror.test/reg/"
+        );
+        assert_eq!(c.registry_url_with(Some("file:///x/".into())), "file:///x/");
+    }
+
+    #[test]
+    fn env_keys_are_merged_split_and_deduplicated() {
+        let mut c = Config::default();
+        c.registry.trusted_keys = vec!["bb".into(), " aa ".into()];
+        assert_eq!(
+            c.trusted_keys_with(Some(" cc, ,aa".into())),
+            vec!["aa", "bb", "cc"]
+        );
+        assert_eq!(c.trusted_keys_with(None), vec!["aa", "bb"]);
+    }
+
+    #[test]
+    fn missing_file_is_default() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = Config::load(&tmp.path().join("config.toml")).expect("load");
+        assert_eq!(cfg, Config::default());
+    }
+
+    #[test]
+    fn parses_registry_section() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[registry]\nurl = \"https://example.test/r\"\ntrusted_keys = [\"ab\"]\n",
+        )
+        .expect("write");
+        let cfg = Config::load(&path).expect("load");
+        assert_eq!(cfg.registry.url.as_deref(), Some("https://example.test/r"));
+        assert!(cfg.trusted_keys().contains(&"ab".to_owned()));
+    }
+
+    #[test]
+    fn rejects_unknown_keys() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, "[registri]\n").expect("write");
+        assert!(matches!(
+            Config::load(&path),
+            Err(ConfigError::Parse { .. })
+        ));
+    }
+}

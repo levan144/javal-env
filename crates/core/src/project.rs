@@ -77,13 +77,13 @@ pub fn resolve_tool(start: &Path, tool: &str) -> Result<Option<ToolRequest>, Pro
 
 fn lookup_in_dir(dir: &Path, tool: &str) -> Result<Option<ToolRequest>, ProjectError> {
     let project = dir.join(PROJECT_FILE);
-    if project.is_file() {
-        if let Some(v) = ProjectFile::load(&project)?.tools.get(tool) {
-            return Ok(Some(ToolRequest {
-                version: v.clone(),
-                source: project,
-            }));
-        }
+    if project.is_file()
+        && let Some(v) = ProjectFile::load(&project)?.tools.get(tool)
+    {
+        return Ok(Some(ToolRequest {
+            version: v.clone(),
+            source: project,
+        }));
     }
 
     let tool_versions = dir.join(".tool-versions");

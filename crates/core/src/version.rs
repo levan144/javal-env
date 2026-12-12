@@ -129,10 +129,10 @@ pub fn installed_versions(versions_dir: &Path, tool: &str) -> std::io::Result<Ve
     let mut out = Vec::new();
     for entry in entries {
         let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            if let Some(name) = entry.file_name().to_str() {
-                out.push(name.to_owned());
-            }
+        if entry.file_type()?.is_dir()
+            && let Some(name) = entry.file_name().to_str()
+        {
+            out.push(name.to_owned());
         }
     }
     Ok(out)

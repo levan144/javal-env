@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
@@ -10,8 +10,12 @@ use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use javal_env_core::ipc::{Endpoint, IpcError, connect};
 use javal_env_core::paths::Paths;
+use javal_env_core::registry::{SignatureFile, key_id, sign};
 use javal_env_core::resolve::resolve_executable;
-use javal_env_core::rpc::{StatusResult, method};
+use javal_env_core::rpc::{
+    AvailableResult, InstallParams, InstallResult, InstalledResult, RemoveParams, StatusResult,
+    ToolFilter, method,
+};
 use serde_json::Value;
 
 #[derive(Debug, Parser)]
@@ -47,6 +51,50 @@ enum Cmd {
     Which {
         /// Tool name, e.g. `php` or `mysql`.
         tool: String,
+    },
+    /// List installed versions, or with `--available` what the registry offers.
+    Versions {
+        /// Only this tool.
+        tool: Option<String>,
+        /// Ask the registry instead of listing installed versions.
+        #[arg(long, short)]
+        available: bool,
+    },
+    /// Download, verify and install a tool version.
+    Install {
+        /// Tool name, e.g. `php`.
+        tool: String,
+        /// Version or prefix (`8.3`, `8.3.14`); latest if omitted.
+        version: Option<String>,
+    },
+    /// Delete an installed version.
+    Uninstall {
+        tool: String,
+        /// Exact installed version.
+        version: String,
+    },
+    /// Tools for people who publish a registry.
+    Registry {
+        #[command(subcommand)]
+        action: RegistryCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RegistryCmd {
+    /// Create an Ed25519 signing key. Prints the public key to trust.
+    Keygen {
+        /// Where to write the secret key (hex). Refuses to overwrite.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Sign an `index.json`, writing `index.json.sig` next to it.
+    Sign {
+        /// The index file to sign.
+        index: PathBuf,
+        /// Secret key file from `registry keygen`.
+        #[arg(long)]
+        key: PathBuf,
     },
 }
 
@@ -138,7 +186,181 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Daemon { action } => daemon(action, &endpoint, cli.json).await,
+        Cmd::Versions { tool, available } => {
+            let mut c = client(&endpoint).await?;
+            let filter = serde_json::to_value(ToolFilter { tool })?;
+            if available {
+                let r: AvailableResult = c.call_as(method::VERSIONS_AVAILABLE, filter).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string(&r)?);
+                } else if r.tools.is_empty() {
+                    println!("nothing available for {}", r.platform);
+                } else {
+                    for t in &r.tools {
+                        println!("{:<12} {}", t.tool, t.versions.join("  "));
+                    }
+                }
+            } else {
+                let r: InstalledResult = c.call_as(method::VERSIONS_INSTALLED, filter).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string(&r)?);
+                } else if r.versions.is_empty() {
+                    println!("no versions installed; try `jve versions --available`");
+                } else {
+                    for v in &r.versions {
+                        println!("{:<12} {:<12} {}", v.tool, v.version, v.path);
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Install { tool, version } => {
+            let mut c = client(&endpoint).await?;
+            if !cli.json {
+                eprintln!(
+                    "installing {tool} {}...",
+                    version.as_deref().unwrap_or("latest")
+                );
+            }
+            let params = serde_json::to_value(InstallParams { tool, version })?;
+            let r: InstallResult = c.call_as(method::VERSIONS_INSTALL, params).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&r)?);
+            } else if r.downloaded {
+                println!(
+                    "installed {} {} in {}",
+                    r.installed.tool, r.installed.version, r.installed.path
+                );
+            } else {
+                println!(
+                    "{} {} is already installed",
+                    r.installed.tool, r.installed.version
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Uninstall { tool, version } => {
+            let mut c = client(&endpoint).await?;
+            let params = serde_json::to_value(RemoveParams {
+                tool: tool.clone(),
+                version: version.clone(),
+            })?;
+            c.call(method::VERSIONS_REMOVE, params).await?;
+            if !cli.json {
+                println!("removed {tool} {version}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Registry { action } => {
+            registry(action)?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
+}
+
+/// Connect to the daemon, starting it first if it is not running.
+async fn client(
+    endpoint: &Endpoint,
+) -> anyhow::Result<
+    javal_env_core::ipc::Client<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>,
+> {
+    match connect(endpoint).await {
+        Ok(c) => return Ok(c),
+        Err(IpcError::NotRunning(_)) => {}
+        Err(e) => return Err(e.into()),
+    }
+    spawn_daemon(endpoint)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match connect(endpoint).await {
+            Ok(c) => return Ok(c),
+            Err(IpcError::NotRunning(_)) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => bail!("daemon did not start: {e}"),
+        }
+    }
+}
+
+fn registry(action: RegistryCmd) -> anyhow::Result<()> {
+    match action {
+        RegistryCmd::Keygen { out } => {
+            let public = keygen(&out)?;
+            println!("{public}");
+            eprintln!(
+                "secret key written to {}; keep it offline. Trust the public key above \
+                 with `trusted_keys` in config.toml.",
+                out.display()
+            );
+        }
+        RegistryCmd::Sign { index, key } => {
+            let sig_path = sign_index(&index, &key)?;
+            println!("wrote {}", sig_path.display());
+        }
+    }
+    Ok(())
+}
+
+/// Write a new secret key to `out` and return the public key (hex).
+fn keygen(out: &Path) -> anyhow::Result<String> {
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).map_err(|e| anyhow::anyhow!("no system randomness: {e}"))?;
+    let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(out)
+        .with_context(|| format!("creating {} (it must not exist yet)", out.display()))?;
+    std::io::Write::write_all(&mut file, hex::encode(seed).as_bytes())
+        .with_context(|| format!("writing {}", out.display()))?;
+    Ok(hex::encode(key.verifying_key().as_bytes()))
+}
+
+/// Sign `index` with the key in `key_file`, keeping other keys' signatures.
+fn sign_index(index: &Path, key_file: &Path) -> anyhow::Result<PathBuf> {
+    let text = std::fs::read_to_string(key_file)
+        .with_context(|| format!("reading {}", key_file.display()))?;
+    let seed: [u8; 32] = hex::decode(text.trim())
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .with_context(|| format!("{} is not a 64-character hex key", key_file.display()))?;
+    let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let bytes = std::fs::read(index).with_context(|| format!("reading {}", index.display()))?;
+    let mut sig_name = index.as_os_str().to_owned();
+    sig_name.push(".sig");
+    let sig_path = PathBuf::from(sig_name);
+    let existing: Option<SignatureFile> = match std::fs::read(&sig_path) {
+        Ok(b) => Some(
+            serde_json::from_slice(&b)
+                .with_context(|| format!("reading {}", sig_path.display()))?,
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("reading {}", sig_path.display())),
+    };
+    let sigs = sign(&bytes, &key, existing);
+    let mine = key_id(&key.verifying_key());
+    let others: Vec<&str> = sigs
+        .signatures
+        .iter()
+        .map(|s| s.key_id.as_str())
+        .filter(|id| *id != mine)
+        .collect();
+    if !others.is_empty() {
+        eprintln!(
+            "kept signatures from {}; if index.json changed since they signed, \
+             they must sign again or clients that trust only them will refuse it",
+            others.join(", ")
+        );
+    }
+    std::fs::write(&sig_path, serde_json::to_vec_pretty(&sigs)?)
+        .with_context(|| format!("writing {}", sig_path.display()))?;
+    eprintln!("signed with key {}", key_id(&key.verifying_key()));
+    Ok(sig_path)
 }
 
 async fn daemon(action: DaemonCmd, endpoint: &Endpoint, json: bool) -> anyhow::Result<ExitCode> {
@@ -258,5 +480,21 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn keygen_then_sign_verifies() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let key = dir.path().join("key.hex");
+        let public = keygen(&key).expect("keygen");
+        assert!(keygen(&key).is_err(), "must not overwrite a key");
+
+        let index = dir.path().join("index.json");
+        let body = br#"{"schema":1,"serial":1,"expires":4000000000,"tools":{}}"#;
+        std::fs::write(&index, body).expect("index");
+        let sig = sign_index(&index, &key).expect("sign");
+        let sig_bytes = std::fs::read(sig).expect("sig");
+        javal_env_core::registry::verify_index(body, &sig_bytes, &[public], 1, 0)
+            .expect("verifies");
     }
 }

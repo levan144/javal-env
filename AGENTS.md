@@ -13,7 +13,7 @@ rustup target add x86_64-pc-windows-gnu
 cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
 ```
 
-All four must pass before a pull request. CI also runs `cargo-deny` and an MSRV (1.85)
+All four must pass before a pull request. CI also runs `cargo-deny` and an MSRV (1.89)
 check.
 
 ## Naming (strict)

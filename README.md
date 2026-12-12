@@ -23,7 +23,7 @@ Website: [env.javal.ge](https://env.javal.ge)
 
 ## Install
 
-Not released yet. To build from source you need Rust 1.85 or newer:
+Not released yet. To build from source you need Rust 1.89 or newer:
 
 ```sh
 git clone https://github.com/levan144/javal-env
@@ -48,6 +48,21 @@ jve paths             # where data, config, versions and logs live
 jve which php         # which PHP the current folder resolves to
 jve daemon stop
 ```
+
+### Installing versions
+
+The daemon starts on its own when a command needs it.
+
+```sh
+jve versions --available   # what the registry offers for this machine
+jve install php 8.3        # highest 8.3.x, verified by signature and SHA-256
+jve versions               # installed versions
+jve uninstall php 8.3.14
+```
+
+Every download is checked against a signed index before anything is unpacked. See
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#version-registry) for the format and
+`jve registry keygen` / `jve registry sign` for publishing your own registry.
 
 ### Pinning versions per project
 
