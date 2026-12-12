@@ -23,7 +23,8 @@ fn fake_binary(dest: &Path) {
     #[cfg(windows)]
     {
         let root = std::env::var("SystemRoot").expect("SystemRoot");
-        fs::copy(Path::new(&root).join("System32").join("hostname.exe"), dest).expect("copy");
+        // cmd.exe under another name still runs `/c exit 3`.
+        fs::copy(Path::new(&root).join("System32").join("cmd.exe"), dest).expect("copy");
     }
 }
 
@@ -36,8 +37,10 @@ fn shim_as(home: &Path, name: &str) -> PathBuf {
 }
 
 fn run(home: &Path, shim: &Path) -> std::process::Output {
+    // Both stand-ins exit with code 3, which proves the real binary ran and
+    // its exit code came back through the shim.
     Command::new(shim)
-        .arg("--version")
+        .args(["/c", "exit", "3"])
         .current_dir(home)
         .env("JAVAL_ENV_HOME", home)
         .output()
@@ -57,14 +60,12 @@ fn module_binary_runs_from_its_tool_without_a_map() {
 
     // No shims.json: the built-in modules say mysqld belongs to mysql.
     let out = run(home, &shim_as(home, "mysqld"));
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
     #[cfg(unix)]
-    {
-        assert_eq!(out.status.code(), Some(3), "{out:?}");
-        let text = String::from_utf8_lossy(&out.stdout);
-        assert!(text.contains("ran mysqld --version"), "{text}");
-    }
-    #[cfg(windows)]
-    assert!(out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("ran mysqld"),
+        "{out:?}"
+    );
 }
 
 #[test]
@@ -84,10 +85,7 @@ fn shim_map_names_the_tool() {
     )
     .expect("map");
     let out = run(home, &shim);
-    #[cfg(unix)]
     assert_eq!(out.status.code(), Some(3), "{out:?}");
-    #[cfg(windows)]
-    assert!(out.status.success(), "{out:?}");
 
     // Nothing installed for an unknown name: clear error, exit 127.
     let missing = shim_as(home, "nothing-here");
