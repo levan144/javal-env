@@ -12,7 +12,19 @@
 //! description = "..."
 //! homepage = "https://www.php.net/"
 //! binaries = ["php", "php-cgi"] # each one gets a shim while the module is on
+//!
+//! [[services]]                 # long-running processes the daemon supervises
+//! name = "nginx"               # unique across modules
+//! binary = "nginx"             # resolved inside the selected version
+//! args = ["-p", "{state}/", "-c", "{state}/conf/nginx.conf"]
+//! stop_args = ["-p", "{state}/", "-s", "quit"]   # optional graceful stop
+//! ports = [80, 443]            # checked before start
+//! config = "nginx"             # built-in config the daemon renders first
 //! ```
+//!
+//! Placeholders in `args`: `{version}` (the version folder), `{state}`
+//! (`<data>/services/<name>`), `{logs}` (the logs folder). Arguments are
+//! passed as a list, never through a shell.
 //!
 //! A disabled module keeps its installed versions on disk but has no shims,
 //! cannot install new versions and (from Phase 2) runs no services.
@@ -68,6 +80,12 @@ pub enum ModuleError {
         a: String,
         b: String,
     },
+    #[error("modules {a} and {b} both define service `{service}`")]
+    ServiceClash {
+        service: String,
+        a: String,
+        b: String,
+    },
     #[error("modules {a} and {b} both use tool `{tool}`")]
     ToolClash { tool: String, a: String, b: String },
 }
@@ -96,6 +114,53 @@ pub struct Manifest {
     pub homepage: Option<String>,
     #[serde(default)]
     pub binaries: Vec<String>,
+    #[serde(default)]
+    pub services: Vec<ServiceTemplate>,
+}
+
+/// A process the daemon can run for a module.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceTemplate {
+    pub name: String,
+    pub binary: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Run `binary` with these arguments to ask the service to stop; when
+    /// missing, or when it does not stop in time, the process is ended.
+    #[serde(default)]
+    pub stop_args: Option<Vec<String>>,
+    #[serde(default)]
+    pub ports: Vec<u16>,
+    /// Name of a built-in config the daemon writes before each start.
+    #[serde(default)]
+    pub config: Option<String>,
+}
+
+/// Placeholders allowed in service arguments.
+pub const PLACEHOLDERS: &[&str] = &["{version}", "{state}", "{logs}"];
+
+/// Replace placeholders in `arg`. Paths use `/` so configs written for
+/// Nginx or Apache work on Windows too.
+pub fn expand_arg(arg: &str, version: &Path, state: &Path, logs: &Path) -> String {
+    let slash = |p: &Path| p.to_string_lossy().replace('\\', "/");
+    arg.replace("{version}", &slash(version))
+        .replace("{state}", &slash(state))
+        .replace("{logs}", &slash(logs))
+}
+
+fn check_placeholders(arg: &str) -> bool {
+    let mut rest = arg;
+    while let Some(start) = rest.find('{') {
+        let Some(len) = rest[start..].find('}') else {
+            return false;
+        };
+        if !PLACEHOLDERS.contains(&&rest[start..=start + len]) {
+            return false;
+        }
+        rest = &rest[start + len + 1..];
+    }
+    true
 }
 
 impl Manifest {
@@ -128,6 +193,30 @@ impl Manifest {
             && !h.starts_with("https://")
         {
             return Err(bad(format!("homepage `{h}` must use https")));
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for s in &m.services {
+            if !is_valid_name(&s.name) || s.name.contains('.') {
+                return Err(bad(format!("invalid service name `{}`", s.name)));
+            }
+            if !names.insert(s.name.clone()) {
+                return Err(bad(format!("service `{}` is listed twice", s.name)));
+            }
+            if !is_valid_name(&s.binary) || s.binary.contains('.') {
+                return Err(bad(format!("invalid service binary `{}`", s.binary)));
+            }
+            let all_args = s.args.iter().chain(s.stop_args.iter().flatten());
+            for a in all_args {
+                if !check_placeholders(a) {
+                    return Err(bad(format!(
+                        "service `{}` argument `{a}` uses an unknown placeholder",
+                        s.name
+                    )));
+                }
+            }
+            if s.ports.contains(&0) {
+                return Err(bad(format!("service `{}` lists port 0", s.name)));
+            }
         }
         Ok(m)
     }
@@ -172,6 +261,18 @@ impl Catalog {
     /// binary (a shim can only point at one tool).
     pub fn from_manifests(mut modules: Vec<Manifest>) -> Result<Self, ModuleError> {
         modules.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut services: BTreeMap<&str, &str> = BTreeMap::new();
+        for m in &modules {
+            for s in &m.services {
+                if let Some(other) = services.insert(&s.name, &m.id) {
+                    return Err(ModuleError::ServiceClash {
+                        service: s.name.clone(),
+                        a: other.to_owned(),
+                        b: m.id.clone(),
+                    });
+                }
+            }
+        }
         let mut tools: BTreeMap<&str, &str> = BTreeMap::new();
         let mut binaries: BTreeMap<String, &str> = BTreeMap::new();
         for m in &modules {
@@ -211,6 +312,13 @@ impl Catalog {
     /// The module that owns `tool`.
     pub fn for_tool(&self, tool: &str) -> Option<&Manifest> {
         self.modules.iter().find(|m| m.tool == tool)
+    }
+
+    /// Find a service by name, with the module that owns it.
+    pub fn service(&self, name: &str) -> Option<(&Manifest, &ServiceTemplate)> {
+        self.modules
+            .iter()
+            .find_map(|m| m.services.iter().find(|s| s.name == name).map(|s| (m, s)))
     }
 
     /// The tool that provides `binary` (any module, enabled or not).
@@ -280,6 +388,39 @@ binaries = ["redis-server", "redis-cli"]"#;
             ok.replace("database", "daemon"),
             format!("{ok}\nhomepage = \"http://x.test\""),
             format!("{ok}\nunknown = 1"),
+        ] {
+            assert!(Manifest::parse("bad.toml", &bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn services_parse_and_expand() {
+        let text = r#"id = "com.example.web"
+name = "Web"
+tool = "web"
+category = "web-server"
+[[services]]
+name = "web"
+binary = "web"
+args = ["-c", "{state}/conf/web.conf", "--root={version}"]
+stop_args = ["-s", "quit"]
+ports = [8080]
+"#;
+        let m = Manifest::parse("web.toml", text).expect("valid");
+        let s = &m.services[0];
+        assert_eq!(s.ports, vec![8080]);
+        let got = expand_arg(
+            &s.args[1],
+            Path::new("/v/web/1.0"),
+            Path::new("C:\\data\\services\\web"),
+            Path::new("/logs"),
+        );
+        assert_eq!(got, "C:/data/services/web/conf/web.conf");
+        for bad in [
+            text.replace("{state}/conf", "{home}/conf"),
+            text.replace("{state}/conf", "{state/conf"),
+            text.replace("8080", "0"),
+            text.replace("name = \"web\"\nbinary", "name = \"we b\"\nbinary"),
         ] {
             assert!(Manifest::parse("bad.toml", &bad).is_err(), "{bad}");
         }

@@ -5,3 +5,11 @@ category = "web-server"
 description = "Nginx web server. Default ports 80 and 443."
 homepage = "https://nginx.org/"
 binaries = ["nginx"]
+
+[[services]]
+name = "nginx"
+binary = "nginx"
+args = ["-p", "{state}/", "-c", "conf/nginx.conf", "-e", "logs/error.log", "-g", "daemon off;"]
+stop_args = ["-p", "{state}/", "-c", "conf/nginx.conf", "-e", "logs/error.log", "-s", "quit"]
+ports = [80]
+config = "nginx"

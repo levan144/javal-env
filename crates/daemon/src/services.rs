@@ -1,0 +1,261 @@
+//! Services as clients see them: which ones exist (from module
+//! manifests), which version runs, and the RPC operations on them.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use javal_env_core::config::Config;
+use javal_env_core::module::{Catalog, Manifest, ServiceTemplate, expand_arg};
+use javal_env_core::paths::Paths;
+use javal_env_core::resolve::find_executable;
+use javal_env_core::rpc::ServiceInfo;
+use javal_env_core::version::{Version, installed_versions};
+
+use crate::installer::InstallError;
+use crate::supervisor::{ServiceSpec, Status, SuperviseError, Supervisor, tail};
+
+type Result<T> = std::result::Result<T, InstallError>;
+
+const NGINX_TEMPLATE: &str = include_str!("../templates/nginx.conf");
+const WELCOME_PAGE: &str = "<!doctype html><meta charset=\"utf-8\"><title>Javal Env</title>\
+<h1>Javal Env is running</h1><p>Nginx is serving this page. Add a site to get started.</p>\n";
+
+fn catalog() -> Result<Catalog> {
+    Catalog::builtin().map_err(|e| InstallError::Failed(e.to_string()))
+}
+
+fn enabled(paths: &Paths) -> Result<Vec<String>> {
+    Config::load(&paths.config_file())
+        .map(|c| c.enabled_modules())
+        .map_err(|e| InstallError::Invalid(e.to_string()))
+}
+
+/// Folder for a service's generated config, pid files and temp files.
+pub fn state_dir(paths: &Paths, service: &str) -> PathBuf {
+    paths.data_dir().join("services").join(service)
+}
+
+pub fn log_path(paths: &Paths, service: &str) -> PathBuf {
+    paths.logs_dir().join(format!("{service}.log"))
+}
+
+fn highest_version(paths: &Paths, tool: &str) -> Result<Option<String>> {
+    let versions = installed_versions(&paths.versions_dir(), tool)
+        .map_err(|e| InstallError::Failed(format!("reading versions of {tool}: {e}")))?;
+    Ok(versions
+        .iter()
+        .filter_map(|v| Version::parse(v))
+        .max()
+        .map(|v| v.to_string()))
+}
+
+fn lookup<'a>(catalog: &'a Catalog, name: &str) -> Result<(&'a Manifest, &'a ServiceTemplate)> {
+    catalog
+        .service(name)
+        .ok_or_else(|| InstallError::NotFound(format!("unknown service `{name}`")))
+}
+
+async fn info(
+    paths: &Paths,
+    sup: &Supervisor,
+    m: &Manifest,
+    t: &ServiceTemplate,
+    enabled: &[String],
+) -> Result<ServiceInfo> {
+    let status = sup.status(&t.name).await;
+    let (pid, since, message) = match &status {
+        Status::Running { pid, since } => (Some(*pid), Some(*since), None),
+        Status::Failed { message } => (None, None, Some(message.clone())),
+        _ => (None, None, None),
+    };
+    Ok(ServiceInfo {
+        name: t.name.clone(),
+        module: m.id.clone(),
+        module_enabled: enabled.contains(&m.id),
+        status: status.label().to_owned(),
+        pid,
+        since,
+        version: highest_version(paths, &m.tool)?,
+        ports: t.ports.clone(),
+        message,
+        log: log_path(paths, &t.name).display().to_string(),
+    })
+}
+
+/// Every service of every module, sorted by name.
+pub async fn list(paths: &Paths, sup: &Supervisor) -> Result<Vec<ServiceInfo>> {
+    let catalog = catalog()?;
+    let enabled = enabled(paths)?;
+    let mut out = Vec::new();
+    for m in catalog.all() {
+        for t in &m.services {
+            out.push(info(paths, sup, m, t, &enabled).await?);
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+/// Current state of one service.
+pub async fn get(paths: &Paths, sup: &Supervisor, name: &str) -> Result<ServiceInfo> {
+    let catalog = catalog()?;
+    let (m, t) = lookup(&catalog, name)?;
+    info(paths, sup, m, t, &enabled(paths)?).await
+}
+
+/// Build the spec for `name`: checks the module is on, a version is
+/// installed and its binary exists, and writes the service's config.
+pub fn prepare(paths: &Paths, name: &str) -> Result<ServiceSpec> {
+    let catalog = catalog()?;
+    let (m, t) = lookup(&catalog, name)?;
+    if !enabled(paths)?.contains(&m.id) {
+        return Err(InstallError::Disabled(format!(
+            "module {} is off; turn it on with `jve enable {}`",
+            m.name,
+            m.short_name()
+        )));
+    }
+    let version = highest_version(paths, &m.tool)?.ok_or_else(|| {
+        InstallError::NotFound(format!(
+            "no version of {} is installed; try `jve install {}`",
+            m.name, m.tool
+        ))
+    })?;
+    let version_dir = paths.versions_dir().join(&m.tool).join(&version);
+    let program = find_executable(&version_dir, &t.binary).ok_or_else(|| {
+        InstallError::NotFound(format!(
+            "{} {version} has no `{}` executable",
+            m.name, t.binary
+        ))
+    })?;
+    let state = state_dir(paths, &t.name);
+    let logs = paths.logs_dir();
+    for dir in [state.join("logs"), state.join("temp"), logs.clone()] {
+        fs::create_dir_all(&dir)
+            .map_err(|e| InstallError::Failed(format!("creating {}: {e}", dir.display())))?;
+    }
+    if let Some(config) = &t.config {
+        render_config(config, &version_dir, &state, &logs)?;
+    }
+    let expand = |args: &[String]| -> Vec<String> {
+        args.iter()
+            .map(|a| expand_arg(a, &version_dir, &state, &logs))
+            .collect()
+    };
+    Ok(ServiceSpec {
+        name: t.name.clone(),
+        args: expand(&t.args),
+        stop: t.stop_args.as_ref().map(|a| (program.clone(), expand(a))),
+        program,
+        env: Vec::new(),
+        cwd: state,
+        ports: t.ports.clone(),
+        log: log_path(paths, &t.name),
+    })
+}
+
+/// Write the built-in config `name` for a service.
+fn render_config(name: &str, version_dir: &Path, state: &Path, logs: &Path) -> Result<()> {
+    let write = |path: PathBuf, text: String| -> Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)
+                .map_err(|e| InstallError::Failed(format!("creating {}: {e}", dir.display())))?;
+        }
+        fs::write(&path, text)
+            .map_err(|e| InstallError::Failed(format!("writing {}: {e}", path.display())))
+    };
+    match name {
+        "nginx" => {
+            for sub in ["client_body", "proxy", "fastcgi", "uwsgi", "scgi"] {
+                let d = state.join("temp").join(sub);
+                fs::create_dir_all(&d)
+                    .map_err(|e| InstallError::Failed(format!("creating {}: {e}", d.display())))?;
+            }
+            fs::create_dir_all(state.join("sites")).map_err(|e| {
+                InstallError::Failed(format!("creating {}: {e}", state.join("sites").display()))
+            })?;
+            let text = expand_arg(NGINX_TEMPLATE, version_dir, state, logs);
+            write(state.join("conf").join("nginx.conf"), text)?;
+            let index = state.join("html").join("index.html");
+            if !index.exists() {
+                write(index, WELCOME_PAGE.to_owned())?;
+            }
+            Ok(())
+        }
+        other => Err(InstallError::Failed(format!(
+            "no built-in config named `{other}`"
+        ))),
+    }
+}
+
+pub fn map_supervise(e: SuperviseError) -> InstallError {
+    match e {
+        SuperviseError::PortInUse { .. } => InstallError::PortInUse(e.to_string()),
+        SuperviseError::Spawn { .. } => InstallError::Failed(e.to_string()),
+    }
+}
+
+/// Last lines of a service's log.
+pub fn logs(paths: &Paths, name: &str, lines: usize) -> Result<Vec<String>> {
+    let catalog = catalog()?;
+    lookup(&catalog, name)?;
+    let path = log_path(paths, name);
+    tail(&path, lines.min(5000))
+        .map_err(|e| InstallError::Failed(format!("reading {}: {e}", path.display())))
+}
+
+/// Services that belong to module `id`.
+pub fn of_module(id: &str) -> Vec<String> {
+    Catalog::builtin()
+        .ok()
+        .and_then(|c| {
+            c.all()
+                .iter()
+                .find(|m| m.id == id)
+                .map(|m| m.services.iter().map(|s| s.name.clone()).collect())
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nginx_spec_and_config() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let paths = Paths::under(dir.path());
+        // Not installed yet.
+        assert!(matches!(
+            prepare(&paths, "nginx"),
+            Err(InstallError::NotFound(_))
+        ));
+        let v = paths.versions_dir().join("nginx").join("1.27.3");
+        fs::create_dir_all(&v).expect("mkdir");
+        fs::write(
+            v.join(format!("nginx{}", std::env::consts::EXE_SUFFIX)),
+            b"",
+        )
+        .expect("exe");
+        let spec = prepare(&paths, "nginx").expect("spec");
+        assert_eq!(spec.ports, vec![80]);
+        assert!(spec.args.contains(&"daemon off;".to_owned()));
+        assert!(
+            spec.stop
+                .as_ref()
+                .expect("stop")
+                .1
+                .contains(&"quit".to_owned())
+        );
+        let conf =
+            fs::read_to_string(state_dir(&paths, "nginx").join("conf/nginx.conf")).expect("conf");
+        assert!(conf.contains("listen       127.0.0.1:80"), "{conf}");
+        assert!(!conf.contains("{state}") && !conf.contains("{version}"));
+        assert!(!conf.contains('\\'), "paths use forward slashes");
+        assert!(state_dir(&paths, "nginx").join("html/index.html").is_file());
+        assert!(matches!(
+            prepare(&paths, "nope"),
+            Err(InstallError::NotFound(_))
+        ));
+    }
+}

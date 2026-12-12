@@ -1,0 +1,164 @@
+//! Supervisor end to end with a real child process. The child is this test
+//! binary run again with `JAVAL_ENV_TEST_FAKE` set, so the test works the
+//! same on Windows and Unix without extra programs.
+
+use std::io::Write;
+use std::path::Path;
+use std::time::Duration;
+
+use javal_env_daemon::supervisor::{ServiceSpec, Status, SuperviseError, Supervisor, tail};
+
+const FAKE_ENV: &str = "JAVAL_ENV_TEST_FAKE";
+
+/// Body of the fake service. A no-op in normal test runs.
+#[test]
+fn fake_service_main() {
+    let Ok(mode) = std::env::var(FAKE_ENV) else {
+        return;
+    };
+    println!("fake up mode={mode}");
+    let _ = std::io::stdout().flush();
+    if mode == "crash" {
+        std::process::exit(3);
+    }
+    loop {
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}
+
+fn spec(dir: &Path, name: &str, mode: &str, ports: Vec<u16>) -> ServiceSpec {
+    ServiceSpec {
+        name: name.into(),
+        program: std::env::current_exe().expect("test exe"),
+        args: vec![
+            "--exact".into(),
+            "fake_service_main".into(),
+            "--nocapture".into(),
+            "--test-threads=1".into(),
+        ],
+        env: vec![(FAKE_ENV.into(), mode.into())],
+        cwd: dir.to_path_buf(),
+        stop: None,
+        ports,
+        log: dir.join("logs").join(format!("{name}.log")),
+    }
+}
+
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+            .expect("tasklist");
+        String::from_utf8_lossy(&out.stdout).contains(&pid.to_string())
+    }
+}
+
+async fn wait_for(sup: &Supervisor, name: &str, want: &str) -> Status {
+    for _ in 0..200 {
+        let s = sup.status(name).await;
+        if s.label() == want {
+            return s;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!(
+        "{name} never became {want}; now {:?}",
+        sup.status(name).await
+    );
+}
+
+#[tokio::test]
+async fn start_logs_stop() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let sup = Supervisor::new(Duration::from_millis(50), Duration::from_secs(2));
+    let s = sup
+        .start(spec(dir.path(), "web", "run", vec![]))
+        .await
+        .expect("start");
+    let Status::Running { pid, .. } = s else {
+        panic!("not running: {s:?}");
+    };
+    // Starting again is a no-op.
+    assert_eq!(
+        sup.start(spec(dir.path(), "web", "run", vec![]))
+            .await
+            .expect("again"),
+        s
+    );
+    let log = dir.path().join("logs/web.log");
+    let mut seen = false;
+    for _ in 0..100 {
+        if tail(&log, 50)
+            .expect("tail")
+            .iter()
+            .any(|l| l.contains("fake up mode=run"))
+        {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(seen, "service output reaches its log");
+    sup.stop("web").await;
+    assert_eq!(sup.status("web").await, Status::Stopped);
+    for _ in 0..40 {
+        if !pid_alive(pid) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!pid_alive(pid), "process {pid} is gone after stop");
+}
+
+#[tokio::test]
+async fn crashing_service_is_restarted_then_marked_failed() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let sup = Supervisor::new(Duration::from_millis(10), Duration::from_secs(2));
+    sup.start(spec(dir.path(), "bad", "crash", vec![]))
+        .await
+        .expect("start");
+    let Status::Failed { message } = wait_for(&sup, "bad", "failed").await else {
+        unreachable!("wait_for checked the label");
+    };
+    assert!(message.contains("exited 5 times"), "{message}");
+    let starts = tail(&dir.path().join("logs/bad.log"), 100)
+        .expect("tail")
+        .iter()
+        .filter(|l| l.contains("fake up"))
+        .count();
+    assert_eq!(starts, 5, "started once plus four restarts");
+}
+
+#[tokio::test]
+async fn busy_port_is_refused() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let busy = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+    let port = busy.local_addr().expect("addr").port();
+    let sup = Supervisor::new(Duration::from_millis(10), Duration::from_secs(2));
+    let err = sup
+        .start(spec(dir.path(), "web", "run", vec![port]))
+        .await
+        .expect_err("port busy");
+    assert!(matches!(err, SuperviseError::PortInUse { port: p, .. } if p == port));
+    assert_eq!(sup.status("web").await, Status::Stopped);
+}
+
+#[tokio::test]
+async fn stop_all_ends_everything() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let sup = Supervisor::new(Duration::from_millis(10), Duration::from_secs(2));
+    for name in ["a", "b"] {
+        sup.start(spec(dir.path(), name, "run", vec![]))
+            .await
+            .expect("start");
+    }
+    sup.stop_all().await;
+    assert!(sup.names().await.is_empty());
+    assert_eq!(sup.status("a").await, Status::Stopped);
+}

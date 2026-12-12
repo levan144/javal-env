@@ -49,6 +49,8 @@ pub enum InstallError {
     Failed(String),
     #[error("{0}")]
     Disabled(String),
+    #[error("{0}")]
+    PortInUse(String),
 }
 
 impl InstallError {
@@ -60,6 +62,7 @@ impl InstallError {
             Self::Registry(_) => code::REGISTRY,
             Self::Failed(_) => code::INSTALL_FAILED,
             Self::Disabled(_) => code::MODULE_DISABLED,
+            Self::PortInUse(_) => code::PORT_IN_USE,
         }
     }
 }

@@ -21,7 +21,7 @@ child processes; the desktop app, the CLI and the MCP server only send it reques
 | Crate | Role | Status |
 | --- | --- | --- |
 | `javal-env-core` | Paths, config, project files, version matching, registry index and signatures, module manifests, JSON-RPC types, IPC transport (`ipc` feature) | Phase 0, 1a, 1b |
-| `javal-env-daemon` | `javal-envd`: IPC server, request dispatch, installer, modules and shims; later the supervisor | Phase 0, 1a, 1b |
+| `javal-env-daemon` | `javal-envd`: IPC server, request dispatch, installer, modules and shims, service supervisor | Phase 0, 1, 2a |
 | `javal-env-cli` | `javal-env` and `jve` binaries | Phase 0 |
 | `javal-env-shim` | Per-tool launcher that picks the project's version | Phase 0 |
 
@@ -38,9 +38,10 @@ are split out once their boundaries are stable.
 - Framing: one JSON-RPC 2.0 message per line, at most 1 MiB.
 - Methods so far: `daemon.ping`, `daemon.status`, `daemon.shutdown`,
   `versions.installed`, `versions.available`, `versions.install`, `versions.remove`,
-  `modules.list`, `modules.enable`, `modules.disable`.
+  `modules.list`, `modules.enable`, `modules.disable`, `services.list`, `services.start`,
+  `services.stop`, `services.restart`, `services.logs`.
 - Error codes beyond JSON-RPC's own: `-32001` registry, `-32002` not found, `-32003`
-  install failed, `-32004` module is off.
+  install failed, `-32004` module is off, `-32005` port in use.
 
 ## Version registry
 
@@ -92,6 +93,27 @@ switch: one copy of `javal-env-shim` per binary of each enabled module with at l
 installed version, plus `shims/shims.json` mapping each shim to its tool, which the shim
 reads to find `mysqld` under `versions/mysql/`. A shim that is running on Windows is
 renamed into `<data>/tmp` and deleted by the next sweep.
+
+## Services
+
+A manifest can declare `[[services]]`: `name`, `binary` (found in the highest installed
+version), `args` with the placeholders `{version}`, `{state}` (`<data>/services/<name>`) and
+`{logs}`, optional `stop_args` for a graceful stop, `ports` and `config` (a built-in config
+the daemon writes before every start). Arguments are a list and never go through a shell.
+
+The supervisor runs one tokio task per service that waits on the child; nothing polls.
+Output goes to `<logs>/<name>.log` (rotated at 10 MiB). Ports are checked on 127.0.0.1
+before start. A service that exits by itself restarts after 1, 2, 4 ... 30 s and is marked
+failed after 5 exits in 2 minutes. Stop runs `stop_args` (or SIGTERM on Unix), waits 10 s,
+then kills the whole tree.
+
+- Windows: each service has its own Job Object with `KILL_ON_JOB_CLOSE`, so workers and
+  children die with it, and with the daemon. Services start without a console window.
+- Unix: each service leads its own process group.
+
+Turning a module off stops its services. Daemon shutdown stops all services. Nginx is the
+first service: the daemon writes `services/nginx/conf/nginx.conf` (listens on
+`127.0.0.1:80`, includes `services/nginx/sites/*.conf`) and a welcome page.
 
 ## Phase plan
 

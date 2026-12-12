@@ -1,0 +1,380 @@
+//! Runs services (Nginx, php-cgi, MariaDB, ...) and keeps them alive.
+//!
+//! One tokio task per running service waits on the child process; nothing
+//! polls. Output goes to `<logs>/<service>.log`. A service that exits on its
+//! own is restarted with growing delays (1 s, 2 s, 4 s ... 30 s); after
+//! [`MAX_CRASHES`] crashes within [`CRASH_WINDOW`] it is marked failed and
+//! left alone until someone starts it again.
+
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use tokio::process::Command;
+use tokio::sync::{Mutex, watch};
+use tokio::task::JoinHandle;
+use tracing::{info, warn};
+
+use crate::process::{Group, prepare};
+
+/// Crashes allowed within [`CRASH_WINDOW`] before giving up.
+pub const MAX_CRASHES: u32 = 5;
+pub const CRASH_WINDOW: Duration = Duration::from_secs(120);
+/// How long a service gets to stop before it is killed.
+pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Logs larger than this are rotated to `<name>.log.1` at start.
+const LOG_ROTATE_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Everything needed to run one service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceSpec {
+    pub name: String,
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub cwd: PathBuf,
+    /// Graceful stop: run this program with these arguments.
+    pub stop: Option<(PathBuf, Vec<String>)>,
+    pub ports: Vec<u16>,
+    pub log: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Status {
+    Stopped,
+    Running {
+        pid: u32,
+        since: u64,
+    },
+    /// Crashed; waiting before the next start.
+    Restarting {
+        crashes: u32,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+impl Status {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Stopped => "stopped",
+            Self::Running { .. } => "running",
+            Self::Restarting { .. } => "restarting",
+            Self::Failed { .. } => "failed",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Entry {
+    status: Arc<StdMutex<Status>>,
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SuperviseError {
+    #[error("port {port} is already in use, so {service} cannot start")]
+    PortInUse { service: String, port: u16 },
+    #[error("cannot start {service}: {message}")]
+    Spawn { service: String, message: String },
+}
+
+/// All supervised services of this daemon.
+#[derive(Debug)]
+pub struct Supervisor {
+    entries: Mutex<HashMap<String, Entry>>,
+    backoff_base: Duration,
+    stop_timeout: Duration,
+}
+
+impl Default for Supervisor {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(1), STOP_TIMEOUT)
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
+fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl Supervisor {
+    /// `backoff_base` is the first restart delay and `stop_timeout` how
+    /// long a stop may take before the tree is killed (tests use short ones).
+    pub fn new(backoff_base: Duration, stop_timeout: Duration) -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            backoff_base,
+            stop_timeout,
+        }
+    }
+
+    /// Current status of `name`.
+    pub async fn status(&self, name: &str) -> Status {
+        let entries = self.entries.lock().await;
+        entries
+            .get(name)
+            .map(|e| lock(&e.status).clone())
+            .unwrap_or(Status::Stopped)
+    }
+
+    /// Start a service. Returns once the first process is running (or
+    /// failed to spawn). Starting a running service does nothing.
+    pub async fn start(&self, spec: ServiceSpec) -> Result<Status, SuperviseError> {
+        let mut entries = self.entries.lock().await;
+        if let Some(e) = entries.get(&spec.name) {
+            let current = lock(&e.status).clone();
+            if matches!(current, Status::Running { .. } | Status::Restarting { .. }) {
+                return Ok(current);
+            }
+        }
+        for port in &spec.ports {
+            if std::net::TcpListener::bind(("127.0.0.1", *port)).is_err() {
+                return Err(SuperviseError::PortInUse {
+                    service: spec.name.clone(),
+                    port: *port,
+                });
+            }
+        }
+        let first = spawn_once(&spec).map_err(|message| SuperviseError::Spawn {
+            service: spec.name.clone(),
+            message,
+        })?;
+        let status = Arc::new(StdMutex::new(Status::Running {
+            pid: first.pid,
+            since: now_secs(),
+        }));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let name = spec.name.clone();
+        let timings = (self.backoff_base, self.stop_timeout);
+        let task = tokio::spawn(run(spec, first, status.clone(), stop_rx, timings));
+        let now = lock(&status).clone();
+        entries.insert(
+            name,
+            Entry {
+                status,
+                stop: stop_tx,
+                task,
+            },
+        );
+        Ok(now)
+    }
+
+    /// Stop a service and wait until its processes are gone.
+    pub async fn stop(&self, name: &str) {
+        let entry = self.entries.lock().await.remove(name);
+        if let Some(e) = entry {
+            let _ = e.stop.send(true);
+            // The task itself kills after STOP_TIMEOUT; this is a backstop.
+            let _ = tokio::time::timeout(self.stop_timeout * 3, e.task).await;
+        }
+    }
+
+    /// Stop every service (daemon shutdown).
+    pub async fn stop_all(&self) {
+        let names: Vec<String> = self.entries.lock().await.keys().cloned().collect();
+        let stops = names.iter().map(|n| self.stop(n));
+        for s in stops {
+            s.await;
+        }
+    }
+
+    /// Names of services this supervisor knows about.
+    pub async fn names(&self) -> Vec<String> {
+        self.entries.lock().await.keys().cloned().collect()
+    }
+}
+
+#[derive(Debug)]
+struct Spawned {
+    child: tokio::process::Child,
+    group: Group,
+    pid: u32,
+}
+
+fn open_log(path: &Path) -> std::io::Result<fs::File> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    if fs::metadata(path).is_ok_and(|m| m.len() > LOG_ROTATE_BYTES) {
+        let mut old = path.as_os_str().to_owned();
+        old.push(".1");
+        let _ = fs::rename(path, PathBuf::from(old));
+    }
+    OpenOptions::new().create(true).append(true).open(path)
+}
+
+fn spawn_once(spec: &ServiceSpec) -> Result<Spawned, String> {
+    let log = open_log(&spec.log).map_err(|e| format!("opening {}: {e}", spec.log.display()))?;
+    let err_log = log
+        .try_clone()
+        .map_err(|e| format!("opening {}: {e}", spec.log.display()))?;
+    let mut cmd = Command::new(&spec.program);
+    cmd.args(&spec.args)
+        .current_dir(&spec.cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(err_log));
+    for (k, v) in &spec.env {
+        cmd.env(k, v);
+    }
+    prepare(&mut cmd);
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("running {}: {e}", spec.program.display()))?;
+    let pid = child.id().unwrap_or_default();
+    let group = Group::adopt(&child).map_err(|e| format!("controlling process {pid}: {e}"))?;
+    info!(service = %spec.name, pid, "service started");
+    Ok(Spawned { child, group, pid })
+}
+
+/// Supervise one service until asked to stop.
+async fn run(
+    spec: ServiceSpec,
+    mut current: Spawned,
+    status: Arc<StdMutex<Status>>,
+    mut stop: watch::Receiver<bool>,
+    (backoff_base, stop_timeout): (Duration, Duration),
+) {
+    let mut crashes: Vec<Instant> = Vec::new();
+    loop {
+        let exited = tokio::select! {
+            exit = current.child.wait() => Some(match exit {
+                Ok(s) => s.to_string(),
+                Err(e) => e.to_string(),
+            }),
+            _ = stop.wait_for(|s| *s) => None,
+        };
+        let Some(detail) = exited else {
+            graceful_stop(&spec, &mut current, stop_timeout).await;
+            *lock(&status) = Status::Stopped;
+            info!(service = %spec.name, "service stopped");
+            return;
+        };
+        // Make sure no orphaned children keep ports open.
+        current.group.kill();
+        let now = Instant::now();
+        crashes.retain(|t| now.duration_since(*t) < CRASH_WINDOW);
+        crashes.push(now);
+        let count = u32::try_from(crashes.len()).unwrap_or(u32::MAX);
+        warn!(service = %spec.name, %detail, crashes = count, "service exited");
+        if count >= MAX_CRASHES {
+            *lock(&status) = Status::Failed {
+                message: format!(
+                    "exited {count} times in {} s (last: {detail}); see {}",
+                    CRASH_WINDOW.as_secs(),
+                    spec.log.display()
+                ),
+            };
+            return;
+        }
+        *lock(&status) = Status::Restarting { crashes: count };
+        let delay = (backoff_base * 2u32.saturating_pow(count - 1)).min(Duration::from_secs(30));
+        let stopped = tokio::select! {
+            _ = tokio::time::sleep(delay) => false,
+            _ = stop.wait_for(|s| *s) => true,
+        };
+        if stopped {
+            *lock(&status) = Status::Stopped;
+            return;
+        }
+        match spawn_once(&spec) {
+            Ok(next) => {
+                *lock(&status) = Status::Running {
+                    pid: next.pid,
+                    since: now_secs(),
+                };
+                current = next;
+            }
+            Err(message) => {
+                *lock(&status) = Status::Failed { message };
+                return;
+            }
+        }
+    }
+}
+
+async fn graceful_stop(spec: &ServiceSpec, current: &mut Spawned, timeout: Duration) {
+    if let Some((program, args)) = &spec.stop {
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .current_dir(&spec.cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        prepare(&mut cmd);
+        if let Ok(mut c) = cmd.spawn() {
+            let _ = tokio::time::timeout(timeout, c.wait()).await;
+        }
+    } else {
+        current.group.terminate();
+    }
+    if tokio::time::timeout(timeout, current.child.wait())
+        .await
+        .is_err()
+    {
+        warn!(service = %spec.name, "service did not stop in time; ending it");
+    }
+    current.group.kill();
+    let _ = current.child.wait().await;
+}
+
+/// The last `lines` lines of a log file (reads at most the last 256 KiB).
+pub fn tail(path: &Path, lines: usize) -> std::io::Result<Vec<String>> {
+    let mut f = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let len = f.metadata()?.len();
+    let start = len.saturating_sub(256 * 1024);
+    f.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf)?;
+    let text = String::from_utf8_lossy(&buf);
+    let mut all: Vec<&str> = text.lines().collect();
+    if start > 0 && !all.is_empty() {
+        all.remove(0); // probably a partial line
+    }
+    let from = all.len().saturating_sub(lines);
+    Ok(all[from..].iter().map(|s| (*s).to_owned()).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tail_returns_last_lines() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let p = dir.path().join("x.log");
+        assert!(tail(&p, 5).expect("missing").is_empty());
+        fs::write(&p, "a\nb\nc\nd\n").expect("write");
+        assert_eq!(tail(&p, 2).expect("tail"), vec!["c", "d"]);
+        assert_eq!(tail(&p, 10).expect("tail").len(), 4);
+    }
+
+    #[test]
+    fn big_logs_rotate_on_open() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let p = dir.path().join("svc.log");
+        let f = fs::File::create(&p).expect("create");
+        f.set_len(LOG_ROTATE_BYTES + 1).expect("grow");
+        drop(f);
+        open_log(&p).expect("open");
+        assert!(dir.path().join("svc.log.1").is_file());
+        assert_eq!(fs::metadata(&p).expect("meta").len(), 0);
+    }
+}

@@ -120,6 +120,14 @@ pub fn resolve_binary(
     })
 }
 
+/// The executable `name` inside a version folder (`<root>/<name>` or
+/// `<root>/bin/<name>`, with `.exe` on Windows).
+pub fn find_executable(root: &Path, name: &str) -> Option<PathBuf> {
+    executable_candidates(root, name)
+        .into_iter()
+        .find(|p| p.is_file())
+}
+
 fn executable_candidates(root: &Path, tool: &str) -> Vec<PathBuf> {
     let file = format!("{tool}{}", std::env::consts::EXE_SUFFIX);
     vec![root.join(&file), root.join("bin").join(&file)]
