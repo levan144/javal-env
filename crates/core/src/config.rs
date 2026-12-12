@@ -70,11 +70,16 @@ impl Config {
 
     /// Registry URL after applying the environment override. Always ends with `/`.
     pub fn registry_url(&self) -> String {
-        let url = std::env::var(REGISTRY_ENV)
-            .ok()
-            .filter(|v| !v.is_empty())
+        self.registry_url_with(std::env::var(REGISTRY_ENV).ok())
+    }
+
+    /// [`Self::registry_url`] with the environment value passed in.
+    pub fn registry_url_with(&self, env: Option<String>) -> String {
+        let url = env
+            .filter(|v| !v.trim().is_empty())
             .or_else(|| self.registry.url.clone())
             .unwrap_or_else(|| DEFAULT_REGISTRY_URL.to_owned());
+        let url = url.trim().to_owned();
         if url.ends_with('/') {
             url
         } else {
@@ -84,9 +89,19 @@ impl Config {
 
     /// Built-in keys, keys from the file and keys from the environment.
     pub fn trusted_keys(&self) -> Vec<String> {
+        self.trusted_keys_with(std::env::var(TRUSTED_KEYS_ENV).ok())
+    }
+
+    /// [`Self::trusted_keys`] with the environment value passed in.
+    pub fn trusted_keys_with(&self, env: Option<String>) -> Vec<String> {
         let mut keys: Vec<String> = OFFICIAL_KEYS.iter().map(|k| (*k).to_owned()).collect();
-        keys.extend(self.registry.trusted_keys.iter().cloned());
-        if let Ok(extra) = std::env::var(TRUSTED_KEYS_ENV) {
+        keys.extend(
+            self.registry
+                .trusted_keys
+                .iter()
+                .map(|k| k.trim().to_owned()),
+        );
+        if let Some(extra) = env {
             keys.extend(
                 extra
                     .split(',')
@@ -104,6 +119,30 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn env_overrides_registry_url_and_adds_slash() {
+        let mut c = Config::default();
+        assert_eq!(c.registry_url_with(None), DEFAULT_REGISTRY_URL);
+        c.registry.url = Some("https://mirror.test/reg".into());
+        assert_eq!(c.registry_url_with(None), "https://mirror.test/reg/");
+        assert_eq!(
+            c.registry_url_with(Some("".into())),
+            "https://mirror.test/reg/"
+        );
+        assert_eq!(c.registry_url_with(Some("file:///x/".into())), "file:///x/");
+    }
+
+    #[test]
+    fn env_keys_are_merged_split_and_deduplicated() {
+        let mut c = Config::default();
+        c.registry.trusted_keys = vec!["bb".into(), " aa ".into()];
+        assert_eq!(
+            c.trusted_keys_with(Some(" cc, ,aa".into())),
+            vec!["aa", "bb", "cc"]
+        );
+        assert_eq!(c.trusted_keys_with(None), vec!["aa", "bb"]);
+    }
 
     #[test]
     fn missing_file_is_default() {

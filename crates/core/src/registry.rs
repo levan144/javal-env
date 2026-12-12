@@ -246,7 +246,13 @@ impl Index {
                         return bad(format!("{what}: size {} out of range", a.size));
                     }
                     let relative = !a.url.contains("://");
-                    if relative && (a.url.starts_with('/') || a.url.split('/').any(|p| p == "..")) {
+                    // Relative URLs: plain `a/b.zip` segments only, so no
+                    // encoding, backslash or drive trick can leave the registry.
+                    let unsafe_relative = a.url.contains(['\\', '%', '?', '#', ':'])
+                        || a.url
+                            .split('/')
+                            .any(|p| p.is_empty() || p == ".." || p == ".");
+                    if relative && unsafe_relative {
                         return bad(format!("{what}: relative url must stay under the registry"));
                     }
                     if !relative && !a.url.starts_with("https://") {
@@ -420,6 +426,10 @@ mod tests {
             ("http://example.test/a.zip", 10, sha.as_str()),
             ("../../evil.zip", 10, sha.as_str()),
             ("/abs.zip", 10, sha.as_str()),
+            ("..\\..\\evil.zip", 10, sha.as_str()),
+            ("%2e%2e/evil.zip", 10, sha.as_str()),
+            ("a//b.zip", 10, sha.as_str()),
+            ("C:evil.zip", 10, sha.as_str()),
             ("a.zip", 0, sha.as_str()),
             ("a.zip", 10, "ABC"),
         ] {

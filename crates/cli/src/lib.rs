@@ -339,9 +339,24 @@ fn sign_index(index: &Path, key_file: &Path) -> anyhow::Result<PathBuf> {
             serde_json::from_slice(&b)
                 .with_context(|| format!("reading {}", sig_path.display()))?,
         ),
-        Err(_) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("reading {}", sig_path.display())),
     };
     let sigs = sign(&bytes, &key, existing);
+    let mine = key_id(&key.verifying_key());
+    let others: Vec<&str> = sigs
+        .signatures
+        .iter()
+        .map(|s| s.key_id.as_str())
+        .filter(|id| *id != mine)
+        .collect();
+    if !others.is_empty() {
+        eprintln!(
+            "kept signatures from {}; if index.json changed since they signed, \
+             they must sign again or clients that trust only them will refuse it",
+            others.join(", ")
+        );
+    }
     std::fs::write(&sig_path, serde_json::to_vec_pretty(&sigs)?)
         .with_context(|| format!("writing {}", sig_path.display()))?;
     eprintln!("signed with key {}", key_id(&key.verifying_key()));

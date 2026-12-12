@@ -57,13 +57,15 @@ The daemon accepts an index only if a trusted key signed it, it has not expired 
 `serial` is not below the highest one it accepted before (stored in
 `<data>/registry/state.json`), which blocks rollback to an old index. Trusted keys are the
 built-in official keys (none until the official key exists), `trusted_keys` in
-`config.toml` and `JAVAL_ENV_TRUSTED_KEYS`.
+`config.toml` and `JAVAL_ENV_TRUSTED_KEYS`. Both environment variables are read by the daemon, so they
+take effect when it starts (`jve daemon stop` first if it is already running).
 
 Install steps: pick the highest version matching the request for this platform, stream
 the archive into `<data>/tmp/install-*` while hashing, compare size and SHA-256, unzip
-(entries must stay inside the target, links refused, setuid bits dropped, 8 GiB cap,
-a single top folder is stripped), write `.javal-env-install.json`, then rename into
-`versions/<tool>/<version>`. Installs and removals run one at a time.
+(entries must stay inside the target, links refused, setuid bits dropped, 8 GiB cap), write `.javal-env-install.json`, then rename into
+`versions/<tool>/<version>`. Installs and removals run one at a time. A single top
+folder is stripped only when its name contains the tool or version. Downloads time out
+after 60 s without data. Leftover staging folders are swept when the daemon starts.
 `file://` registries work for mirrors and tests. HTTPS uses the OS TLS stack (SChannel on
 Windows) with the system root store.
 

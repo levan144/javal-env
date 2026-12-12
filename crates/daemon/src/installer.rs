@@ -28,7 +28,7 @@ use javal_env_core::version::{Version, VersionRequest, installed_versions};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tracing::info;
+use tracing::{info, warn};
 
 /// Largest index or signature file we accept.
 const MAX_INDEX_BYTES: u64 = 16 * 1024 * 1024;
@@ -104,16 +104,38 @@ fn check_tool(tool: &str) -> Result<()> {
     }
 }
 
+static REGISTRY_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A missing file means a first run. Anything else is an error: silently
+/// starting from serial 0 would switch off rollback protection.
+fn read_registry_state(path: &Path) -> Result<RegistryState> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+            InstallError::Registry(format!(
+                "{} is damaged ({e}); delete it to trust the registry from scratch",
+                path.display()
+            ))
+        }),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(RegistryState::default()),
+        Err(e) => Err(InstallError::Registry(format!(
+            "reading {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
 /// Fetch and verify the registry index named by the config.
 pub fn load_index(paths: &Paths) -> Result<(Index, String)> {
     let config = load_config(paths)?;
     let base = config.registry_url();
     let keys = config.trusted_keys();
     let state_file = paths.data_dir().join("registry").join("state.json");
-    let mut state: RegistryState = match fs::read(&state_file) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-        Err(_) => RegistryState::default(),
-    };
+    // One registry check at a time, so two requests cannot lower the stored
+    // serial by writing in the wrong order.
+    let _guard = REGISTRY_STATE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = read_registry_state(&state_file)?;
     let min_serial = state.serials.get(&base).copied().unwrap_or(0);
 
     let index_bytes = fetch_bytes(&format!("{base}{INDEX_FILE}"), MAX_INDEX_BYTES)?;
@@ -244,7 +266,7 @@ pub fn install(paths: &Paths, tool: &str, request: Option<&str>) -> Result<Insta
     download_verified(&url, artifact, &archive)?;
     let unpacked = staging.path().join("unpacked");
     match artifact.format {
-        ArchiveFormat::Zip => extract_zip(&archive, &unpacked)?,
+        ArchiveFormat::Zip => extract_zip(&archive, &unpacked, &[tool, &version])?,
     }
     let record = InstallRecord {
         tool: tool.to_owned(),
@@ -300,9 +322,32 @@ pub fn remove(paths: &Paths, tool: &str, version: &str) -> Result<()> {
         "removing {} (is it in use?)",
         target.display()
     )))?;
-    fs::remove_dir_all(&trash).map_err(io_err(format!("deleting {}", trash.display())))?;
+    // The version is gone once the rename succeeded. A file still locked
+    // (antivirus, a running process) is cleaned up by the next sweep.
+    if let Err(e) = fs::remove_dir_all(&trash) {
+        warn!(path = %trash.display(), error = %e, "could not delete removed version yet");
+    }
     info!(%tool, %version, "removed");
     Ok(())
+}
+
+/// Delete leftovers of interrupted installs and removals. Called at daemon
+/// start, before any install can run.
+pub fn sweep_tmp(paths: &Paths) {
+    let tmp_root = paths.data_dir().join("tmp");
+    let Ok(entries) = fs::read_dir(&tmp_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if (name.starts_with("install-") || name.starts_with("remove-"))
+            && entry.file_type().is_ok_and(|t| t.is_dir())
+            && let Err(e) = fs::remove_dir_all(entry.path())
+        {
+            warn!(path = %entry.path().display(), error = %e, "could not delete leftover");
+        }
+    }
 }
 
 fn artifact_url(base: &str, artifact: &Artifact) -> String {
@@ -317,6 +362,7 @@ fn artifact_url(base: &str, artifact: &Artifact) -> String {
 /// over HTTPS.
 fn open_url(url: &str, limit: u64) -> Result<Box<dyn Read>> {
     if let Some(path) = file_url_path(url) {
+        let path = path?;
         let file = File::open(&path).map_err(io_err(format!("opening {}", path.display())))?;
         return Ok(Box::new(file.take(limit)));
     }
@@ -344,19 +390,66 @@ fn agent() -> ureq::Agent {
                 .build(),
         )
         .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
+        // A stalled server must not hold the install lock forever.
+        .timeout_per_read(Some(Duration::from_secs(60)))
         .user_agent(format!("javal-env/{}", javal_env_core::VERSION))
         .build()
         .into()
 }
 
-fn file_url_path(url: &str) -> Option<PathBuf> {
+/// Map a `file://` URL to a path: `file:///C:/x` → `C:/x`, `file:///srv/x` →
+/// `/srv/x`, `file://localhost/...` is local, `file://host/share/...` is a UNC
+/// path on Windows. `%XX` escapes are decoded. `None` for other schemes;
+/// `Some(Err)` for file URLs that cannot be used.
+fn file_url_path(url: &str) -> Option<Result<PathBuf>> {
     let rest = url.strip_prefix("file://")?;
-    // `file:///C:/x` on Windows becomes `C:/x`.
-    let bytes = rest.as_bytes();
-    if bytes.len() > 2 && bytes[0] == b'/' && bytes[2] == b':' && bytes[1].is_ascii_alphabetic() {
-        return Some(PathBuf::from(&rest[1..]));
+    Some(
+        parse_file_url(rest)
+            .ok_or_else(|| InstallError::Invalid(format!("`{url}` is not a usable file:// URL"))),
+    )
+}
+
+fn parse_file_url(rest: &str) -> Option<PathBuf> {
+    let split = rest.find('/')?;
+    let (host, path) = rest.split_at(split);
+    let path = percent_decode(path)?;
+    if path.contains('\0') {
+        return None;
     }
-    Some(PathBuf::from(rest))
+    let local = host.is_empty() || host.eq_ignore_ascii_case("localhost");
+    if !local {
+        return if cfg!(windows) {
+            Some(PathBuf::from(format!(
+                r"\\{host}{}",
+                path.replace('/', "\\")
+            )))
+        } else {
+            None
+        };
+    }
+    let b = path.as_bytes();
+    if b.len() > 2 && b[2] == b':' && b[1].is_ascii_alphabetic() {
+        return Some(PathBuf::from(&path[1..]));
+    }
+    Some(PathBuf::from(path))
+}
+
+fn percent_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = s.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 fn fetch_bytes(url: &str, limit: u64) -> Result<Vec<u8>> {
@@ -419,9 +512,11 @@ fn download_verified(url: &str, artifact: &Artifact, dest: &Path) -> Result<()> 
     Ok(())
 }
 
-/// Unpack `archive` into `dest`. If every entry sits under one top folder,
-/// that folder is stripped so `php-8.3.14-win/php.exe` lands at `dest/php.exe`.
-pub fn extract_zip(archive: &Path, dest: &Path) -> Result<()> {
+/// Unpack `archive` into `dest`. If every entry sits under one top folder
+/// whose name contains one of `wrapper_hints` (the tool or version), that
+/// folder is stripped so `php-8.3.14-win/php.exe` lands at `dest/php.exe`,
+/// while an archive of only `bin/...` keeps its layout.
+pub fn extract_zip(archive: &Path, dest: &Path, wrapper_hints: &[&str]) -> Result<()> {
     let file = File::open(archive).map_err(io_err(format!("opening {}", archive.display())))?;
     let mut zip = zip::ZipArchive::new(file)
         .map_err(|e| InstallError::Failed(format!("reading {}: {e}", archive.display())))?;
@@ -460,7 +555,12 @@ pub fn extract_zip(archive: &Path, dest: &Path) -> Result<()> {
         }
         names.push((path, entry.is_dir()));
     }
-    let strip = common_root(&names);
+    let strip = common_root(&names).filter(|root| {
+        let name = root.to_string_lossy().to_ascii_lowercase();
+        wrapper_hints
+            .iter()
+            .any(|h| !h.is_empty() && name.contains(&h.to_ascii_lowercase()))
+    });
 
     fs::create_dir_all(dest).map_err(io_err(format!("creating {}", dest.display())))?;
     let mut unpacked: u64 = 0;
@@ -526,9 +626,15 @@ fn common_root(names: &[(PathBuf, bool)]) -> Option<PathBuf> {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes).map_err(io_err(format!("writing {}", tmp.display())))?;
-    fs::rename(&tmp, path).map_err(io_err(format!("writing {}", path.display())))
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)
+        .map_err(io_err(format!("creating a file in {}", dir.display())))?;
+    tmp.write_all(bytes)
+        .and_then(|()| tmp.as_file().sync_all())
+        .map_err(io_err(format!("writing {}", path.display())))?;
+    tmp.persist(path)
+        .map_err(|e| InstallError::Failed(format!("writing {}: {}", path.display(), e.error)))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -560,7 +666,7 @@ mod tests {
             ("php-8.3/ext/a.dll", b"ext"),
         ]);
         let out = tempfile::tempdir().expect("tmp");
-        extract_zip(z.path(), out.path()).expect("extract");
+        extract_zip(z.path(), out.path(), &["php", "8.3.14"]).expect("extract");
         assert_eq!(fs::read(out.path().join("php.exe")).expect("read"), b"bin");
         assert!(out.path().join("ext/a.dll").is_file());
     }
@@ -569,31 +675,82 @@ mod tests {
     fn keeps_layout_without_single_root() {
         let z = zip_with(&[("php.exe", b"bin"), ("ext/a.dll", b"ext")]);
         let out = tempfile::tempdir().expect("tmp");
-        extract_zip(z.path(), out.path()).expect("extract");
+        extract_zip(z.path(), out.path(), &["php"]).expect("extract");
         assert!(out.path().join("php.exe").is_file());
         assert!(out.path().join("ext/a.dll").is_file());
+    }
+
+    #[test]
+    fn keeps_non_wrapper_top_folder() {
+        let z = zip_with(&[("bin/mysqld.exe", b"d"), ("bin/mysql.exe", b"c")]);
+        let out = tempfile::tempdir().expect("tmp");
+        extract_zip(z.path(), out.path(), &["mysql", "8.4.3"]).expect("extract");
+        assert!(out.path().join("bin/mysqld.exe").is_file());
     }
 
     #[test]
     fn refuses_path_traversal() {
         let z = zip_with(&[("../evil.txt", b"x")]);
         let out = tempfile::tempdir().expect("tmp");
-        let err = extract_zip(z.path(), &out.path().join("v")).expect_err("must fail");
+        let err = extract_zip(z.path(), &out.path().join("v"), &[]).expect_err("must fail");
         assert!(err.to_string().contains("escapes"), "{err}");
         assert!(!out.path().join("evil.txt").exists());
     }
 
     #[test]
     fn file_urls() {
+        let ok = |u: &str| file_url_path(u).expect("file url").expect("usable");
         assert_eq!(
-            file_url_path("file:///tmp/reg/index.json"),
-            Some(PathBuf::from("/tmp/reg/index.json"))
+            ok("file:///tmp/reg/index.json"),
+            PathBuf::from("/tmp/reg/index.json")
         );
         assert_eq!(
-            file_url_path("file:///C:/reg/index.json"),
-            Some(PathBuf::from("C:/reg/index.json"))
+            ok("file:///C:/My%20Mirror/index.json"),
+            PathBuf::from("C:/My Mirror/index.json")
         );
-        assert_eq!(file_url_path("https://x"), None);
+        assert_eq!(ok("file://localhost/srv/reg/"), PathBuf::from("/srv/reg/"));
+        assert!(file_url_path("file:///bad%zz").expect("file url").is_err());
+        assert!(file_url_path("https://x").is_none());
+        #[cfg(unix)]
+        assert!(
+            file_url_path("file://server/share/")
+                .expect("file url")
+                .is_err()
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            ok("file://server/share/reg/"),
+            PathBuf::from(r"\\server\share\reg\")
+        );
+    }
+
+    #[test]
+    fn damaged_registry_state_is_an_error_not_a_reset() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("state.json");
+        assert!(
+            read_registry_state(&path)
+                .expect("missing is fine")
+                .serials
+                .is_empty()
+        );
+        fs::write(&path, b"{ truncated").expect("write");
+        let err = read_registry_state(&path).expect_err("damaged");
+        assert_eq!(err.code(), code::REGISTRY);
+    }
+
+    #[test]
+    fn sweep_removes_only_leftovers() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let paths = Paths::under(dir.path());
+        let tmp = paths.data_dir().join("tmp");
+        for d in ["install-abc", "remove-php-1", "keep"] {
+            fs::create_dir_all(tmp.join(d).join("x")).expect("mkdir");
+        }
+        sweep_tmp(&paths);
+        assert!(!tmp.join("install-abc").exists());
+        assert!(!tmp.join("remove-php-1").exists());
+        assert!(tmp.join("keep").exists());
     }
 
     #[test]

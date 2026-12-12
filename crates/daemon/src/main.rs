@@ -48,6 +48,8 @@ async fn run(args: Args) -> anyhow::Result<()> {
         .unwrap_or_else(|| Endpoint::for_paths(&paths));
 
     let listener = Listener::bind(&endpoint).await?;
+    // Only the instance that owns the endpoint may clean up.
+    javal_env_daemon::installer::sweep_tmp(&paths);
     let state = State::new(endpoint.to_string(), paths);
 
     let signal_state = state.clone();
