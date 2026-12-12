@@ -25,6 +25,14 @@ pub mod method {
     pub const VERSIONS_INSTALL: &str = "versions.install";
     /// Delete an installed version. Params: [`super::RemoveParams`]. Result: `null`.
     pub const VERSIONS_REMOVE: &str = "versions.remove";
+    /// Every known module and whether it is on. Result: [`super::ModulesResult`].
+    pub const MODULES_LIST: &str = "modules.list";
+    /// Switch a module on and create its shims. Params: [`super::ModuleParams`].
+    /// Result: [`super::ModuleInfo`].
+    pub const MODULES_ENABLE: &str = "modules.enable";
+    /// Switch a module off and remove its shims; installed versions stay.
+    /// Params: [`super::ModuleParams`]. Result: [`super::ModuleInfo`].
+    pub const MODULES_DISABLE: &str = "modules.disable";
 }
 
 /// Standard and application error codes.
@@ -40,6 +48,8 @@ pub mod code {
     pub const NOT_FOUND: i64 = -32002;
     /// Download, verification or unpacking failed.
     pub const INSTALL_FAILED: i64 = -32003;
+    /// The tool's module is switched off.
+    pub const MODULE_DISABLED: i64 = -32004;
 }
 
 /// Request id. Notifications (no id) are not used by Javal Env.
@@ -205,6 +215,31 @@ pub struct RemoveParams {
     pub tool: String,
     /// Exact installed version.
     pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleInfo {
+    pub id: String,
+    pub name: String,
+    pub tool: String,
+    /// `language`, `web-server`, `database`, `web-app` or `tool`.
+    pub category: String,
+    pub description: String,
+    pub enabled: bool,
+    pub binaries: Vec<String>,
+    /// Installed versions, highest first.
+    pub installed: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModulesResult {
+    pub modules: Vec<ModuleInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleParams {
+    /// Full id (`ge.javal.env.php`) or short name (`php`).
+    pub module: String,
 }
 
 #[cfg(test)]

@@ -1,0 +1,7 @@
+id = "ge.javal.env.mariadb"
+name = "MariaDB"
+tool = "mariadb"
+category = "database"
+description = "MariaDB server and client. Default port 3307."
+homepage = "https://mariadb.org/"
+binaries = ["mariadb", "mariadbd", "mariadb-dump", "mariadb-admin"]

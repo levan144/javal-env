@@ -10,8 +10,9 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::process::ExitCode;
 
+use javal_env_core::module::{Catalog, read_shim_map, shim_map_path};
 use javal_env_core::paths::Paths;
-use javal_env_core::resolve::resolve_executable;
+use javal_env_core::resolve::resolve_binary;
 
 const SELF_NAME: &str = "javal-env-shim";
 
@@ -48,10 +49,21 @@ fn tool_name(argv0: &OsString) -> Option<String> {
         .map(|s| s.to_ascii_lowercase())
 }
 
-fn run(tool: &str, args: Vec<OsString>) -> Result<ExitCode, String> {
+fn run(binary: &str, args: Vec<OsString>) -> Result<ExitCode, String> {
     let paths = Paths::from_env().map_err(|e| e.to_string())?;
     let cwd = env::current_dir().map_err(|e| format!("cannot read current folder: {e}"))?;
-    let resolved = resolve_executable(&paths, &cwd, tool).map_err(|e| e.to_string())?;
+    // `mysqld` belongs to the `mysql` tool; the daemon writes this map when
+    // it creates shims. Unlisted names are their own tool.
+    let map = read_shim_map(&shim_map_path(&paths));
+    let tool = match map.get(binary) {
+        Some(t) => t.clone(),
+        // Map missing or damaged: fall back to the built-in modules.
+        None => Catalog::builtin()
+            .ok()
+            .and_then(|c| c.tool_for_binary(binary).map(str::to_owned))
+            .unwrap_or_else(|| binary.to_owned()),
+    };
+    let resolved = resolve_binary(&paths, &cwd, &tool, binary).map_err(|e| e.to_string())?;
     platform::exec(&resolved.executable, args)
 }
 

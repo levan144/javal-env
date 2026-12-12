@@ -1,0 +1,7 @@
+id = "ge.javal.env.php"
+name = "PHP"
+tool = "php"
+category = "language"
+description = "PHP command line and php-cgi FastCGI workers."
+homepage = "https://www.php.net/"
+binaries = ["php", "php-cgi"]

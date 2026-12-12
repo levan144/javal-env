@@ -1,0 +1,7 @@
+id = "ge.javal.env.phpmyadmin"
+name = "phpMyAdmin"
+tool = "phpmyadmin"
+category = "web-app"
+description = "Web interface for MySQL and MariaDB. Served by a site in Phase 2."
+homepage = "https://www.phpmyadmin.net/"
+binaries = []

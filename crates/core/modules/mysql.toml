@@ -1,0 +1,7 @@
+id = "ge.javal.env.mysql"
+name = "MySQL"
+tool = "mysql"
+category = "database"
+description = "MySQL server and client. Default port 3306."
+homepage = "https://www.mysql.com/"
+binaries = ["mysql", "mysqld", "mysqldump", "mysqladmin"]

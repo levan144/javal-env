@@ -9,12 +9,13 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use javal_env_core::ipc::{Endpoint, IpcError, connect};
+use javal_env_core::module::{BUILTIN_PREFIX, Catalog};
 use javal_env_core::paths::Paths;
 use javal_env_core::registry::{SignatureFile, key_id, sign};
-use javal_env_core::resolve::resolve_executable;
+use javal_env_core::resolve::resolve_binary;
 use javal_env_core::rpc::{
-    AvailableResult, InstallParams, InstallResult, InstalledResult, RemoveParams, StatusResult,
-    ToolFilter, method,
+    AvailableResult, InstallParams, InstallResult, InstalledResult, ModuleInfo, ModuleParams,
+    ModulesResult, RemoveParams, StatusResult, ToolFilter, method,
 };
 use serde_json::Value;
 
@@ -72,6 +73,18 @@ enum Cmd {
         tool: String,
         /// Exact installed version.
         version: String,
+    },
+    /// List modules and whether each one is on.
+    Modules,
+    /// Turn a module on (creates its shims).
+    Enable {
+        /// Module name (`php`) or id (`ge.javal.env.php`).
+        module: String,
+    },
+    /// Turn a module off (removes its shims; installed versions stay).
+    Disable {
+        /// Module name (`php`) or id (`ge.javal.env.php`).
+        module: String,
     },
     /// Tools for people who publish a registry.
     Registry {
@@ -164,7 +177,10 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Cmd::Which { tool } => {
             let cwd = std::env::current_dir()?;
-            let r = resolve_executable(&paths, &cwd, &tool)?;
+            // `jve which mysqld` looks inside the mysql versions.
+            let catalog = Catalog::builtin()?;
+            let owner = catalog.tool_for_binary(&tool).unwrap_or(&tool).to_owned();
+            let r = resolve_binary(&paths, &cwd, &owner, &tool)?;
             if cli.json {
                 println!(
                     "{}",
@@ -248,6 +264,59 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             c.call(method::VERSIONS_REMOVE, params).await?;
             if !cli.json {
                 println!("removed {tool} {version}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Modules => {
+            let mut c = client(&endpoint).await?;
+            let r: ModulesResult = c.call_as(method::MODULES_LIST, Value::Null).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&r)?);
+            } else {
+                for m in &r.modules {
+                    let short = m.id.strip_prefix(BUILTIN_PREFIX).unwrap_or(&m.id);
+                    let installed = if m.installed.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        m.installed.join(", ")
+                    };
+                    println!(
+                        "{} {:<12} {:<20} {:<11} {installed}",
+                        if m.enabled { "on " } else { "off" },
+                        short,
+                        m.name,
+                        m.category,
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        cmd @ (Cmd::Enable { .. } | Cmd::Disable { .. }) => {
+            let (on, module) = match cmd {
+                Cmd::Enable { module } => (true, module),
+                Cmd::Disable { module } => (false, module),
+                _ => unreachable!("matched above"),
+            };
+            let mut c = client(&endpoint).await?;
+            let m: ModuleInfo = c
+                .call_as(
+                    if on {
+                        method::MODULES_ENABLE
+                    } else {
+                        method::MODULES_DISABLE
+                    },
+                    serde_json::to_value(ModuleParams { module })?,
+                )
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&m)?);
+            } else if on {
+                println!("{} is on", m.name);
+                if m.installed.is_empty() {
+                    println!("no version installed yet; try `jve install {}`", m.tool);
+                }
+            } else {
+                println!("{} is off; installed versions were kept", m.name);
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -480,6 +549,20 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn module_commands_parse() {
+        let c = Cli::try_parse_from(["jve", "enable", "php"]).expect("enable");
+        assert!(matches!(c.command, Cmd::Enable { module } if module == "php"));
+        let c = Cli::try_parse_from(["jve", "disable", "ge.javal.env.apache"]).expect("disable");
+        assert!(matches!(c.command, Cmd::Disable { .. }));
+        assert!(matches!(
+            Cli::try_parse_from(["jve", "modules", "--json"])
+                .expect("modules")
+                .command,
+            Cmd::Modules
+        ));
     }
 
     #[test]

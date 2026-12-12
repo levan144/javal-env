@@ -1,0 +1,7 @@
+id = "ge.javal.env.nginx"
+name = "Nginx"
+tool = "nginx"
+category = "web-server"
+description = "Nginx web server. Default ports 80 and 443."
+homepage = "https://nginx.org/"
+binaries = ["nginx"]

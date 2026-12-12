@@ -8,7 +8,9 @@ use ed25519_dalek::SigningKey;
 use javal_env_core::ipc::{Endpoint, Listener, connect};
 use javal_env_core::paths::Paths;
 use javal_env_core::registry::{current_platform, sign};
-use javal_env_core::rpc::{AvailableResult, InstallResult, InstalledResult, code, method};
+use javal_env_core::rpc::{
+    AvailableResult, InstallResult, InstalledResult, ModuleInfo, ModulesResult, code, method,
+};
 use javal_env_daemon::installer::INSTALL_RECORD;
 use javal_env_daemon::{State, serve};
 use serde_json::{Value, json};
@@ -93,10 +95,11 @@ async fn install_list_remove_and_guards() {
             json!({
                 "php": { "versions": [
                     { "version": "8.3.14", "platforms": { &platform: { "url": "php/php-8.3.14.zip", "sha256": sha_a, "size": size_a } } },
-                    { "version": "8.3.9", "platforms": { &platform: { "url": "php/php-8.3.9.zip", "sha256": sha_b, "size": size_b } } }
+                    { "version": "8.3.9", "platforms": { &platform: { "url": "php/php-8.3.9.zip", "sha256": sha_b, "size": size_b } } },
+                    { "version": "8.2.0", "platforms": { &platform: { "url": "bad.zip", "sha256": "0".repeat(64), "size": size_bad } } }
                 ]},
-                "bad": { "versions": [
-                    { "version": "1.0.0", "platforms": { &platform: { "url": "bad.zip", "sha256": "0".repeat(64), "size": size_bad } } }
+                "mysql": { "versions": [
+                    { "version": "8.4.3", "platforms": { &platform: { "url": "php/php-8.3.9.zip", "sha256": sha_b, "size": size_b } } }
                 ]}
             }),
         ),
@@ -116,7 +119,7 @@ async fn install_list_remove_and_guards() {
 
     let endpoint = test_endpoint(root);
     let listener = Listener::bind(&endpoint).await.expect("bind");
-    let state = State::new(endpoint.to_string(), paths.clone());
+    let state = State::new(endpoint.to_string(), paths.clone(), None);
     let server = tokio::spawn(serve(listener, state));
     let mut c = connect(&endpoint).await.expect("connect");
 
@@ -127,7 +130,7 @@ async fn install_list_remove_and_guards() {
         .expect("available");
     assert_eq!(avail.serial, 5);
     assert_eq!(avail.tools.len(), 1);
-    assert_eq!(avail.tools[0].versions, vec!["8.3.14", "8.3.9"]);
+    assert_eq!(avail.tools[0].versions, vec!["8.3.14", "8.3.9", "8.2.0"]);
 
     // A prefix installs the highest match; the root folder is stripped.
     let r: InstallResult = c
@@ -172,15 +175,49 @@ async fn install_list_remove_and_guards() {
 
     // A hash mismatch fails and leaves nothing behind.
     let err = c
-        .call(method::VERSIONS_INSTALL, json!({ "tool": "bad" }))
+        .call(
+            method::VERSIONS_INSTALL,
+            json!({ "tool": "php", "version": "8.2" }),
+        )
         .await
         .expect_err("hash mismatch");
     assert!(err.to_string().contains("SHA-256 mismatch"), "{err}");
-    assert!(!paths.versions_dir().join("bad").join("1.0.0").exists());
+    assert!(!paths.versions_dir().join("php").join("8.2.0").exists());
     let leftovers = std::fs::read_dir(paths.data_dir().join("tmp"))
         .expect("tmp dir")
         .count();
     assert_eq!(leftovers, 0, "staging folders must be cleaned up");
+
+    // A tool whose module is off cannot be installed until it is enabled.
+    let err = c
+        .call(method::VERSIONS_INSTALL, json!({ "tool": "mysql" }))
+        .await
+        .expect_err("module off");
+    assert!(
+        err.to_string().contains(&code::MODULE_DISABLED.to_string()),
+        "{err}"
+    );
+    let m: ModuleInfo = c
+        .call_as(method::MODULES_ENABLE, json!({ "module": "mysql" }))
+        .await
+        .expect("enable");
+    assert!(m.enabled);
+    c.call_as::<InstallResult>(method::VERSIONS_INSTALL, json!({ "tool": "mysql" }))
+        .await
+        .expect("install mysql");
+    let mods: ModulesResult = c
+        .call_as(method::MODULES_LIST, Value::Null)
+        .await
+        .expect("list");
+    let mysql = mods
+        .modules
+        .iter()
+        .find(|m| m.tool == "mysql")
+        .expect("mysql");
+    assert_eq!(mysql.installed, vec!["8.4.3"]);
+    let map = javal_env_core::module::read_shim_map(&javal_env_core::module::shim_map_path(&paths));
+    assert_eq!(map.get("mysqld").map(String::as_str), Some("mysql"));
+    assert_eq!(map.get("php").map(String::as_str), Some("php"));
 
     // Unknown version.
     let err = c

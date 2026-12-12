@@ -528,6 +528,8 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "toml",
+ "toml_edit",
  "tracing",
  "tracing-subscriber",
  "ureq",
@@ -539,6 +541,7 @@ name = "javal-env-shim"
 version = "0.0.1"
 dependencies = [
  "javal-env-core",
+ "tempfile",
  "windows-sys 0.61.2",
 ]
 

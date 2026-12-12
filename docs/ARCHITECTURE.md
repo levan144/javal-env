@@ -20,8 +20,8 @@ child processes; the desktop app, the CLI and the MCP server only send it reques
 
 | Crate | Role | Status |
 | --- | --- | --- |
-| `javal-env-core` | Paths, config, project files, version matching, registry index and signatures, JSON-RPC types, IPC transport (`ipc` feature) | Phase 0, 1a |
-| `javal-env-daemon` | `javal-envd`: IPC server, request dispatch, installer; later the supervisor | Phase 0, 1a |
+| `javal-env-core` | Paths, config, project files, version matching, registry index and signatures, module manifests, JSON-RPC types, IPC transport (`ipc` feature) | Phase 0, 1a, 1b |
+| `javal-env-daemon` | `javal-envd`: IPC server, request dispatch, installer, modules and shims; later the supervisor | Phase 0, 1a, 1b |
 | `javal-env-cli` | `javal-env` and `jve` binaries | Phase 0 |
 | `javal-env-shim` | Per-tool launcher that picks the project's version | Phase 0 |
 
@@ -37,9 +37,10 @@ are split out once their boundaries are stable.
   Unix socket is `0600` in a `0700` folder.
 - Framing: one JSON-RPC 2.0 message per line, at most 1 MiB.
 - Methods so far: `daemon.ping`, `daemon.status`, `daemon.shutdown`,
-  `versions.installed`, `versions.available`, `versions.install`, `versions.remove`.
+  `versions.installed`, `versions.available`, `versions.install`, `versions.remove`,
+  `modules.list`, `modules.enable`, `modules.disable`.
 - Error codes beyond JSON-RPC's own: `-32001` registry, `-32002` not found, `-32003`
-  install failed.
+  install failed, `-32004` module is off.
 
 ## Version registry
 
@@ -71,6 +72,26 @@ Windows) with the system root store.
 
 Publishing: `jve registry keygen --out key.hex` prints the public key;
 `jve registry sign index.json --key key.hex` writes or extends `index.json.sig`.
+
+## Modules
+
+A module is a TOML manifest: `id` (`ge.javal.env.php`), `name`, `tool` (registry tool and
+`versions/<tool>/` folder), `category` (`language`, `web-server`, `database`, `web-app`,
+`tool`), `description`, `homepage` and `binaries`. Built-in manifests live in
+`crates/core/modules/` and are compiled in: PHP, Nginx, Apache, MariaDB, MySQL,
+PostgreSQL and phpMyAdmin. Two modules may not share a tool or a binary name, so MariaDB
+exposes `mariadb*` names and MySQL `mysql*` names.
+
+`config.toml` `[modules] enabled` lists the modules that are on; without it PHP, Nginx and
+MariaDB are on. The daemon edits only that key and keeps comments. A module that is off
+keeps its installed versions, has no shims and cannot install new versions (`-32004`).
+Services join manifests in Phase 2.
+
+Shims are derived state, rebuilt at daemon start and after every install, removal or
+switch: one copy of `javal-env-shim` per binary of each enabled module with at least one
+installed version, plus `shims/shims.json` mapping each shim to its tool, which the shim
+reads to find `mysqld` under `versions/mysql/`. A shim that is running on Windows is
+renamed into `<data>/tmp` and deleted by the next sweep.
 
 ## Phase plan
 

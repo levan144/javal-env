@@ -50,7 +50,19 @@ async fn run(args: Args) -> anyhow::Result<()> {
     let listener = Listener::bind(&endpoint).await?;
     // Only the instance that owns the endpoint may clean up.
     javal_env_daemon::installer::sweep_tmp(&paths);
-    let state = State::new(endpoint.to_string(), paths);
+    let shim_exe = std::env::current_exe()
+        .ok()
+        .map(|me| me.with_file_name(format!("javal-env-shim{}", std::env::consts::EXE_SUFFIX)));
+    let shim_exe = shim_exe.filter(|p| p.is_file());
+    if shim_exe.is_none() {
+        tracing::warn!("javal-env-shim not found next to the daemon; shims will not be created");
+    }
+    // Bring shims in line with config and installs (also refreshes them
+    // after an upgrade of the shim itself).
+    if let Err(e) = javal_env_daemon::modules::sync_shims(&paths, shim_exe.as_deref()) {
+        tracing::warn!(error = %e, "could not update shims");
+    }
+    let state = State::new(endpoint.to_string(), paths, shim_exe);
 
     let signal_state = state.clone();
     tokio::spawn(async move {

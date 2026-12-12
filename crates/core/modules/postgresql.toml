@@ -1,0 +1,7 @@
+id = "ge.javal.env.postgresql"
+name = "PostgreSQL"
+tool = "postgresql"
+category = "database"
+description = "PostgreSQL server and client tools. Default port 5432."
+homepage = "https://www.postgresql.org/"
+binaries = ["psql", "postgres", "pg_ctl", "initdb", "pg_dump", "pg_restore"]

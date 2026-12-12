@@ -1,0 +1,7 @@
+id = "ge.javal.env.apache"
+name = "Apache HTTP Server"
+tool = "apache"
+category = "web-server"
+description = "Apache httpd. Default ports 8080 and 8443 so it can run next to Nginx."
+homepage = "https://httpd.apache.org/"
+binaries = ["httpd", "ab"]

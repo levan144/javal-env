@@ -26,6 +26,8 @@ hex.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
+toml.workspace = true
+toml_edit.workspace = true
 ureq.workspace = true
 zip.workspace = true
 
