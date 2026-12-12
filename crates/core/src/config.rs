@@ -37,6 +37,16 @@ pub enum ConfigError {
 pub struct Config {
     #[serde(default)]
     pub registry: RegistryConfig,
+    #[serde(default)]
+    pub modules: ModulesConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModulesConfig {
+    /// Module ids that are switched on. Missing means
+    /// [`crate::module::DEFAULT_ENABLED`]; an empty list means none.
+    pub enabled: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +76,20 @@ impl Config {
             path: path.display().to_string(),
             source: Box::new(source),
         })
+    }
+
+    /// Enabled module ids, sorted.
+    pub fn enabled_modules(&self) -> Vec<String> {
+        let mut ids: Vec<String> = match &self.modules.enabled {
+            Some(list) => list.iter().map(|s| s.trim().to_ascii_lowercase()).collect(),
+            None => crate::module::DEFAULT_ENABLED
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+        };
+        ids.sort();
+        ids.dedup();
+        ids
     }
 
     /// Registry URL after applying the environment override. Always ends with `/`.
@@ -119,6 +143,21 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enabled_modules_default_and_explicit() {
+        let mut c = Config::default();
+        assert_eq!(
+            c.enabled_modules().len(),
+            crate::module::DEFAULT_ENABLED.len()
+        );
+        c.modules.enabled = Some(vec![]);
+        assert!(c.enabled_modules().is_empty());
+        let c: Config =
+            toml::from_str("[modules]\nenabled = [\"ge.javal.env.php\", \"GE.JAVAL.ENV.PHP\"]\n")
+                .expect("parse");
+        assert_eq!(c.enabled_modules(), vec!["ge.javal.env.php"]);
+    }
 
     #[test]
     fn env_overrides_registry_url_and_adds_slash() {

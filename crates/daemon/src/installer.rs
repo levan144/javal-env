@@ -47,6 +47,8 @@ pub enum InstallError {
     Registry(String),
     #[error("{0}")]
     Failed(String),
+    #[error("{0}")]
+    Disabled(String),
 }
 
 impl InstallError {
@@ -57,6 +59,7 @@ impl InstallError {
             Self::NotFound(_) => code::NOT_FOUND,
             Self::Registry(_) => code::REGISTRY,
             Self::Failed(_) => code::INSTALL_FAILED,
+            Self::Disabled(_) => code::MODULE_DISABLED,
         }
     }
 }
@@ -229,6 +232,7 @@ pub fn install(paths: &Paths, tool: &str, request: Option<&str>) -> Result<Insta
     let req_text = request.unwrap_or("latest");
     let req = VersionRequest::parse(req_text)
         .ok_or_else(|| InstallError::Invalid(format!("invalid version `{req_text}`")))?;
+    crate::modules::require_enabled(paths, tool)?;
     let (index, base) = load_index(paths)?;
     let platform = current_platform();
     let (entry, artifact) = index.find(tool, &req, &platform).ok_or_else(|| {
@@ -341,10 +345,18 @@ pub fn sweep_tmp(paths: &Paths) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if (name.starts_with("install-") || name.starts_with("remove-"))
-            && entry.file_type().is_ok_and(|t| t.is_dir())
-            && let Err(e) = fs::remove_dir_all(entry.path())
-        {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let result =
+            if (name.starts_with("install-") || name.starts_with("remove-")) && kind.is_dir() {
+                fs::remove_dir_all(entry.path())
+            } else if name.starts_with("old-shim-") && kind.is_file() {
+                fs::remove_file(entry.path())
+            } else {
+                continue;
+            };
+        if let Err(e) = result {
             warn!(path = %entry.path().display(), error = %e, "could not delete leftover");
         }
     }
@@ -625,7 +637,7 @@ fn common_root(names: &[(PathBuf, bool)]) -> Option<PathBuf> {
     root.map(PathBuf::from)
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let mut tmp = tempfile::NamedTempFile::new_in(dir)
         .map_err(io_err(format!("creating a file in {}", dir.display())))?;
@@ -747,7 +759,9 @@ mod tests {
         for d in ["install-abc", "remove-php-1", "keep"] {
             fs::create_dir_all(tmp.join(d).join("x")).expect("mkdir");
         }
+        fs::write(tmp.join("old-shim-1-php"), b"x").expect("write");
         sweep_tmp(&paths);
+        assert!(!tmp.join("old-shim-1-php").exists());
         assert!(!tmp.join("install-abc").exists());
         assert!(!tmp.join("remove-php-1").exists());
         assert!(tmp.join("keep").exists());

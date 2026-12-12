@@ -49,6 +49,17 @@ jve which php         # which PHP the current folder resolves to
 jve daemon stop
 ```
 
+### Modules
+
+Each service or language is a module you can switch on and off. PHP, Nginx and MariaDB
+are on by default.
+
+```sh
+jve modules              # on/off, category and installed versions
+jve enable postgresql    # creates shims once a version is installed
+jve disable apache       # removes shims; installed versions stay
+```
+
 ### Installing versions
 
 The daemon starts on its own when a command needs it.

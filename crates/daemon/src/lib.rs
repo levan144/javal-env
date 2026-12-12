@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod installer;
+pub mod modules;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,11 +12,12 @@ use std::time::{Duration, Instant};
 use javal_env_core::ipc::{IpcError, Listener, ServerStream, read_message, write_message};
 use javal_env_core::paths::Paths;
 use javal_env_core::rpc::{
-    Id, InstallParams, InstalledResult, PingResult, RemoveParams, Request, Response, RpcError,
-    StatusResult, ToolFilter, code, method,
+    Id, InstallParams, InstalledResult, ModuleParams, ModulesResult, PingResult, RemoveParams,
+    Request, Response, RpcError, StatusResult, ToolFilter, code, method,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use std::path::PathBuf;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinSet;
@@ -27,21 +29,25 @@ pub struct State {
     started: Instant,
     endpoint: String,
     paths: Paths,
+    /// The shim executable copied into the shims folder; `None` when it was
+    /// not found next to the daemon.
+    shim_exe: Option<PathBuf>,
     shutdown: watch::Sender<bool>,
-    /// Installs and removals run one at a time so two clients cannot race
-    /// on the same version folder.
-    installs: Mutex<()>,
+    /// Installs, removals and module switches run one at a time so two
+    /// clients cannot race on the same folders.
+    changes: Mutex<()>,
 }
 
 impl State {
-    pub fn new(endpoint: String, paths: Paths) -> Arc<Self> {
+    pub fn new(endpoint: String, paths: Paths, shim_exe: Option<PathBuf>) -> Arc<Self> {
         let (shutdown, _) = watch::channel(false);
         Arc::new(Self {
             started: Instant::now(),
             endpoint,
             paths,
+            shim_exe,
             shutdown,
-            installs: Mutex::new(()),
+            changes: Mutex::new(()),
         })
     }
 
@@ -175,24 +181,53 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
         },
         method::VERSIONS_INSTALL => match params::<InstallParams>(req.params) {
             Ok(p) => {
-                let _guard = state.installs.lock().await;
+                let _guard = state.changes.lock().await;
                 let paths = state.paths.clone();
-                blocking(move || installer::install(&paths, &p.tool, p.version.as_deref()))
-                    .await
-                    .and_then(to_value)
+                let shim = state.shim_exe.clone();
+                blocking(move || {
+                    let r = installer::install(&paths, &p.tool, p.version.as_deref())?;
+                    modules::sync_shims(&paths, shim.as_deref())?;
+                    Ok(r)
+                })
+                .await
+                .and_then(to_value)
             }
             Err(e) => Err(e),
         },
         method::VERSIONS_REMOVE => match params::<RemoveParams>(req.params) {
             Ok(p) => {
-                let _guard = state.installs.lock().await;
+                let _guard = state.changes.lock().await;
                 let paths = state.paths.clone();
-                blocking(move || installer::remove(&paths, &p.tool, &p.version))
-                    .await
-                    .map(|()| Value::Null)
+                let shim = state.shim_exe.clone();
+                blocking(move || {
+                    installer::remove(&paths, &p.tool, &p.version)?;
+                    modules::sync_shims(&paths, shim.as_deref())
+                })
+                .await
+                .map(|()| Value::Null)
             }
             Err(e) => Err(e),
         },
+        method::MODULES_LIST => {
+            let paths = state.paths.clone();
+            blocking(move || modules::list(&paths))
+                .await
+                .and_then(|modules| to_value(ModulesResult { modules }))
+        }
+        method::MODULES_ENABLE | method::MODULES_DISABLE => {
+            let on = req.method == method::MODULES_ENABLE;
+            match params::<ModuleParams>(req.params) {
+                Ok(p) => {
+                    let _guard = state.changes.lock().await;
+                    let paths = state.paths.clone();
+                    let shim = state.shim_exe.clone();
+                    blocking(move || modules::set_enabled(&paths, shim.as_deref(), &p.module, on))
+                        .await
+                        .and_then(to_value)
+                }
+                Err(e) => Err(e),
+            }
+        }
         other => Err(RpcError::new(
             code::METHOD_NOT_FOUND,
             format!("unknown method `{other}`"),

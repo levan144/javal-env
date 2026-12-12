@@ -35,7 +35,7 @@ async fn ping_status_unknown_and_shutdown() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let endpoint = test_endpoint(tmp.path());
     let listener = Listener::bind(&endpoint).await.expect("bind");
-    let state = State::new(endpoint.to_string(), Paths::under(tmp.path()));
+    let state = State::new(endpoint.to_string(), Paths::under(tmp.path()), None);
     let server = tokio::spawn(serve(listener, state));
 
     let mut client = connect(&endpoint).await.expect("connect");

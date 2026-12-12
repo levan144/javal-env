@@ -1,0 +1,320 @@
+//! Modules: the units a user turns on and off (PHP, Nginx, MariaDB, ...).
+//!
+//! Each module is described by a TOML manifest. The built-in manifests live
+//! in `crates/core/modules/` and are compiled in; third-party manifests
+//! arrive with the plugin system in a later phase.
+//!
+//! ```toml
+//! id = "ge.javal.env.php"
+//! name = "PHP"
+//! tool = "php"                 # registry tool and `versions/<tool>/` folder
+//! category = "language"        # language | web-server | database | web-app | tool
+//! description = "..."
+//! homepage = "https://www.php.net/"
+//! binaries = ["php", "php-cgi"] # each one gets a shim while the module is on
+//! ```
+//!
+//! A disabled module keeps its installed versions on disk but has no shims,
+//! cannot install new versions and (from Phase 2) runs no services.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::paths::Paths;
+use crate::registry::is_valid_name;
+
+/// Prefix of first-party module ids.
+pub const BUILTIN_PREFIX: &str = "ge.javal.env.";
+
+/// Modules switched on when `config.toml` has no `[modules]` table: the
+/// smallest set for a PHP site.
+pub const DEFAULT_ENABLED: &[&str] = &[
+    "ge.javal.env.php",
+    "ge.javal.env.nginx",
+    "ge.javal.env.mariadb",
+];
+
+/// File in the shims folder mapping each shim name to its tool.
+pub const SHIM_MAP_FILE: &str = "shims.json";
+
+const BUILTIN_SOURCES: &[(&str, &str)] = &[
+    ("php.toml", include_str!("../modules/php.toml")),
+    ("nginx.toml", include_str!("../modules/nginx.toml")),
+    ("apache.toml", include_str!("../modules/apache.toml")),
+    ("mariadb.toml", include_str!("../modules/mariadb.toml")),
+    ("mysql.toml", include_str!("../modules/mysql.toml")),
+    (
+        "postgresql.toml",
+        include_str!("../modules/postgresql.toml"),
+    ),
+    (
+        "phpmyadmin.toml",
+        include_str!("../modules/phpmyadmin.toml"),
+    ),
+];
+
+#[derive(Debug, Error)]
+pub enum ModuleError {
+    #[error("invalid module manifest {file}: {message}")]
+    Manifest { file: String, message: String },
+    #[error("unknown module `{0}`")]
+    Unknown(String),
+    #[error("modules {a} and {b} both provide `{binary}`")]
+    BinaryClash {
+        binary: String,
+        a: String,
+        b: String,
+    },
+    #[error("modules {a} and {b} both use tool `{tool}`")]
+    ToolClash { tool: String, a: String, b: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Category {
+    Language,
+    WebServer,
+    Database,
+    WebApp,
+    Tool,
+}
+
+/// One module manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    pub id: String,
+    pub name: String,
+    pub tool: String,
+    pub category: Category,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub homepage: Option<String>,
+    #[serde(default)]
+    pub binaries: Vec<String>,
+}
+
+impl Manifest {
+    /// Parse and validate one manifest; `file` names it in errors.
+    pub fn parse(file: &str, text: &str) -> Result<Self, ModuleError> {
+        let bad = |message: String| ModuleError::Manifest {
+            file: file.to_owned(),
+            message,
+        };
+        let m: Manifest = toml::from_str(text).map_err(|e| bad(e.to_string()))?;
+        if !is_valid_id(&m.id) {
+            return Err(bad(format!("invalid id `{}`", m.id)));
+        }
+        if m.name.trim().is_empty() {
+            return Err(bad("name is empty".into()));
+        }
+        if !is_valid_name(&m.tool) {
+            return Err(bad(format!("invalid tool `{}`", m.tool)));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for b in &m.binaries {
+            if !is_valid_name(b) || b.contains('.') {
+                return Err(bad(format!("invalid binary name `{b}`")));
+            }
+            if !seen.insert(b.to_ascii_lowercase()) {
+                return Err(bad(format!("binary `{b}` is listed twice")));
+            }
+        }
+        if let Some(h) = &m.homepage
+            && !h.starts_with("https://")
+        {
+            return Err(bad(format!("homepage `{h}` must use https")));
+        }
+        Ok(m)
+    }
+
+    /// `php` for `ge.javal.env.php`; the full id for other publishers.
+    pub fn short_name(&self) -> &str {
+        self.id.strip_prefix(BUILTIN_PREFIX).unwrap_or(&self.id)
+    }
+}
+
+/// Reverse-DNS style: lowercase letters, digits, `-`, at least two dots.
+pub fn is_valid_id(id: &str) -> bool {
+    id.len() <= 128
+        && id.split('.').count() >= 3
+        && id.split('.').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('-')
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        })
+}
+
+/// All known modules, sorted by id.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Catalog {
+    modules: Vec<Manifest>,
+}
+
+impl Catalog {
+    /// The first-party modules shipped with this build.
+    pub fn builtin() -> Self {
+        let manifests = BUILTIN_SOURCES
+            .iter()
+            .map(|(file, text)| Manifest::parse(file, text))
+            .collect::<Result<Vec<_>, _>>()
+            .expect("built-in manifests are checked by unit tests");
+        Self::from_manifests(manifests).expect("built-in manifests are checked by unit tests")
+    }
+
+    /// Build a catalog, refusing two modules that claim the same tool or
+    /// binary (a shim can only point at one tool).
+    pub fn from_manifests(mut modules: Vec<Manifest>) -> Result<Self, ModuleError> {
+        modules.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut tools: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut binaries: BTreeMap<String, &str> = BTreeMap::new();
+        for m in &modules {
+            if let Some(other) = tools.insert(&m.tool, &m.id) {
+                return Err(ModuleError::ToolClash {
+                    tool: m.tool.clone(),
+                    a: other.to_owned(),
+                    b: m.id.clone(),
+                });
+            }
+            for b in &m.binaries {
+                if let Some(other) = binaries.insert(b.to_ascii_lowercase(), &m.id) {
+                    return Err(ModuleError::BinaryClash {
+                        binary: b.clone(),
+                        a: other.to_owned(),
+                        b: m.id.clone(),
+                    });
+                }
+            }
+        }
+        Ok(Self { modules })
+    }
+
+    pub fn all(&self) -> &[Manifest] {
+        &self.modules
+    }
+
+    /// Find by full id (`ge.javal.env.php`) or short name (`php`).
+    pub fn get(&self, name: &str) -> Result<&Manifest, ModuleError> {
+        let name = name.trim().to_ascii_lowercase();
+        self.modules
+            .iter()
+            .find(|m| m.id == name || m.short_name() == name)
+            .ok_or(ModuleError::Unknown(name))
+    }
+
+    /// The module that owns `tool`.
+    pub fn for_tool(&self, tool: &str) -> Option<&Manifest> {
+        self.modules.iter().find(|m| m.tool == tool)
+    }
+
+    /// The tool that provides `binary` (any module, enabled or not).
+    pub fn tool_for_binary(&self, binary: &str) -> Option<&str> {
+        let binary = binary.to_ascii_lowercase();
+        self.modules
+            .iter()
+            .find(|m| m.binaries.iter().any(|b| b.to_ascii_lowercase() == binary))
+            .map(|m| m.tool.as_str())
+    }
+}
+
+/// Shim name → tool, written by the daemon next to the shims.
+pub type ShimMap = BTreeMap<String, String>;
+
+pub fn shim_map_path(paths: &Paths) -> PathBuf {
+    paths.shims_dir().join(SHIM_MAP_FILE)
+}
+
+/// Read the shim map; a missing or unreadable file gives an empty map so a
+/// shim still works for tools whose binary has the tool's own name.
+pub fn read_shim_map(path: &Path) -> ShimMap {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_manifests_are_valid_and_distinct() {
+        let c = Catalog::builtin();
+        assert_eq!(c.all().len(), BUILTIN_SOURCES.len());
+        for id in DEFAULT_ENABLED {
+            assert!(c.get(id).is_ok(), "{id}");
+        }
+        for m in c.all() {
+            assert!(m.id.starts_with(BUILTIN_PREFIX), "{}", m.id);
+        }
+        assert_eq!(c.get("php").expect("php").tool, "php");
+        assert_eq!(c.get("ge.javal.env.mysql").expect("mysql").tool, "mysql");
+        assert_eq!(c.tool_for_binary("mysqld"), Some("mysql"));
+        assert_eq!(c.tool_for_binary("PHP-CGI"), Some("php"));
+        assert_eq!(c.tool_for_binary("mariadbd"), Some("mariadb"));
+        assert!(c.get("nope").is_err());
+    }
+
+    #[test]
+    fn manifest_validation() {
+        let ok = r#"id = "com.example.redis"
+name = "Redis"
+tool = "redis"
+category = "database"
+binaries = ["redis-server", "redis-cli"]"#;
+        let m = Manifest::parse("redis.toml", ok).expect("valid");
+        assert_eq!(m.short_name(), "com.example.redis");
+
+        for bad in [
+            ok.replace("com.example.redis", "redis"),
+            ok.replace("com.example.redis", "Com.Example.Redis"),
+            ok.replace("\"redis\"\n", "\"../redis\"\n"),
+            ok.replace("\"redis-cli\"", "\"redis-server\""),
+            ok.replace("\"redis-cli\"", "\"redis.exe\""),
+            ok.replace("database", "daemon"),
+            format!("{ok}\nhomepage = \"http://x.test\""),
+            format!("{ok}\nunknown = 1"),
+        ] {
+            assert!(Manifest::parse("bad.toml", &bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn clashes_are_refused() {
+        let a = Manifest::parse(
+            "a",
+            "id = \"a.b.one\"\nname = \"One\"\ntool = \"one\"\ncategory = \"tool\"\nbinaries = [\"x\"]",
+        )
+        .expect("a");
+        let mut b = a.clone();
+        b.id = "a.b.two".into();
+        b.tool = "two".into();
+        assert!(matches!(
+            Catalog::from_manifests(vec![a.clone(), b.clone()]),
+            Err(ModuleError::BinaryClash { .. })
+        ));
+        b.binaries = vec!["y".into()];
+        b.tool = "one".into();
+        assert!(matches!(
+            Catalog::from_manifests(vec![a, b]),
+            Err(ModuleError::ToolClash { .. })
+        ));
+    }
+
+    #[test]
+    fn shim_map_missing_is_empty() {
+        let dir = tempfile::tempdir().expect("tmp");
+        assert!(read_shim_map(&dir.path().join("none.json")).is_empty());
+        std::fs::write(dir.path().join("m.json"), r#"{"mysqld":"mysql"}"#).expect("write");
+        assert_eq!(
+            read_shim_map(&dir.path().join("m.json")).get("mysqld"),
+            Some(&"mysql".to_owned())
+        );
+    }
+}

@@ -30,8 +30,12 @@ pub enum ResolveError {
         request: String,
         file: String,
     },
-    #[error("{tool} {version} is installed but has no executable named {tool}")]
-    MissingExecutable { tool: String, version: String },
+    #[error("{tool} {version} is installed but has no executable named {binary}")]
+    MissingExecutable {
+        tool: String,
+        version: String,
+        binary: String,
+    },
     #[error("tool name `{0}` is not allowed")]
     BadToolName(String),
     #[error(transparent)]
@@ -48,14 +52,27 @@ pub struct Resolved {
     pub requested_by: Option<PathBuf>,
 }
 
-/// Resolve `tool` for commands run in `cwd`.
+/// Resolve `tool` for commands run in `cwd`; the executable has the tool's name.
 pub fn resolve_executable(paths: &Paths, cwd: &Path, tool: &str) -> Result<Resolved, ResolveError> {
-    if tool.is_empty()
-        || !tool
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        return Err(ResolveError::BadToolName(tool.to_owned()));
+    resolve_binary(paths, cwd, tool, tool)
+}
+
+/// Resolve `binary` (for example `mysqld`) from the version of `tool`
+/// (`mysql`) that `cwd` asks for.
+pub fn resolve_binary(
+    paths: &Paths,
+    cwd: &Path,
+    tool: &str,
+    binary: &str,
+) -> Result<Resolved, ResolveError> {
+    for name in [tool, binary] {
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(ResolveError::BadToolName(name.to_owned()));
+        }
     }
     let versions_dir = paths.versions_dir();
     let installed = installed_versions(&versions_dir, tool)?;
@@ -87,12 +104,13 @@ pub fn resolve_executable(paths: &Paths, cwd: &Path, tool: &str) -> Result<Resol
         )?;
     let version = version.to_string();
     let root = versions_dir.join(tool).join(&version);
-    let executable = executable_candidates(&root, tool)
+    let executable = executable_candidates(&root, binary)
         .into_iter()
         .find(|p| p.is_file())
         .ok_or_else(|| ResolveError::MissingExecutable {
             tool: tool.to_owned(),
             version: version.clone(),
+            binary: binary.to_owned(),
         })?;
     Ok(Resolved {
         tool: tool.to_owned(),
@@ -121,6 +139,26 @@ mod tests {
         let exe = dir.join(format!("{tool}{}", std::env::consts::EXE_SUFFIX));
         fs::write(&exe, b"").expect("write");
         exe
+    }
+
+    #[test]
+    fn binary_comes_from_the_tools_version() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = Paths::under(tmp.path().join("home"));
+        let bin = paths.versions_dir().join("mysql").join("8.4.3").join("bin");
+        fs::create_dir_all(&bin).expect("mkdir");
+        let exe = bin.join(format!("mysqld{}", std::env::consts::EXE_SUFFIX));
+        fs::write(&exe, b"").expect("write");
+        let got = resolve_binary(&paths, tmp.path(), "mysql", "mysqld").expect("resolve");
+        assert_eq!(got.executable, exe);
+        assert!(matches!(
+            resolve_binary(&paths, tmp.path(), "mysql", "mysqldump"),
+            Err(ResolveError::MissingExecutable { .. })
+        ));
+        assert!(matches!(
+            resolve_binary(&paths, tmp.path(), "mysql", "../x"),
+            Err(ResolveError::BadToolName(_))
+        ));
     }
 
     #[test]
