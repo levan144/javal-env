@@ -101,8 +101,9 @@ renamed into `<data>/tmp` and deleted by the next sweep.
 
 A manifest can declare `[[services]]`: `name`, `binary` (found in the highest installed
 version), `args` with the placeholders `{version}`, `{state}` (`<data>/services/<name>`) and
-`{logs}`, optional `stop_args` for a graceful stop, `ports` and `config` (a built-in config
-the daemon writes before every start). Arguments are a list and never go through a shell.
+`{logs}`, optional `stop_args` for a graceful stop (run with `binary`, or with
+`stop_binary` from the same version, such as `pg_ctl`), `ports` and `config` (a built-in
+config the daemon writes before every start). Arguments are a list and never go through a shell.
 
 The supervisor runs one tokio task per service that waits on the child; nothing polls.
 Output goes to `<logs>/<name>.log` (rotated at 10 MiB). Ports are checked on 127.0.0.1
@@ -149,6 +150,40 @@ manifest cannot signal another program's events. `services.start` answers once t
 service's ports accept connections (at most 15 s, sooner if it crashes), so a script can
 connect right after `jve start mariadb`. Not yet done: keeping databases running across a
 daemon restart (planned: leave them out of the kill-on-close job and re-adopt by pid).
+
+## PostgreSQL
+
+The `postgresql` service runs `postgres -D services/postgresql/data -c
+config_file=services/postgresql/postgresql.conf` plus `-c port=5432 -c
+listen_addresses=127.0.0.1 -c unix_socket_directories=`. Command-line settings win over
+every config file, including `postgresql.auto.conf` from `ALTER SYSTEM`, so neither a user
+setting nor a tool can move the port or open the server to the network. Only TCP is used,
+which avoids socket path limits. `postgresql.conf` is rewritten on every start: it includes
+initdb's `data/postgresql.conf` (memory sized for the machine), then `conf.d/`, where
+`custom.conf` is created once and never overwritten.
+
+On the first start (no `data` folder) the daemon runs `initdb -U postgres --auth=trust
+--encoding=UTF8 --no-locale` through the same bounded `data.tmp` then rename step as
+MariaDB, logging to `logs/postgresql-init.log`. A `data` folder without `PG_VERSION` is
+refused with an error and never deleted. A data folder works only with the major version
+that made it, so the daemon reads `PG_VERSION` and runs the highest installed version of
+that major; installing 17 next to a 16 cluster keeps running 16, and with no 16 installed
+the start says which major to install. Upgrading data between majors (`pg_upgrade`) is not
+automated yet.
+
+Superuser `postgres` has no password and the server listens on 127.0.0.1 only. As with
+MariaDB's root this is the usual local-dev trade-off, but it matters more here: a
+superuser can run programs (`COPY ... TO PROGRAM`) as the user that runs the server, so on
+a machine shared by several OS accounts any of them could. The generated password planned
+for the desktop app covers both databases.
+
+Stop runs `pg_ctl stop -m fast` (`stop_binary`), which works on Windows too, where there are
+no signals; the manifest allows 60 s. A stop command that fails at once (for example before
+the server wrote its pid file) falls back to the normal stop instead of waiting out the
+timeout. PostgreSQL refuses to run as root on Unix and, on Windows, from an elevated
+(administrator) process. The daemon runs as the signed-in user, whose normal UAC token is
+not elevated, so this only matters if the daemon is started from an elevated terminal;
+initdb's or postgres's own message then shows in the error or in `jve logs postgresql`.
 
 ## Sites and PHP pools
 

@@ -184,3 +184,23 @@ async fn missing_stop_event_falls_back_to_ending_the_process() {
     assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
     assert!(!pid_alive(pid));
 }
+
+#[tokio::test]
+async fn failing_stop_command_falls_back_at_once() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let sup = Supervisor::new(Duration::from_millis(50), Duration::from_secs(5));
+    let mut s = spec(dir.path(), "ctl", "run", vec![]);
+    // The test binary with an unknown flag exits non-zero at once, like
+    // `pg_ctl stop` without a pid file; the stop must not wait out the 5 s
+    // timeout.
+    s.stop = Some((s.program.clone(), vec!["--no-such-flag".into()]));
+    sup.start(s).await.expect("start");
+    let pid = match wait_for(&sup, "ctl", "running").await {
+        Status::Running { pid, .. } => pid,
+        other => panic!("{other:?}"),
+    };
+    let t = std::time::Instant::now();
+    sup.stop("ctl").await;
+    assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+    assert!(!pid_alive(pid));
+}

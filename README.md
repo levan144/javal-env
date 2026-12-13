@@ -81,6 +81,18 @@ mariadb -h 127.0.0.1 -P 3307 -u root
 Port 3307, root without a password, reachable only from this machine. Own settings go in
 `services\mariadb\conf.d\custom.cnf` under the data folder.
 
+### PostgreSQL
+
+```sh
+jve enable postgresql
+jve install postgresql
+jve start postgresql   # first start creates the data folder
+psql -h 127.0.0.1 -U postgres
+```
+
+Port 5432, superuser `postgres` without a password, reachable only from this machine. Own
+settings go in `services\postgresql\conf.d\custom.conf` under the data folder.
+
 ### Sites
 
 ```sh

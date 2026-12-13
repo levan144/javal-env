@@ -32,6 +32,7 @@ const NGINX_HTTPS_DEFAULT: &str = "\
     }
 ";
 const MARIADB_TEMPLATE: &str = include_str!("../templates/my.ini");
+const POSTGRES_TEMPLATE: &str = include_str!("../templates/postgresql.conf");
 const WELCOME_PAGE: &str = "<!doctype html><meta charset=\"utf-8\"><title>Javal Env</title>\
 <h1>Javal Env is running</h1><p>Nginx is serving this page. Add a site to get started.</p>\n";
 
@@ -60,6 +61,28 @@ fn highest_version(paths: &Paths, tool: &str) -> Result<Option<String>> {
     Ok(versions
         .iter()
         .filter_map(|v| Version::parse(v))
+        .max()
+        .map(|v| v.to_string()))
+}
+
+/// The major version recorded in an existing PostgreSQL data folder.
+fn data_major(t: &ServiceTemplate, state: &Path) -> Option<String> {
+    if t.config.as_deref() != Some("postgresql") {
+        return None;
+    }
+    let text = fs::read_to_string(state.join("data").join("PG_VERSION")).ok()?;
+    let major = text.trim();
+    (!major.is_empty() && major.bytes().all(|b| b.is_ascii_digit())).then(|| major.to_owned())
+}
+
+/// Highest installed version of `tool` whose first part is `major`.
+fn version_with_major(paths: &Paths, tool: &str, major: &str) -> Result<Option<String>> {
+    let versions = installed_versions(&paths.versions_dir(), tool)
+        .map_err(|e| InstallError::Failed(format!("reading versions of {tool}: {e}")))?;
+    Ok(versions
+        .iter()
+        .filter_map(|v| Version::parse(v))
+        .filter(|v| v.to_string().split('.').next() == Some(major))
         .max()
         .map(|v| v.to_string()))
 }
@@ -273,12 +296,26 @@ pub fn prepare_with_notes(paths: &Paths, name: &str) -> Result<(ServiceSpec, Vec
             m.short_name()
         )));
     }
-    let version = highest_version(paths, &m.tool)?.ok_or_else(|| {
-        InstallError::NotFound(format!(
-            "no version of {} is installed; try `jve install {}`",
-            m.name, m.tool
-        ))
-    })?;
+    let state = state_dir(paths, &t.name);
+    let version = match data_major(t, &state) {
+        // A PostgreSQL data folder only works with the major that made it.
+        Some(major) => version_with_major(paths, &m.tool, &major)?.ok_or_else(|| {
+            InstallError::NotFound(format!(
+                "the {} data folder {} was created by {} {major}, which is not installed; \
+                 install it with `jve install {} {major}` (newer majors need a data upgrade)",
+                m.name,
+                state.join("data").display(),
+                m.name,
+                m.tool
+            ))
+        })?,
+        None => highest_version(paths, &m.tool)?.ok_or_else(|| {
+            InstallError::NotFound(format!(
+                "no version of {} is installed; try `jve install {}`",
+                m.name, m.tool
+            ))
+        })?,
+    };
     let version_dir = paths.versions_dir().join(&m.tool).join(&version);
     let program = find_executable(&version_dir, &t.binary).ok_or_else(|| {
         InstallError::NotFound(format!(
@@ -286,7 +323,13 @@ pub fn prepare_with_notes(paths: &Paths, name: &str) -> Result<(ServiceSpec, Vec
             m.name, t.binary
         ))
     })?;
-    let state = state_dir(paths, &t.name);
+    // Resolved before any first-start setup, so a broken install fails fast.
+    let stop_program = match &t.stop_binary {
+        Some(b) => find_executable(&version_dir, b).ok_or_else(|| {
+            InstallError::NotFound(format!("{} {version} has no `{b}` executable", m.name))
+        })?,
+        None => program.clone(),
+    };
     let logs = paths.logs_dir();
     for dir in [state.join("logs"), state.join("temp"), logs.clone()] {
         fs::create_dir_all(&dir)
@@ -305,7 +348,7 @@ pub fn prepare_with_notes(paths: &Paths, name: &str) -> Result<(ServiceSpec, Vec
     let spec = ServiceSpec {
         name: t.name.clone(),
         args: expand(&t.args),
-        stop: t.stop_args.as_ref().map(|a| (program.clone(), expand(a))),
+        stop: t.stop_args.as_ref().map(|a| (stop_program, expand(a))),
         program,
         env: Vec::new(),
         cwd: state,
@@ -416,19 +459,43 @@ fn render_config(
             }
             Ok(Vec::new())
         }
+        "postgresql" => {
+            let text = expand_arg(POSTGRES_TEMPLATE, version_dir, state, logs);
+            write(state.join("postgresql.conf"), text)?;
+            let custom = state.join("conf.d").join("custom.conf");
+            if !custom.exists() {
+                write(
+                    custom,
+                    "# Your PostgreSQL settings. Javal Env never overwrites this file.\n\
+                     # max_connections = 200\n"
+                        .to_owned(),
+                )?;
+            }
+            let data = state.join("data");
+            if !data.exists() {
+                init_postgres(version_dir, state, logs)?;
+            } else if !data.join("PG_VERSION").exists() {
+                // Never delete or re-create a folder that may hold someone's data.
+                return Err(InstallError::Failed(format!(
+                    "{} is not a PostgreSQL data folder (it has no PG_VERSION); move it \
+                     away to let Javal Env create a new one",
+                    data.display()
+                )));
+            }
+            Ok(Vec::new())
+        }
         other => Err(InstallError::Failed(format!(
             "no built-in config named `{other}`"
         ))),
     }
 }
 
-/// Longest a first-start `mariadb-install-db` may run.
+/// Longest a first-start database setup (`mariadb-install-db`, `initdb`)
+/// may run.
 const INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
-/// Create the data folder with `mariadb-install-db`. It runs into
-/// `data.tmp` and is renamed only on success, so a failed first start never
-/// leaves a half-made database behind. Root gets no password and only
-/// listens on 127.0.0.1.
+/// Create the MariaDB data folder with `mariadb-install-db`. Root gets no
+/// password and the server only listens on 127.0.0.1.
 fn init_mariadb(version_dir: &Path, state: &Path, logs: &Path, port: u16) -> Result<()> {
     let tool = ["mariadb-install-db", "mysql_install_db"]
         .iter()
@@ -443,15 +510,58 @@ fn init_mariadb(version_dir: &Path, state: &Path, logs: &Path, port: u16) -> Res
             ))
         })?;
     let tmp = state.join("data.tmp");
+    let args = db_platform::install_args(version_dir, &tmp, port);
+    init_data(
+        &tool,
+        &args,
+        state,
+        &logs.join("mariadb-install.log"),
+        "MariaDB",
+    )
+}
+
+/// Create the PostgreSQL data folder with `initdb`: superuser `postgres`,
+/// trust authentication (the server only listens on 127.0.0.1), UTF-8, and
+/// the C locale so the result does not depend on the machine's language.
+fn init_postgres(version_dir: &Path, state: &Path, logs: &Path) -> Result<()> {
+    let tool = find_executable(version_dir, "initdb").ok_or_else(|| {
+        InstallError::NotFound(format!(
+            "{} has no initdb, so the data folder cannot be created",
+            version_dir.display()
+        ))
+    })?;
+    let tmp = state.join("data.tmp");
+    let args = vec![
+        "-D".to_owned(),
+        tmp.to_string_lossy().into_owned(),
+        "-U".to_owned(),
+        "postgres".to_owned(),
+        "--auth=trust".to_owned(),
+        "--encoding=UTF8".to_owned(),
+        "--no-locale".to_owned(),
+    ];
+    init_data(
+        &tool,
+        &args,
+        state,
+        &logs.join("postgresql-init.log"),
+        "PostgreSQL",
+    )
+}
+
+/// Run a database's setup tool into `<state>/data.tmp` and rename it to
+/// `data` only on success, so a failed first start never leaves a half-made
+/// database behind. The tool's output goes to `log`.
+fn init_data(tool: &Path, args: &[String], state: &Path, log: &Path, what: &str) -> Result<()> {
+    let tmp = state.join("data.tmp");
     let _ = fs::remove_dir_all(&tmp);
-    let log = logs.join("mariadb-install.log");
-    let out = fs::File::create(&log)
+    let out = fs::File::create(log)
         .map_err(|e| InstallError::Failed(format!("creating {}: {e}", log.display())))?;
     let err = out
         .try_clone()
         .map_err(|e| InstallError::Failed(format!("opening {}: {e}", log.display())))?;
-    let mut cmd = std::process::Command::new(&tool);
-    cmd.args(db_platform::install_args(version_dir, &tmp, port))
+    let mut cmd = std::process::Command::new(tool);
+    cmd.args(args)
         .current_dir(state)
         .stdin(std::process::Stdio::null())
         .stdout(out)
@@ -484,7 +594,7 @@ fn init_mariadb(version_dir: &Path, state: &Path, logs: &Path, port: u16) -> Res
     let reason = match status {
         None => format!("it did not finish within {} s", INIT_TIMEOUT.as_secs()),
         Some(_) => {
-            let text = fs::read_to_string(&log).unwrap_or_default();
+            let text = fs::read_to_string(log).unwrap_or_default();
             let last: Vec<&str> = text
                 .lines()
                 .map(str::trim)
@@ -496,7 +606,7 @@ fn init_mariadb(version_dir: &Path, state: &Path, logs: &Path, port: u16) -> Res
         }
     };
     Err(InstallError::Failed(format!(
-        "creating the MariaDB data folder failed ({reason}); see {}",
+        "creating the {what} data folder failed ({reason}); see {}",
         log.display()
     )))
 }
@@ -684,6 +794,79 @@ mod tests {
                 .expect("custom")
                 .contains("max_connections=5")
         );
+    }
+
+    #[test]
+    fn postgresql_spec_and_config() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let paths = Paths::under(dir.path());
+        fs::create_dir_all(paths.config_dir()).expect("config dir");
+        fs::write(
+            paths.config_file(),
+            "[modules]\nenabled = [\"ge.javal.env.postgresql\"]\n",
+        )
+        .expect("config");
+        let bin = paths.versions_dir().join("postgresql/16.4/bin");
+        fs::create_dir_all(&bin).expect("mkdir");
+        let touch = |name: &str| {
+            fs::write(
+                bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)),
+                b"",
+            )
+            .expect("exe")
+        };
+        touch("postgres");
+        let state = state_dir(&paths, "postgresql");
+
+        // No pg_ctl: refused before any first-start setup runs.
+        assert!(matches!(
+            prepare(&paths, "postgresql"),
+            Err(InstallError::NotFound(m)) if m.contains("pg_ctl")
+        ));
+        assert!(!state.join("data").exists() && !state.join("data.tmp").exists());
+
+        // An existing cluster: no initdb needed.
+        touch("pg_ctl");
+        fs::create_dir_all(state.join("data")).expect("data");
+        fs::write(state.join("data/PG_VERSION"), "16\n").expect("PG_VERSION");
+        let spec = prepare(&paths, "postgresql").expect("spec");
+        assert_eq!(spec.ports, vec![5432]);
+        let (stop, stop_args) = spec.stop.expect("stop");
+        assert!(
+            stop.file_stem().is_some_and(|s| s == "pg_ctl"),
+            "{}",
+            stop.display()
+        );
+        assert_eq!(stop_args[0], "stop");
+        // The command line pins port and address; it must match `ports`.
+        for want in [
+            "port=5432",
+            "listen_addresses=127.0.0.1",
+            "unix_socket_directories=",
+        ] {
+            assert!(
+                spec.args.iter().any(|a| a == want),
+                "{want}: {:?}",
+                spec.args
+            );
+        }
+        let conf = fs::read_to_string(state.join("postgresql.conf")).expect("conf");
+        assert!(conf.contains("include_if_exists = 'data/postgresql.conf'"));
+        assert!(!conf.contains('{'), "{conf}");
+        let custom = state.join("conf.d/custom.conf");
+        fs::write(&custom, "max_connections = 5\n").expect("edit");
+        prepare(&paths, "postgresql").expect("again");
+        assert_eq!(
+            fs::read_to_string(&custom).expect("custom"),
+            "max_connections = 5\n"
+        );
+
+        // A major whose data folder came from another major is refused.
+        fs::write(state.join("data/PG_VERSION"), "15\n").expect("PG_VERSION");
+        assert!(matches!(
+            prepare(&paths, "postgresql"),
+            Err(InstallError::NotFound(m)) if m.contains("postgresql 15")
+        ));
     }
 
     #[test]
