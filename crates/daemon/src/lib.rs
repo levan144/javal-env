@@ -24,7 +24,7 @@ use javal_env_core::rpc::{
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::path::PathBuf;
-use supervisor::Supervisor;
+use supervisor::{Status, Supervisor};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinSet;
@@ -390,7 +390,8 @@ async fn service_action(
             } else {
                 Vec::new()
             };
-            let ports = spec.ports.clone();
+            let targets: Vec<(String, u16)> =
+                spec.ports.iter().map(|p| (spec.name.clone(), *p)).collect();
             state
                 .supervisor
                 .start(spec)
@@ -398,7 +399,7 @@ async fn service_action(
                 .map_err(|e| rpc_err(services::map_supervise(e)))?;
             // Report back once it accepts connections (databases take a
             // moment), so a script can use it right after `jve start`.
-            wait_listening(&ports, Duration::from_secs(15)).await;
+            wait_listening(state, &targets, Duration::from_secs(15)).await;
             let mut info = services::get(&state.paths, &state.supervisor, name)
                 .await
                 .map_err(rpc_err)?;
@@ -429,22 +430,31 @@ async fn start_pool(state: &State, pool: &sites::Pool) -> Result<(), RpcError> {
             }
         }
     }
-    wait_listening(&pool.ports, Duration::from_secs(5)).await;
+    let targets: Vec<(String, u16)> = pool
+        .ports
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (pool.worker(i), *p))
+        .collect();
+    wait_listening(state, &targets, Duration::from_secs(5)).await;
     Ok(())
 }
 
-/// Wait (bounded) until every port accepts connections, so the web server's
-/// first request does not hit a worker that is still starting. A worker that
-/// never comes up is reported by the supervisor, not here.
-async fn wait_listening(ports: &[u16], limit: Duration) {
+/// Wait (bounded) until each service's ports accept connections, so the
+/// caller's next step finds it ready. Gives up early once a service is no
+/// longer running (it crashed); the supervisor reports that, not this.
+async fn wait_listening(state: &State, targets: &[(String, u16)], limit: Duration) {
     let deadline = tokio::time::Instant::now() + limit;
-    for port in ports {
+    for (name, port) in targets {
         while tokio::net::TcpStream::connect(("127.0.0.1", *port))
             .await
             .is_err()
         {
+            if !matches!(state.supervisor.status(name).await, Status::Running { .. }) {
+                return;
+            }
             if tokio::time::Instant::now() >= deadline {
-                warn!(port, "service is not listening yet");
+                warn!(service = %name, port, "service is not listening yet");
                 return;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;

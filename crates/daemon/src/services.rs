@@ -289,6 +289,7 @@ pub fn prepare(paths: &Paths, name: &str) -> Result<ServiceSpec> {
         log: log_path(paths, &t.name),
         version_dir: Some(version_dir),
         stop_event: t.stop_event.clone(),
+        stop_timeout: t.stop_timeout_secs.map(std::time::Duration::from_secs),
     })
 }
 
@@ -330,7 +331,7 @@ fn render_config(
             let port = t.ports.first().copied().unwrap_or(3307);
             let text = expand_arg(MARIADB_TEMPLATE, version_dir, state, logs)
                 .replace("{port}", &port.to_string())
-                .replace("{platform}", &mariadb_platform_lines(state));
+                .replace("{platform}", &db_platform::my_ini_lines(state));
             write(state.join("my.ini"), text)?;
             let custom = state.join("conf.d").join("custom.cnf");
             if !custom.exists() {
@@ -352,32 +353,8 @@ fn render_config(
     }
 }
 
-/// Lines only one platform needs.
-fn mariadb_platform_lines(state: &Path) -> String {
-    let mut s = String::new();
-    if cfg!(unix) {
-        s.push_str(&format!(
-            "socket=\"{}\"\n",
-            javal_env_core::site::slashes(&state.join("mysqld.sock").to_string_lossy())
-        ));
-        // mariadbd refuses to run as root unless told to (containers, CI).
-        if running_as_root() {
-            s.push_str("user=root\n");
-        }
-    }
-    s
-}
-
-#[cfg(target_os = "linux")]
-fn running_as_root() -> bool {
-    use std::os::unix::fs::MetadataExt;
-    fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn running_as_root() -> bool {
-    false
-}
+/// Longest a first-start `mariadb-install-db` may run.
+const INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// Create the data folder with `mariadb-install-db`. It runs into
 /// `data.tmp` and is renamed only on success, so a failed first start never
@@ -398,57 +375,118 @@ fn init_mariadb(version_dir: &Path, state: &Path, logs: &Path, port: u16) -> Res
         })?;
     let tmp = state.join("data.tmp");
     let _ = fs::remove_dir_all(&tmp);
+    let log = logs.join("mariadb-install.log");
+    let out = fs::File::create(&log)
+        .map_err(|e| InstallError::Failed(format!("creating {}: {e}", log.display())))?;
+    let err = out
+        .try_clone()
+        .map_err(|e| InstallError::Failed(format!("opening {}: {e}", log.display())))?;
     let mut cmd = std::process::Command::new(&tool);
-    if cfg!(windows) {
-        cmd.arg(format!("--datadir={}", tmp.display()))
-            .arg(format!("--port={port}"));
-    } else {
-        cmd.arg("--no-defaults")
-            .arg(format!("--basedir={}", version_dir.display()))
-            .arg(format!("--datadir={}", tmp.display()))
-            .arg("--auth-root-authentication-method=normal")
-            .arg("--skip-test-db");
-        if running_as_root() {
-            cmd.arg("--user=root");
+    cmd.args(db_platform::install_args(version_dir, &tmp, port))
+        .current_dir(state)
+        .stdin(std::process::Stdio::null())
+        .stdout(out)
+        .stderr(err);
+    db_platform::hide_window(&mut cmd);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| InstallError::Failed(format!("running {}: {e}", tool.display())))?;
+    // Bounded wait: this runs while the daemon holds its change lock.
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if started.elapsed() < INIT_TIMEOUT => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
         }
+    };
+    if status.is_some_and(|s| s.success()) {
+        return fs::rename(&tmp, state.join("data")).map_err(|e| {
+            InstallError::Failed(format!("moving {} into place: {e}", tmp.display()))
+        });
     }
-    cmd.current_dir(state).stdin(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
+    let _ = fs::remove_dir_all(&tmp);
+    let reason = match status {
+        None => format!("it did not finish within {} s", INIT_TIMEOUT.as_secs()),
+        Some(_) => {
+            let text = fs::read_to_string(&log).unwrap_or_default();
+            let last: Vec<&str> = text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .rev()
+                .take(2)
+                .collect();
+            last.into_iter().rev().collect::<Vec<_>>().join(" / ")
+        }
+    };
+    Err(InstallError::Failed(format!(
+        "creating the MariaDB data folder failed ({reason}); see {}",
+        log.display()
+    )))
+}
+
+/// Platform parts of running MariaDB.
+#[cfg(windows)]
+mod db_platform {
+    use std::path::Path;
+
+    /// `mariadb-install-db.exe` takes the data folder and port; root gets
+    /// no password.
+    pub fn install_args(_version_dir: &Path, data: &Path, port: u16) -> Vec<String> {
+        vec![
+            format!("--datadir={}", data.display()),
+            format!("--port={port}"),
+        ]
+    }
+
+    pub fn hide_window(cmd: &mut std::process::Command) {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let out = cmd
-        .output()
-        .map_err(|e| InstallError::Failed(format!("running {}: {e}", tool.display())))?;
-    let log = logs.join("mariadb-install.log");
-    let _ = fs::write(
-        &log,
-        [out.stdout.as_slice(), out.stderr.as_slice()].concat(),
-    );
-    if !out.status.success() {
-        let _ = fs::remove_dir_all(&tmp);
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let last: Vec<&str> = text
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .rev()
-            .take(2)
-            .collect();
-        return Err(InstallError::Failed(format!(
-            "creating the MariaDB data folder failed ({}); see {}",
-            last.into_iter().rev().collect::<Vec<_>>().join(" / "),
-            log.display()
-        )));
+
+    pub fn my_ini_lines(_state: &Path) -> String {
+        String::new()
     }
-    fs::rename(&tmp, state.join("data"))
-        .map_err(|e| InstallError::Failed(format!("moving {} into place: {e}", tmp.display())))
+}
+
+#[cfg(unix)]
+mod db_platform {
+    use std::path::Path;
+
+    use crate::process::is_root;
+
+    pub fn install_args(version_dir: &Path, data: &Path, _port: u16) -> Vec<String> {
+        let mut args = vec![
+            "--no-defaults".to_owned(),
+            format!("--basedir={}", version_dir.display()),
+            format!("--datadir={}", data.display()),
+            "--auth-root-authentication-method=normal".to_owned(),
+            "--skip-test-db".to_owned(),
+        ];
+        if is_root() {
+            args.push("--user=root".to_owned());
+        }
+        args
+    }
+
+    pub fn hide_window(_cmd: &mut std::process::Command) {}
+
+    pub fn my_ini_lines(state: &Path) -> String {
+        let mut s = format!("socket=\"{}\"\n", state.join("mysqld.sock").display());
+        // mariadbd refuses to run as root unless told to (containers, CI).
+        if is_root() {
+            s.push_str("user=root\n");
+        }
+        s
+    }
 }
 
 /// Move a log over 10 MiB to `<name>.1` (services keep their own logs open,

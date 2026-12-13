@@ -44,15 +44,31 @@ pub fn prepare_service(cmd: &mut Command) {
 }
 
 /// Ask a process to stop by setting the named event it waits on. Only
-/// Windows has these; elsewhere this returns `false` so the caller signals.
-pub fn request_stop_event(name: &str) -> bool {
+/// Windows has these; elsewhere this returns `Unsupported` so the caller
+/// falls back to a signal.
+pub fn request_stop_event(name: &str) -> io::Result<()> {
     #[cfg(windows)]
     {
-        windows::set_event(name).is_ok()
+        windows::set_event(name)
     }
     #[cfg(not(windows))]
     {
         let _ = name;
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+/// Whether the daemon runs as root (Unix). Some servers refuse to run as
+/// root unless told so explicitly.
+pub fn is_root() -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid(2) takes no arguments, cannot fail and has no
+        // memory effects.
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(not(unix))]
+    {
         false
     }
 }

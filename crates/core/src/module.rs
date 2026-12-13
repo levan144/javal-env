@@ -136,6 +136,10 @@ pub struct ServiceTemplate {
     /// cleanly; `{pid}` is replaced with its process id.
     #[serde(default)]
     pub stop_event: Option<String>,
+    /// Seconds a clean stop may take before the tree is ended (default 10,
+    /// at most 600). Databases want more.
+    #[serde(default)]
+    pub stop_timeout_secs: Option<u64>,
     /// Run `binary` with these arguments to reload config without a restart.
     #[serde(default)]
     pub reload_args: Option<Vec<String>>,
@@ -208,6 +212,20 @@ impl Manifest {
             if !is_valid_name(&s.name) || s.name.contains('.') {
                 return Err(bad(format!("invalid service name `{}`", s.name)));
             }
+            if let Some(e) = &s.stop_event
+                && !is_valid_stop_event(e)
+            {
+                return Err(bad(format!(
+                    "service `{}` stop_event `{e}` must contain {{pid}} and only letters, digits and `_`",
+                    s.name
+                )));
+            }
+            if s.stop_timeout_secs.is_some_and(|t| t == 0 || t > 600) {
+                return Err(bad(format!(
+                    "service `{}` stop_timeout_secs must be 1-600",
+                    s.name
+                )));
+            }
             if s.name.starts_with("php-") {
                 return Err(bad(format!(
                     "service name `{}` is reserved for PHP pools",
@@ -247,6 +265,16 @@ impl Manifest {
 }
 
 /// Reverse-DNS style: lowercase letters, digits, `-`, at least two dots.
+/// A per-process event name such as `MySQLShutdown{pid}`: it must name the
+/// service's own pid and cannot reach a `Global\` or other namespace.
+pub fn is_valid_stop_event(e: &str) -> bool {
+    e.matches("{pid}").count() == 1
+        && e.len() <= 64
+        && e.replace("{pid}", "")
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 pub fn is_valid_id(id: &str) -> bool {
     id.len() <= 128
         && id.split('.').count() >= 3
@@ -410,6 +438,15 @@ binaries = ["redis-server", "redis-cli"]"#;
         ] {
             assert!(Manifest::parse("bad.toml", &bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn stop_event_names_are_checked() {
+        assert!(is_valid_stop_event("MySQLShutdown{pid}"));
+        assert!(!is_valid_stop_event("MySQLShutdown"));
+        assert!(!is_valid_stop_event("Global\\Other{pid}"));
+        assert!(!is_valid_stop_event("A{PID}"));
+        assert!(!is_valid_stop_event("{pid}{pid}"));
     }
 
     #[test]
