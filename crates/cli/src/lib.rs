@@ -164,6 +164,9 @@ enum SiteCmd {
         /// Host name ending in .test or .localhost; `<name>.test` if omitted.
         #[arg(long)]
         domain: Option<String>,
+        /// Web server: nginx (default, port 80) or apache (port 8080).
+        #[arg(long, value_parser = ["nginx", "apache"])]
+        server: Option<String>,
     },
     /// Remove a site (its files are not touched).
     #[command(alias = "rm")]
@@ -468,6 +471,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     path,
                     php,
                     domain,
+                    server,
                 },
         } => {
             let folder = match path {
@@ -485,6 +489,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         root: folder.display().to_string(),
                         domain,
                         php,
+                        server,
                     })?,
                 )
                 .await?;
@@ -979,7 +984,7 @@ mod tests {
             .expect("add");
         assert!(matches!(
             c.command,
-            Cmd::Site { action: SiteCmd::Add { name, php: Some(p), path: Some(_), domain: None } }
+            Cmd::Site { action: SiteCmd::Add { name, php: Some(p), path: Some(_), domain: None, server: None } }
                 if name == "shop" && p == "8.3"
         ));
         let c = Cli::try_parse_from(["jve", "site", "rm", "shop"]).expect("rm");

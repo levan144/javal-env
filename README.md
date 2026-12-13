@@ -102,8 +102,22 @@ jve sites                                 # name, URL, PHP version, folder
 jve site rm docs
 ```
 
-Each site is a file in `%APPDATA%\Javal\Env\sites\`. While Nginx runs, changes apply at
-once: the daemon rewrites the site config, starts or stops PHP and reloads Nginx.
+Each site is a file in `%APPDATA%\Javal\Env\sites\`. While its web server runs, changes
+apply at once: the daemon rewrites the site config, starts or stops PHP and reloads the
+server.
+
+Sites use Nginx unless you pick Apache. Apache listens on 8080 and 8443, so both can run at
+once:
+
+```sh
+jve enable apache
+jve install apache
+jve site add legacy C:\www\legacy --php 7.4 --server apache   # http://legacy.test:8080/
+jve start apache
+```
+
+Apache sites read `.htaccess` files, so WordPress and Laravel rewrite rules work as they
+are.
 
 ### `.test` names
 

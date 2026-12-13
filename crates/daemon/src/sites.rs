@@ -15,7 +15,8 @@ use javal_env_core::paths::Paths;
 use javal_env_core::resolve::find_executable;
 use javal_env_core::rpc::{SiteAddParams, SiteInfo};
 use javal_env_core::site::{
-    self, Site, SiteError, TlsFiles, nginx_server, nginx_upstream, pool_name, pool_port, slashes,
+    self, Site, SiteError, TlsFiles, apache_balancer, apache_vhost, nginx_server, nginx_upstream,
+    pool_name, pool_port, slashes,
 };
 use javal_env_core::version::{Version, VersionRequest, best_match, installed_versions};
 
@@ -30,8 +31,8 @@ type Result<T> = std::result::Result<T, InstallError>;
 /// Prefix of every PHP pool service name.
 pub const POOL_PREFIX: &str = "php-";
 
-/// Files in Nginx's `sites/` folder that the daemon owns. Anything else
-/// there is the user's and is left alone.
+/// Files in a web server's `sites/` folder that the daemon owns. Anything
+/// else there is the user's and is left alone.
 const SITE_FILE_PREFIX: &str = "site-";
 const UPSTREAMS_FILE: &str = "_php-upstreams.conf";
 
@@ -139,12 +140,19 @@ fn site_pool(paths: &Paths, site: &Site, installed: &[String], n: u16) -> Option
     pool_for(paths, &v, installed, n)
 }
 
-/// Pools that the current sites need, sorted by name.
-pub fn needed_pools(paths: &Paths) -> Result<Vec<Pool>> {
+/// Every site server, for [`needed_pools`] when the caller does not care
+/// which ones run.
+pub fn all_servers() -> Vec<String> {
+    site::SERVERS.iter().map(|s| (*s).to_owned()).collect()
+}
+
+/// Pools that the sites of the given web servers need, sorted by name.
+pub fn needed_pools(paths: &Paths, servers: &[String]) -> Result<Vec<Pool>> {
     let installed = installed_php(paths)?;
     let n = workers(paths)?;
     let mut pools: Vec<Pool> = load_sites(paths)?
         .iter()
+        .filter(|s| servers.iter().any(|x| x == s.server()))
         .filter_map(|s| site_pool(paths, s, &installed, n))
         .collect();
     pools.sort_by(|a, b| a.name.cmp(&b.name));
@@ -180,17 +188,42 @@ fn info(site: &Site, installed: &[String], paths: &Paths, n: u16) -> SiteInfo {
             "PHP {php} is not installed, so .php files answer 503; try `jve install php {php}`"
         ));
     }
-    let domain = site.domain();
+    if let Some(w) = server_missing(paths, site.server()) {
+        warnings.push(w);
+    }
     SiteInfo {
         name: site.name.clone(),
-        url: format!("http://{domain}/"),
-        https_url: format!("https://{domain}/"),
-        domain,
+        server: site.server().to_owned(),
+        url: site.url(),
+        https_url: site.https_url(),
+        domain: site.domain(),
         root: site.root.display().to_string(),
         php: site.php.clone(),
         php_version: pool.as_ref().map(|p| p.version.clone()),
         pool: pool.map(|p| p.name),
         warnings,
+    }
+}
+
+/// Why `server` cannot serve sites yet (module off or not installed), if so.
+/// Nginx is on by default, so this mostly speaks about Apache.
+fn server_missing(paths: &Paths, server: &str) -> Option<String> {
+    let enabled = javal_env_core::config::Config::load(&paths.config_file())
+        .map(|c| c.enabled_modules())
+        .ok()?;
+    if !enabled
+        .iter()
+        .any(|m| m == &format!("ge.javal.env.{server}"))
+    {
+        return Some(format!(
+            "the {server} module is off, so this site is not served; try `jve enable {server}`"
+        ));
+    }
+    match installed_versions(&paths.versions_dir(), server) {
+        Ok(v) if v.is_empty() => Some(format!(
+            "{server} is not installed, so this site is not served; try `jve install {server}`"
+        )),
+        _ => None,
     }
 }
 
@@ -214,6 +247,10 @@ pub fn add(paths: &Paths, p: SiteAddParams) -> Result<SiteInfo> {
             .filter(|d| !d.is_empty()),
         root: PathBuf::from(p.root.trim()),
         php,
+        server: p
+            .server
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s != site::SERVERS[0]),
     };
     site.validate().map_err(site_err)?;
     if !site.root.is_dir() {
@@ -279,26 +316,29 @@ pub fn remove(paths: &Paths, name: &str) -> Result<()> {
     }
 }
 
-/// Write the Nginx files for every site into `<nginx state>/sites/`,
-/// replacing the ones written before. With `https`, sites also listen on
-/// 443 with certificates from the local CA. A TLS failure never takes HTTP
-/// down: the sites are written HTTP-only and the problem is returned.
-pub fn render_nginx(
+/// Write the config of every site that `server` (`nginx` or `apache`)
+/// serves into `<server state>/sites/`, replacing the files written before.
+/// With `https`, sites also listen on the HTTPS port with certificates from
+/// the local CA. A TLS failure never takes HTTP down: the sites are written
+/// HTTP-only and the problem is returned.
+pub fn render_sites(
     paths: &Paths,
-    nginx_state: &Path,
-    nginx_version: &Path,
+    server: &str,
+    server_state: &Path,
+    server_version: &Path,
     https: bool,
 ) -> Result<Vec<String>> {
-    let dir = nginx_state.join("sites");
+    let dir = server_state.join("sites");
     let io = |what: &Path| {
         let what = what.display().to_string();
         move |e: std::io::Error| InstallError::Failed(format!("{what}: {e}"))
     };
-    let sites = load_sites(paths)?;
+    let all = load_sites(paths)?;
     let mut warnings = Vec::new();
     let https = https && {
+        // Certificates for every site, so switching server needs no new one.
         let names: Vec<(String, String)> =
-            sites.iter().map(|s| (s.name.clone(), s.domain())).collect();
+            all.iter().map(|s| (s.name.clone(), s.domain())).collect();
         match tls::ensure(paths, &names) {
             Ok(()) => true,
             Err(e) => {
@@ -319,19 +359,22 @@ pub fn render_nginx(
     let installed = installed_php(paths)?;
     let n = workers(paths)?;
     let fastcgi_params = slashes(
-        &nginx_version
+        &server_version
             .join("conf")
             .join("fastcgi_params")
             .to_string_lossy(),
     );
     let mut upstreams = String::from("# Written by Javal Env; edits are lost.\n");
     let mut seen = Vec::new();
-    for s in &sites {
+    for s in all.iter().filter(|s| s.server() == server) {
         let pool = site_pool(paths, s, &installed, n);
         if let Some(p) = &pool
             && !seen.contains(&p.name)
         {
-            upstreams.push_str(&nginx_upstream(&p.name, &p.ports));
+            upstreams.push_str(&match server {
+                "apache" => apache_balancer(&p.name, &p.ports),
+                _ => nginx_upstream(&p.name, &p.ports),
+            });
             seen.push(p.name.clone());
         }
         let cert = https.then(|| {
@@ -341,12 +384,11 @@ pub fn render_nginx(
                 key: slashes(&key.to_string_lossy()),
             }
         });
-        let text = nginx_server(
-            s,
-            pool.as_ref().map(|p| p.name.as_str()),
-            &fastcgi_params,
-            cert.as_ref(),
-        );
+        let pool = pool.as_ref().map(|p| p.name.as_str());
+        let text = match server {
+            "apache" => apache_vhost(s, pool, cert.as_ref()),
+            _ => nginx_server(s, pool, &fastcgi_params, cert.as_ref()),
+        };
         let path = dir.join(format!("{SITE_FILE_PREFIX}{}.conf", s.name));
         fs::write(&path, text).map_err(io(&path))?;
     }
@@ -479,6 +521,7 @@ mod tests {
             root: root.display().to_string(),
             domain: None,
             php: php.map(str::to_owned),
+            server: None,
         }
     }
 
@@ -528,7 +571,7 @@ mod tests {
             .collect();
         assert_eq!(names, ["docs", "shop"]);
 
-        let pools = needed_pools(&paths).expect("pools");
+        let pools = needed_pools(&paths, &all_servers()).expect("pools");
         assert_eq!(pools.len(), 1);
         assert_eq!(pools[0].ports, vec![20830, 20831, 20832, 20833]);
 
@@ -536,7 +579,7 @@ mod tests {
         let state = tmp.path().join("nginx-state");
         fs::create_dir_all(state.join("sites")).expect("mkdir");
         fs::write(state.join("sites/mine.conf"), "# mine").expect("user file");
-        render_nginx(&paths, &state, Path::new("/opt/nginx"), true).expect("render");
+        render_sites(&paths, "nginx", &state, Path::new("/opt/nginx"), true).expect("render");
         let shop = fs::read_to_string(state.join("sites/site-shop.conf")).expect("shop");
         assert!(shop.contains("fastcgi_pass javal_env_php_8_3;"));
         assert!(shop.contains("listen       127.0.0.1:443 ssl;"));
@@ -546,17 +589,54 @@ mod tests {
         let up = fs::read_to_string(state.join("sites").join(UPSTREAMS_FILE)).expect("up");
         assert!(up.contains("server 127.0.0.1:20833"));
 
+        // An Apache site: rendered for Apache only, with a balancer.
+        let mut a = params("legacy", &root, Some("8.3"));
+        a.server = Some("apache".into());
+        let info = add(&paths, a).expect("apache site");
+        assert_eq!(info.server, "apache");
+        assert_eq!(info.url, "http://legacy.test:8080/");
+        let mut bad = params("odd", &root, None);
+        bad.server = Some("iis".into());
+        assert!(matches!(add(&paths, bad), Err(InstallError::Invalid(_))));
+        render_sites(&paths, "nginx", &state, Path::new("/opt/nginx"), true).expect("render");
+        assert!(!state.join("sites/site-legacy.conf").exists());
+        let astate = tmp.path().join("apache-state");
+        render_sites(&paths, "apache", &astate, Path::new("/opt/apache"), false).expect("apache");
+        let legacy = fs::read_to_string(astate.join("sites/site-legacy.conf")).expect("legacy");
+        assert!(legacy.contains("<VirtualHost 127.0.0.1:8080>"));
+        assert!(!legacy.contains("8443"), "HTTPS off");
+        assert!(!astate.join("sites/site-shop.conf").exists());
+        let up = fs::read_to_string(astate.join("sites").join(UPSTREAMS_FILE)).expect("up");
+        assert!(up.contains("BalancerMember \"fcgi://127.0.0.1:20830\""));
+        // Pools follow the servers that run.
+        assert_eq!(
+            needed_pools(&paths, &["apache".into()])
+                .expect("pools")
+                .len(),
+            1
+        );
+        remove(&paths, "legacy").expect("remove legacy");
+        assert!(
+            needed_pools(&paths, &["apache".into()])
+                .expect("pools")
+                .is_empty()
+        );
+
         remove(&paths, "shop").expect("remove");
         assert!(matches!(
             remove(&paths, "shop"),
             Err(InstallError::NotFound(_))
         ));
-        render_nginx(&paths, &state, Path::new("/opt/nginx"), true).expect("render");
+        render_sites(&paths, "nginx", &state, Path::new("/opt/nginx"), true).expect("render");
         assert!(!state.join("sites/site-shop.conf").exists());
         assert!(!crt.exists(), "certificate of a removed site is deleted");
         assert!(state.join("sites/site-docs.conf").exists());
         assert!(state.join("sites/mine.conf").exists());
-        assert!(needed_pools(&paths).expect("pools").is_empty());
+        assert!(
+            needed_pools(&paths, &all_servers())
+                .expect("pools")
+                .is_empty()
+        );
     }
 
     #[test]

@@ -31,10 +31,31 @@ const NGINX_HTTPS_DEFAULT: &str = "\
         ssl_certificate_key  \"{key}\";
     }
 ";
+const APACHE_TEMPLATE: &str = include_str!("../templates/httpd.conf");
+/// Added to `httpd.conf` when Apache serves HTTPS.
+const APACHE_HTTPS: &str = "\
+Listen 127.0.0.1:{https_port}
+<IfModule !ssl_module>
+    LoadModule ssl_module modules/mod_ssl.so
+</IfModule>
+<IfModule !socache_shmcb_module>
+    LoadModule socache_shmcb_module modules/mod_socache_shmcb.so
+</IfModule>
+SSLSessionCache \"shmcb:{state}/logs/ssl_scache(512000)\"
+SSLProtocol all -SSLv3 -TLSv1 -TLSv1.1
+# HTTPS for names without a site. Trust the local CA once with `jve tls trust`.
+<VirtualHost 127.0.0.1:{https_port}>
+    ServerName localhost
+    DocumentRoot \"{state}/html\"
+    SSLEngine on
+    SSLCertificateFile \"{cert}\"
+    SSLCertificateKeyFile \"{key}\"
+</VirtualHost>
+";
 const MARIADB_TEMPLATE: &str = include_str!("../templates/my.ini");
 const POSTGRES_TEMPLATE: &str = include_str!("../templates/postgresql.conf");
 const WELCOME_PAGE: &str = "<!doctype html><meta charset=\"utf-8\"><title>Javal Env</title>\
-<h1>Javal Env is running</h1><p>Nginx is serving this page. Add a site to get started.</p>\n";
+<h1>Javal Env is running</h1><p>{server} is serving this page. Add a site to get started.</p>\n";
 
 fn catalog() -> Result<Catalog> {
     Catalog::builtin().map_err(|e| InstallError::Failed(e.to_string()))
@@ -152,7 +173,7 @@ pub async fn list(paths: &Paths, sup: &Supervisor) -> Result<Vec<ServiceInfo>> {
 /// Pools that sites need plus any that run anyway (started by hand).
 async fn visible_pools(paths: &Paths, sup: &Supervisor) -> Result<Vec<Pool>> {
     // A broken site file must not hide every other service.
-    let mut pools = sites::needed_pools(paths).unwrap_or_else(|e| {
+    let mut pools = sites::needed_pools(paths, &sites::all_servers()).unwrap_or_else(|e| {
         tracing::warn!(error = %e, "cannot read sites; listing running PHP pools only");
         Vec::new()
     });
@@ -409,8 +430,8 @@ fn render_config(
                 ));
                 https = false;
             }
-            let site_notes = sites::render_nginx(paths, state, version_dir, https)?;
-            // render_nginx turns HTTPS off when certificates fail.
+            let site_notes = sites::render_sites(paths, "nginx", state, version_dir, https)?;
+            // render_sites turns HTTPS off when certificates fail.
             https = https && site_notes.is_empty();
             notes.extend(site_notes);
             if !https {
@@ -435,7 +456,60 @@ fn render_config(
             write(state.join("conf").join("nginx.conf"), text)?;
             let index = state.join("html").join("index.html");
             if !index.exists() {
-                write(index, WELCOME_PAGE.to_owned())?;
+                write(index, WELCOME_PAGE.replace("{server}", "Nginx"))?;
+            }
+            Ok(notes)
+        }
+        "apache" => {
+            let (http_port, https_port) = javal_env_core::site::server_ports("apache");
+            let mut notes = Vec::new();
+            let mut https = ports.contains(&https_port);
+            if https && !port_free(https_port) {
+                notes.push(format!(
+                    "port {https_port} is in use by another program, so Apache sites are served \
+                     over HTTP only"
+                ));
+                https = false;
+            }
+            let site_notes = sites::render_sites(paths, "apache", state, version_dir, https)?;
+            https = https && site_notes.is_empty();
+            notes.extend(site_notes);
+            if !https {
+                ports.retain(|p| *p != https_port);
+            }
+            for log in ["apache-access.log", "apache-error.log"] {
+                rotate(&logs.join(log));
+            }
+            let https_block = if https {
+                let (crt, key) = crate::tls::default_cert_files(paths);
+                let slash = |p: &Path| javal_env_core::site::slashes(&p.to_string_lossy());
+                APACHE_HTTPS
+                    .replace("{cert}", &slash(&crt))
+                    .replace("{key}", &slash(&key))
+            } else {
+                String::new()
+            };
+            // Run as root (containers, CI), Apache hands requests to
+            // workers under `User`; give it one that exists.
+            let user = if crate::process::is_root() {
+                "User #65534\nGroup #65534\n"
+            } else {
+                ""
+            };
+            let text = expand_arg(
+                &APACHE_TEMPLATE
+                    .replace("{https}", &https_block)
+                    .replace("{user}", user),
+                version_dir,
+                state,
+                logs,
+            )
+            .replace("{http_port}", &http_port.to_string())
+            .replace("{https_port}", &https_port.to_string());
+            write(state.join("conf").join("httpd.conf"), text)?;
+            let index = state.join("html").join("index.html");
+            if !index.exists() {
+                write(index, WELCOME_PAGE.replace("{server}", "Apache"))?;
             }
             Ok(notes)
         }
@@ -680,10 +754,37 @@ fn rotate(path: &Path) {
 
 /// Ask a running service to reload its config (`reload_args`). Services
 /// without reload support are left alone.
-pub async fn reload(spec: &ServiceSpec, paths: &Paths) -> Result<()> {
+/// `pid` is the running main process, for a `reload_event`.
+pub async fn reload(spec: &ServiceSpec, paths: &Paths, pid: Option<u32>) -> Result<()> {
     let catalog = catalog()?;
     let (_, t) = lookup(&catalog, &spec.name)?;
-    let (Some(args), Some(version_dir)) = (&t.reload_args, &spec.version_dir) else {
+    if let Some(check) = &t.check_args {
+        run_tool(spec, paths, check, "config check").await?;
+    }
+    if cfg!(windows)
+        && let Some(event) = &t.reload_event
+    {
+        let pid = pid.ok_or_else(|| {
+            InstallError::Failed(format!("{} is not running, so it cannot reload", spec.name))
+        })?;
+        let name = event.replace("{pid}", &pid.to_string());
+        return crate::process::set_named_event(&name).map_err(|e| {
+            InstallError::Failed(format!(
+                "asking {} to reload (event {name}): {e}",
+                spec.name
+            ))
+        });
+    }
+    match &t.reload_args {
+        Some(args) => run_tool(spec, paths, args, "reload").await,
+        None => Ok(()),
+    }
+}
+
+/// Run the service's binary with manifest `args` and wait (15 s at most);
+/// a non-zero exit is an error carrying its stderr.
+async fn run_tool(spec: &ServiceSpec, paths: &Paths, args: &[String], what: &str) -> Result<()> {
+    let Some(version_dir) = &spec.version_dir else {
         return Ok(());
     };
     let state = state_dir(paths, &spec.name);
@@ -698,8 +799,8 @@ pub async fn reload(spec: &ServiceSpec, paths: &Paths) -> Result<()> {
     crate::process::prepare(&mut cmd);
     let out = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
         .await
-        .map_err(|_| InstallError::Failed(format!("{} reload timed out", spec.name)))?
-        .map_err(|e| InstallError::Failed(format!("running {} reload: {e}", spec.name)))?;
+        .map_err(|_| InstallError::Failed(format!("{} {what} timed out", spec.name)))?
+        .map_err(|e| InstallError::Failed(format!("running {} {what}: {e}", spec.name)))?;
     if out.status.success() {
         Ok(())
     } else {
@@ -867,6 +968,54 @@ mod tests {
             prepare(&paths, "postgresql"),
             Err(InstallError::NotFound(m)) if m.contains("postgresql 15")
         ));
+    }
+
+    #[test]
+    fn apache_spec_and_config() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let paths = Paths::under(dir.path());
+        fs::create_dir_all(paths.config_dir()).expect("config dir");
+        fs::write(
+            paths.config_file(),
+            "[modules]\nenabled = [\"ge.javal.env.apache\"]\n",
+        )
+        .expect("config");
+        let bin = paths.versions_dir().join("apache/2.4.62/bin");
+        fs::create_dir_all(&bin).expect("mkdir");
+        fs::write(
+            bin.join(format!("httpd{}", std::env::consts::EXE_SUFFIX)),
+            b"",
+        )
+        .expect("exe");
+        let spec = prepare(&paths, "apache").expect("spec");
+        // Sites print URLs from `server_ports`; they must match the manifest.
+        let (http, https) = javal_env_core::site::server_ports("apache");
+        assert_eq!(spec.ports[0], http);
+        assert!(spec.ports.len() == 1 || spec.ports[1] == https);
+        assert!(spec.args.iter().any(|a| a == "-DFOREGROUND"));
+        let state = state_dir(&paths, "apache");
+        let conf = fs::read_to_string(state.join("conf/httpd.conf")).expect("conf");
+        assert!(
+            conf.contains(&format!("Listen 127.0.0.1:{http}\n")),
+            "{conf}"
+        );
+        assert!(conf.contains("/sites/*.conf\""), "{conf}");
+        assert!(!conf.contains('{'), "{conf}");
+        if spec.ports.len() == 2 {
+            assert!(conf.contains(&format!("Listen 127.0.0.1:{https}\n")));
+            assert!(conf.contains("SSLEngine on"));
+        } else {
+            assert!(!conf.contains("SSLEngine"));
+        }
+        assert!(
+            fs::read_to_string(state.join("html/index.html"))
+                .expect("welcome")
+                .contains("Apache is serving")
+        );
+        // Every module line is skipped when the build has it built in.
+        let loads = conf.matches("LoadModule ").count();
+        assert!(loads > 10);
+        assert_eq!(conf.matches("<IfModule !").count(), loads, "{conf}");
     }
 
     #[test]

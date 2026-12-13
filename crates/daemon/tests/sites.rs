@@ -79,9 +79,12 @@ async fn add_list_remove() {
     .await;
     let info: SiteInfo = serde_json::from_value(r.result.expect("added")).expect("info");
     assert_eq!(info.pool.as_deref(), Some("php-8.3"));
-    // Only the hosts helper (not installed here) may complain.
+    // Only the hosts helper and the missing Nginx (neither installed
+    // here) may complain.
     assert!(
-        info.warnings.iter().all(|w| w.contains("will not resolve")),
+        info.warnings
+            .iter()
+            .all(|w| w.contains("will not resolve") || w.contains("jve install nginx")),
         "{:?}",
         info.warnings
     );

@@ -5,3 +5,20 @@ category = "web-server"
 description = "Apache httpd. Default ports 8080 and 8443 so it can run next to Nginx."
 homepage = "https://httpd.apache.org/"
 binaries = ["httpd", "ab"]
+
+[[services]]
+name = "apache"
+binary = "httpd"
+args = ["-d", "{version}", "-f", "{state}/conf/httpd.conf", "-DFOREGROUND"]
+# Windows: the event httpd waits on in console mode. Unix: SIGTERM.
+stop_event = "ap{pid}_shutdown"
+# Re-read the config. Unix: signals the pid file's process. Windows: `-k`
+# only talks to an installed service (maybe someone else's), so the event
+# that console httpd waits on is used instead.
+reload_args = ["-d", "{version}", "-f", "{state}/conf/httpd.conf", "-k", "graceful"]
+reload_event = "ap{pid}_restart"
+# The event does not test the config first; a bad file would stop Apache.
+check_args = ["-d", "{version}", "-f", "{state}/conf/httpd.conf", "-t"]
+# 8080/8443 so it runs next to Nginx; keep them equal to site::server_ports.
+ports = [8080, 8443]
+config = "apache"

@@ -1,5 +1,6 @@
 //! Sites: one TOML file per site under `<config>/sites/<name>.toml`, and the
-//! pure parts of serving them (validation, PHP pool ports, Nginx snippets).
+//! pure parts of serving them (validation, PHP pool ports, Nginx and Apache
+//! snippets).
 //!
 //! The files are the source of truth; the daemon renders web server config
 //! from them on every start and after every change.
@@ -13,6 +14,18 @@ use crate::version::{Version, VersionRequest};
 
 /// Top-level domains a site may use. Both only ever point at this machine.
 pub const LOCAL_TLDS: &[&str] = &[".test", ".localhost"];
+
+/// Web servers a site can use. The first is the default.
+pub const SERVERS: &[&str] = &["nginx", "apache"];
+
+/// HTTP and HTTPS ports of a site server. They match the manifests'
+/// `ports`: Nginx owns 80/443 and Apache runs next to it on 8080/8443.
+pub fn server_ports(server: &str) -> (u16, u16) {
+    match server {
+        "apache" => (8080, 8443),
+        _ => (80, 443),
+    }
+}
 
 /// Most PHP workers per version.
 pub const MAX_PHP_WORKERS: u16 = 8;
@@ -46,9 +59,34 @@ pub struct Site {
     /// PHP version request (`8.3`, `8`, `latest`); none serves static files only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub php: Option<String>,
+    /// Web server that serves it: `nginx` (default) or `apache`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
 }
 
 impl Site {
+    pub fn server(&self) -> &str {
+        self.server.as_deref().unwrap_or(SERVERS[0])
+    }
+
+    /// `http://<domain>/`, with the port when it is not 80.
+    pub fn url(&self) -> String {
+        let (http, _) = server_ports(self.server());
+        match http {
+            80 => format!("http://{}/", self.domain()),
+            p => format!("http://{}:{p}/", self.domain()),
+        }
+    }
+
+    /// `https://<domain>/`, with the port when it is not 443.
+    pub fn https_url(&self) -> String {
+        let (_, https) = server_ports(self.server());
+        match https {
+            443 => format!("https://{}/", self.domain()),
+            p => format!("https://{}:{p}/", self.domain()),
+        }
+    }
+
     pub fn domain(&self) -> String {
         self.domain
             .clone()
@@ -88,6 +126,13 @@ impl Site {
         {
             return Err(SiteError::Invalid(format!(
                 "root `{root}` contains a character web server configs cannot hold (\" ' $ {{ }} ; `)"
+            )));
+        }
+        if !SERVERS.contains(&self.server()) {
+            return Err(SiteError::Invalid(format!(
+                "server `{}` must be one of {}",
+                self.server(),
+                SERVERS.join(", ")
             )));
         }
         if let Some(php) = &self.php
@@ -285,6 +330,85 @@ pub fn nginx_server(
     s
 }
 
+/// Apache balancer name for a pool, the same name as the Nginx upstream.
+pub fn apache_balancer(pool: &str, ports: &[u16]) -> String {
+    let mut s = format!("<Proxy \"balancer://{}\">\n", upstream_name(pool));
+    for port in ports {
+        // retry=0: a worker that was down (restart, crash) is tried again
+        // at once instead of being skipped for a minute.
+        s.push_str(&format!(
+            "    BalancerMember \"fcgi://127.0.0.1:{port}\" retry=0\n"
+        ));
+    }
+    s.push_str("</Proxy>\n");
+    s
+}
+
+/// The PHP part of an Apache site: `.php` files go to the pool's balancer.
+///
+/// Through a balancer, mod_proxy_fcgi sends `SCRIPT_FILENAME` with extra
+/// leading slashes, an empty `SCRIPT_NAME` and the file path as
+/// `PATH_INFO`, which php-cgi (unlike php-fpm) does not repair. So the
+/// CGI variables are set here as Nginx sets them. The trailing `/` on the
+/// handler keeps a Windows drive letter (`C:/www/...`) apart from the
+/// balancer name.
+fn apache_php(root: &str, pool: &str) -> String {
+    let root = root.trim_end_matches('/');
+    // `root` is literal text inside the regex (`#` would end it).
+    let literal = format!("\\Q{}\\E", root.replace('#', "\\E\\x23\\Q"));
+    format!(
+        "    DirectoryIndex index.php index.html index.htm\n    \
+         <FilesMatch \"\\.php$\">\n        \
+         SetHandler \"proxy:balancer://{upstream}/\"\n        \
+         ProxyFCGIBackendType GENERIC\n        \
+         ProxyFCGISetEnvIf \"reqenv('SCRIPT_FILENAME') =~ m#^/+([A-Za-z]:/.*)$#\" SCRIPT_FILENAME \"$1\"\n        \
+         ProxyFCGISetEnvIf \"reqenv('SCRIPT_FILENAME') =~ m#^//+(.*)$#\" SCRIPT_FILENAME \"/$1\"\n        \
+         ProxyFCGISetEnvIf \"reqenv('SCRIPT_FILENAME') =~ m#^{literal}(/.*)$#\" SCRIPT_NAME \"$1\"\n        \
+         ProxyFCGISetEnvIf \"true\" !PATH_INFO\n        \
+         ProxyFCGISetEnvIf \"true\" !PATH_TRANSLATED\n        \
+         ProxyFCGISetEnvIf \"reqenv('REQUEST_URI') =~ m#^[^?]*?\\.php(/[^?]*)#\" PATH_INFO \"$1\"\n    \
+         </FilesMatch>\n",
+        upstream = upstream_name(pool),
+    )
+}
+
+/// Apache `VirtualHost` blocks for `site` on its HTTP port, and on its HTTPS
+/// port when `tls` is given. `pool` is the PHP pool when the site uses PHP.
+pub fn apache_vhost(site: &Site, pool: Option<&str>, tls: Option<&TlsFiles>) -> String {
+    let (http, https) = server_ports("apache");
+    let root = slashes(&site.root.to_string_lossy());
+    let mut body = format!(
+        "    ServerName {domain}\n    DocumentRoot \"{root}\"\n    \
+         <Directory \"{root}\">\n        Options FollowSymLinks\n        \
+         AllowOverride All\n        Require all granted\n    </Directory>\n",
+        domain = site.domain(),
+    );
+    match pool {
+        Some(pool) => body.push_str(&apache_php(&root, pool)),
+        None => {
+            body.push_str("    DirectoryIndex index.html index.htm\n");
+            if site.php.is_some() {
+                // The site wants PHP but no pool serves it: never hand out
+                // PHP source as a download.
+                body.push_str("    RedirectMatch 503 \"\\.php$\"\n");
+            }
+        }
+    }
+    let mut s = format!(
+        "# Site `{name}`. Written by Javal Env from sites/{name}.toml; edits are lost.\n\
+         <VirtualHost 127.0.0.1:{http}>\n{body}</VirtualHost>\n",
+        name = site.name,
+    );
+    if let Some(tls) = tls {
+        s.push_str(&format!(
+            "<VirtualHost 127.0.0.1:{https}>\n    SSLEngine on\n    \
+             SSLCertificateFile \"{}\"\n    SSLCertificateKeyFile \"{}\"\n{body}</VirtualHost>\n",
+            tls.cert, tls.key
+        ));
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,6 +419,7 @@ mod tests {
             domain: None,
             root: root.to_path_buf(),
             php: Some("8.3".into()),
+            server: None,
         }
     }
 
@@ -324,9 +449,60 @@ mod tests {
         s.root = dir.path().join("$host");
         assert!(s.validate().is_err());
 
-        let mut s = ok;
+        let mut s = ok.clone();
         s.php = Some("eight".into());
         assert!(s.validate().is_err());
+
+        let mut s = ok;
+        s.server = Some("apache".into());
+        s.validate().expect("apache");
+        assert_eq!(s.url(), "http://my-app.test:8080/");
+        assert_eq!(s.https_url(), "https://my-app.test:8443/");
+        s.server = Some("iis".into());
+        assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn apache_vhost_blocks() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let mut s = site("shop", dir.path());
+        s.server = Some("apache".into());
+        let tls = TlsFiles {
+            cert: "/ca/shop.crt".into(),
+            key: "/ca/shop.key".into(),
+        };
+        let text = apache_vhost(&s, Some("php-8.3"), Some(&tls));
+        assert!(text.contains("<VirtualHost 127.0.0.1:8080>"));
+        assert!(text.contains("<VirtualHost 127.0.0.1:8443>"));
+        // Trailing `/` keeps a drive letter apart from the balancer name.
+        assert!(text.contains("SetHandler \"proxy:balancer://javal_env_php_8_3/\""));
+        assert!(text.contains("ProxyFCGIBackendType GENERIC"));
+        // SCRIPT_NAME comes from the file path under the root, as literal text.
+        let root = slashes(&dir.path().to_string_lossy());
+        assert!(
+            text.contains(&format!(
+                "m#^\\Q{}\\E(/.*)$#\" SCRIPT_NAME",
+                root.trim_end_matches('/')
+            )),
+            "{text}"
+        );
+        assert!(text.contains("SSLCertificateFile \"/ca/shop.crt\""));
+        assert!(text.contains("ServerName shop.test"));
+        // PHP wanted but not installed: 503, never the source.
+        let text = apache_vhost(&s, None, None);
+        assert!(text.contains("RedirectMatch 503"));
+        assert!(!text.contains("8443"));
+        s.php = None;
+        assert!(!apache_vhost(&s, None, None).contains("503"));
+        let b = apache_balancer("php-8.3", &[20830, 20831]);
+        assert!(b.contains("<Proxy \"balancer://javal_env_php_8_3\">"));
+        assert!(b.contains("BalancerMember \"fcgi://127.0.0.1:20831\" retry=0"));
+        // A `#` in the root cannot end the regex early.
+        let php = apache_php("C:/www/a#b/", "php-8.3");
+        assert!(
+            php.contains("m#^\\QC:/www/a\\E\\x23\\Qb\\E(/.*)$#"),
+            "{php}"
+        );
     }
 
     #[test]

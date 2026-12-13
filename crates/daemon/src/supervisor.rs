@@ -19,7 +19,7 @@ use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use crate::process::{Group, prepare, prepare_service, request_stop_event};
+use crate::process::{Group, prepare, prepare_service, set_named_event};
 
 /// Crashes allowed within [`CRASH_WINDOW`] before giving up.
 pub const MAX_CRASHES: u32 = 5;
@@ -385,7 +385,7 @@ async fn graceful_stop(spec: &ServiceSpec, current: &mut Spawned, timeout: Durat
     let mut asked = false;
     if let Some(event) = &spec.stop_event {
         let name = event.replace("{pid}", &current.pid.to_string());
-        match request_stop_event(&name) {
+        match set_named_event(&name) {
             Ok(()) => asked = true,
             Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {}
             Err(e) => {
