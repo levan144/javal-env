@@ -334,7 +334,8 @@ pub fn check_plugin_rules(m: &Manifest) -> Result<(), String> {
         Some(v) => return Err(format!("version `{v}` is not like 1.2.3")),
         None => return Err("plugins must have a `version`".to_owned()),
     }
-    if m.id.starts_with(BUILTIN_PREFIX) {
+    let official = matches!(m.origin, Origin::Plugin { official: true, .. });
+    if m.id.starts_with(BUILTIN_PREFIX) && !official {
         return Err(format!(
             "ids starting with `{BUILTIN_PREFIX}` are reserved for official modules"
         ));
@@ -482,8 +483,50 @@ fn add_file(
     Ok(())
 }
 
+/// Written next to an installed plugin: where it came from.
+pub const META_FILE: &str = ".javal-env-plugin.json";
+/// [`InstallMeta::source`] of plugins from the official registry.
+pub const SOURCE_OFFICIAL: &str = "official";
+/// [`InstallMeta::source`] of plugins installed from a local folder.
+pub const SOURCE_LOCAL: &str = "local";
+
+/// Where an installed plugin came from.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InstallMeta {
+    /// `official`, `local`, or the base URL of a user-added source.
+    pub source: String,
+    /// The folder it was copied from (local installs).
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub installed_at: u64,
+}
+
+impl InstallMeta {
+    pub fn is_official(&self) -> bool {
+        self.source == SOURCE_OFFICIAL
+    }
+}
+
+/// The install record in `dir`; a missing or unreadable one means a local
+/// install (never official).
+pub fn read_meta(dir: &Path) -> InstallMeta {
+    fs::read(dir.join(META_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_else(|| InstallMeta {
+            source: SOURCE_LOCAL.to_owned(),
+            ..InstallMeta::default()
+        })
+}
+
 /// Read and check the plugin in `dir` with the given setting values.
-pub fn load_dir(dir: &Path, chosen: &BTreeMap<String, SettingValue>) -> Result<Manifest, String> {
+/// `official` allows the reserved id prefix.
+pub fn load_dir(
+    dir: &Path,
+    chosen: &BTreeMap<String, SettingValue>,
+    official: bool,
+) -> Result<Manifest, String> {
     let file = dir.join(PLUGIN_FILE);
     let text = fs::read_to_string(&file).map_err(|e| format!("reading {}: {e}", file.display()))?;
     let m = Manifest::parse_as(
@@ -491,6 +534,7 @@ pub fn load_dir(dir: &Path, chosen: &BTreeMap<String, SettingValue>) -> Result<M
         &text,
         Origin::Plugin {
             dir: dir.to_path_buf(),
+            official,
         },
         chosen,
     )
@@ -508,9 +552,9 @@ pub fn load_dir(dir: &Path, chosen: &BTreeMap<String, SettingValue>) -> Result<M
 
 /// Full check of a plugin folder before it is installed or published:
 /// package rules, manifest, and every template it names.
-pub fn lint(dir: &Path) -> Result<Manifest, String> {
+pub fn lint(dir: &Path, official: bool) -> Result<Manifest, String> {
     let files = package_files(dir)?;
-    let m = load_dir(dir, &BTreeMap::new())?;
+    let m = load_dir(dir, &BTreeMap::new(), official)?;
     for s in &m.services {
         for f in &s.files {
             if !files.contains(&f.template) {
@@ -534,6 +578,20 @@ pub fn lint(dir: &Path) -> Result<Manifest, String> {
         }
     }
     Ok(m)
+}
+
+/// What a module will do, for the review before install.
+pub fn permissions(m: &Manifest) -> crate::rpc::PluginPermissions {
+    let mut ports: Vec<u16> = m.services.iter().flat_map(|s| s.ports.clone()).collect();
+    ports.sort_unstable();
+    ports.dedup();
+    crate::rpc::PluginPermissions {
+        ports,
+        binaries: m.binaries.clone(),
+        services: m.services.iter().map(|s| s.name.clone()).collect(),
+        keeps_running: m.services.iter().any(|s| s.outlive),
+        setup_steps: m.services.iter().map(|s| s.init.len()).sum(),
+    }
 }
 
 /// Folder of an installed plugin.
@@ -568,7 +626,8 @@ pub fn catalog(paths: &Paths, config: &Config) -> Result<(Catalog, Vec<Problem>)
     let none = BTreeMap::new();
     for (name, dir) in dirs {
         let chosen = config.module_settings.get(&name).unwrap_or(&none);
-        let loaded = load_dir(&dir, chosen).and_then(|m| {
+        let official = read_meta(&dir).is_official();
+        let loaded = load_dir(&dir, chosen, official).and_then(|m| {
             if m.id != name {
                 return Err(format!("its id is `{}`, not the folder name", m.id));
             }
@@ -636,9 +695,36 @@ creates = "{state}/data"
             text,
             Origin::Plugin {
                 dir: PathBuf::from("/p"),
+                official: false,
             },
             &BTreeMap::new(),
         )
+    }
+
+    #[test]
+    fn reserved_prefix_is_for_official_plugins_only() {
+        let text = MAILPIT.replace("dev.example.mailpit", "ge.javal.env.mailpit");
+        assert!(plugin(&text).is_err());
+        let official = Manifest::parse_as(
+            "plugin.toml",
+            &text,
+            Origin::Plugin {
+                dir: PathBuf::from("/p"),
+                official: true,
+            },
+            &BTreeMap::new(),
+        );
+        assert!(official.is_ok(), "{official:?}");
+    }
+
+    #[test]
+    fn install_meta_defaults_to_local() {
+        let dir = tempfile::tempdir().expect("tmp");
+        assert_eq!(read_meta(dir.path()).source, SOURCE_LOCAL);
+        std::fs::write(dir.path().join(META_FILE), r#"{"source":"official"}"#).expect("w");
+        assert!(read_meta(dir.path()).is_official());
+        std::fs::write(dir.path().join(META_FILE), "{").expect("w");
+        assert!(!read_meta(dir.path()).is_official());
     }
 
     #[test]
@@ -819,17 +905,17 @@ creates = "{state}/data"
             package_files(&dir).expect("files"),
             vec!["plugin.toml".to_owned(), "templates/extra.conf".to_owned()]
         );
-        assert_eq!(lint(&dir).expect("lint").id, "dev.example.mailpit");
+        assert_eq!(lint(&dir, false).expect("lint").id, "dev.example.mailpit");
 
         fs::write(dir.join("run.sh"), "x").expect("write");
-        assert!(lint(&dir).is_err());
+        assert!(lint(&dir, false).is_err());
         fs::remove_file(dir.join("run.sh")).expect("rm");
 
         fs::write(dir.join("templates/extra.conf"), "bind 0.0.0.0\n").expect("bind all");
-        assert!(lint(&dir).is_err());
+        assert!(lint(&dir, false).is_err());
 
         fs::remove_file(dir.join("templates/extra.conf")).expect("rm");
-        assert!(lint(&dir).is_err());
+        assert!(lint(&dir, false).is_err());
     }
 
     #[test]

@@ -134,7 +134,38 @@ fn read_registry_state(path: &Path) -> Result<RegistryState> {
 pub fn load_index(paths: &Paths) -> Result<(Index, String)> {
     let config = load_config(paths)?;
     let base = config.registry_url();
-    let keys = config.trusted_keys();
+    let index = load_index_at(paths, &base, &config.trusted_keys())?;
+    Ok((index, base))
+}
+
+/// The index a tool comes from: a plugin installed from a user-added source
+/// gets its binaries from that source (signed by that source's key), every
+/// other tool from the official registry.
+pub fn load_index_for(paths: &Paths, tool: &str) -> Result<(Index, String)> {
+    let config = load_config(paths)?;
+    if let Ok(catalog) = crate::modules::catalog(paths)
+        && let Some(m) = catalog.for_tool(tool)
+        && m.is_plugin()
+    {
+        let meta =
+            javal_env_core::plugin::read_meta(&javal_env_core::plugin::plugin_dir(paths, &m.id));
+        if let Some(src) = config
+            .plugin_sources
+            .iter()
+            .find(|s| s.base() == meta.source)
+        {
+            let base = src.base();
+            let index = load_index_at(paths, &base, std::slice::from_ref(&src.key))?;
+            return Ok((index, base));
+        }
+    }
+    load_index(paths)
+}
+
+/// Fetch `index.json` under `base` and verify it with one of `keys`, with
+/// rollback protection per URL.
+pub fn load_index_at(paths: &Paths, base: &str, keys: &[String]) -> Result<Index> {
+    let base = base.to_owned();
     let state_file = paths.data_dir().join("registry").join("state.json");
     // One registry check at a time, so two requests cannot lower the stored
     // serial by writing in the wrong order.
@@ -146,7 +177,7 @@ pub fn load_index(paths: &Paths) -> Result<(Index, String)> {
 
     let index_bytes = fetch_bytes(&format!("{base}{INDEX_FILE}"), MAX_INDEX_BYTES)?;
     let sig_bytes = fetch_bytes(&format!("{base}{SIGNATURE_FILE}"), MAX_INDEX_BYTES)?;
-    let index = verify_index(&index_bytes, &sig_bytes, &keys, now_secs(), min_serial)
+    let index = verify_index(&index_bytes, &sig_bytes, keys, now_secs(), min_serial)
         .map_err(|e| InstallError::Registry(format!("registry {base}: {e}")))?;
 
     if index.serial > min_serial {
@@ -157,7 +188,7 @@ pub fn load_index(paths: &Paths) -> Result<(Index, String)> {
             .map_err(|e| InstallError::Failed(format!("encoding registry state: {e}")))?;
         write_atomic(&state_file, &text)?;
     }
-    Ok((index, base))
+    Ok(index)
 }
 
 /// Versions the registry offers for this platform.
@@ -165,7 +196,10 @@ pub fn available(paths: &Paths, tool: Option<&str>) -> Result<AvailableResult> {
     if let Some(t) = tool {
         check_tool(t)?;
     }
-    let (index, base) = load_index(paths)?;
+    let (index, base) = match tool {
+        Some(t) => load_index_for(paths, t)?,
+        None => load_index(paths)?,
+    };
     let platform = current_platform();
     let tools = index
         .tools
@@ -236,7 +270,7 @@ pub fn install(paths: &Paths, tool: &str, request: Option<&str>) -> Result<Insta
     let req = VersionRequest::parse(req_text)
         .ok_or_else(|| InstallError::Invalid(format!("invalid version `{req_text}`")))?;
     crate::modules::require_enabled(paths, tool)?;
-    let (index, base) = load_index(paths)?;
+    let (index, base) = load_index_for(paths, tool)?;
     let platform = current_platform();
     let (entry, artifact) = index.find(tool, &req, &platform).ok_or_else(|| {
         InstallError::NotFound(format!(
@@ -365,7 +399,7 @@ pub fn sweep_tmp(paths: &Paths) {
     }
 }
 
-fn artifact_url(base: &str, artifact: &Artifact) -> String {
+pub fn artifact_url(base: &str, artifact: &Artifact) -> String {
     if artifact.url.contains("://") {
         artifact.url.clone()
     } else {
@@ -467,7 +501,7 @@ fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn fetch_bytes(url: &str, limit: u64) -> Result<Vec<u8>> {
+pub fn fetch_bytes(url: &str, limit: u64) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut reader = open_url(url, limit + 1).map_err(|e| match e {
         InstallError::Failed(msg) => InstallError::Registry(msg),
@@ -485,7 +519,7 @@ fn fetch_bytes(url: &str, limit: u64) -> Result<Vec<u8>> {
 }
 
 /// Stream `url` into `dest`, checking size and SHA-256 against the index.
-fn download_verified(url: &str, artifact: &Artifact, dest: &Path) -> Result<()> {
+pub fn download_verified(url: &str, artifact: &Artifact, dest: &Path) -> Result<()> {
     let mut reader = open_url(url, artifact.size + 1)?;
     let mut file = File::create(dest).map_err(io_err(format!("creating {}", dest.display())))?;
     let mut hasher = Sha256::new();

@@ -156,8 +156,9 @@ pub enum Origin {
     /// Compiled into this build.
     #[default]
     Builtin,
-    /// A plugin folder; templates are read from it.
-    Plugin { dir: PathBuf },
+    /// A plugin folder; templates are read from it. `official` plugins came
+    /// from the official registry and may use the reserved id prefix.
+    Plugin { dir: PathBuf, official: bool },
 }
 
 /// One module manifest.

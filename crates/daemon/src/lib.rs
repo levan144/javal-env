@@ -12,6 +12,7 @@ pub mod installer;
 pub mod metrics;
 pub mod modules;
 pub mod phpmyadmin;
+pub mod plugin_registry;
 pub mod plugins;
 pub mod process;
 pub mod services;
@@ -28,10 +29,11 @@ use javal_env_core::paths::Paths;
 use javal_env_core::rpc::{
     DbCreateParams, DbPasswordParams, Event, Id, InstallParams, InstalledResult, LogsParams,
     LogsResult, METRICS_INTERVAL_MS, MetricsHistoryParams, MetricsHistoryResult, ModuleParams,
-    ModuleSettingsPatch, ModulesResult, Notification, PingResult, PluginInstallLocalParams,
-    PluginRemoveParams, PluginsResult, RemoveParams, Request, Response, RpcError, ServiceParams,
-    ServicesResult, SettingsPatch, SiteAddParams, SiteParams, SiteRemoved, SitesResult,
-    StatusResult, ToolFilter, TopicsParams, TopicsResult, code, method,
+    ModuleSettingsPatch, ModulesResult, Notification, PingResult, PluginIdParams,
+    PluginInstallLocalParams, PluginInstallParams, PluginRemoveParams, PluginSourceAddParams,
+    PluginSourceRemoveParams, PluginSourcesResult, PluginsResult, RemoveParams, Request, Response,
+    RpcError, ServiceParams, ServicesResult, SettingsPatch, SiteAddParams, SiteParams, SiteRemoved,
+    SitesResult, StatusResult, ToolFilter, TopicsParams, TopicsResult, code, method,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -571,7 +573,9 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
                 .and_then(|plugins| to_value(PluginsResult { plugins }))
         }
         method::PLUGINS_INSTALL_LOCAL => match params::<PluginInstallLocalParams>(req.params) {
-            Ok(p) => install_plugin(state, p.path).await.and_then(to_value),
+            Ok(p) => install_plugin(state, PluginFrom::Local(PathBuf::from(p.path)))
+                .await
+                .and_then(to_value),
             Err(e) => Err(e),
         },
         method::PLUGINS_REMOVE => match params::<PluginRemoveParams>(req.params) {
@@ -594,6 +598,83 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
                     }
                     Err(e) => Err(e),
                 }
+            }
+            Err(e) => Err(e),
+        },
+        method::PLUGINS_AVAILABLE => {
+            let paths = state.paths.clone();
+            blocking(move || plugin_registry::available(&paths))
+                .await
+                .and_then(to_value)
+        }
+        method::PLUGINS_INSTALL => match params::<PluginInstallParams>(req.params) {
+            Ok(p) => {
+                let paths = state.paths.clone();
+                match blocking(move || {
+                    plugin_registry::fetch(&paths, &p.id, p.version.as_deref(), p.source.as_deref())
+                })
+                .await
+                {
+                    Ok(pkg) => install_plugin(state, PluginFrom::Registry(pkg))
+                        .await
+                        .and_then(to_value),
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        },
+        method::PLUGINS_UPDATE => match params::<PluginIdParams>(req.params) {
+            Ok(p) => {
+                let paths = state.paths.clone();
+                let id = p.id.clone();
+                match blocking(move || plugin_registry::fetch_update(&paths, &id)).await {
+                    Ok(Some(pkg)) => install_plugin(state, PluginFrom::Registry(pkg))
+                        .await
+                        .and_then(to_value),
+                    Ok(None) => {
+                        let paths = state.paths.clone();
+                        blocking(move || plugins::list(&paths))
+                            .await
+                            .and_then(|all| {
+                                let mut info =
+                                    all.into_iter().find(|i| i.id == p.id).ok_or_else(|| {
+                                        rpc_err(installer::InstallError::NotFound(format!(
+                                            "plugin {} is not installed",
+                                            p.id
+                                        )))
+                                    })?;
+                                info.warnings.push("already the newest version".to_owned());
+                                to_value(info)
+                            })
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        },
+        method::PLUGINS_SOURCES_LIST => {
+            let paths = state.paths.clone();
+            blocking(move || plugin_registry::sources(&paths))
+                .await
+                .and_then(|sources| to_value(PluginSourcesResult { sources }))
+        }
+        method::PLUGINS_SOURCES_ADD => match params::<PluginSourceAddParams>(req.params) {
+            Ok(p) => {
+                let _guard = state.changes.lock().await;
+                let paths = state.paths.clone();
+                blocking(move || plugin_registry::add_source(&paths, &p))
+                    .await
+                    .and_then(|sources| to_value(PluginSourcesResult { sources }))
+            }
+            Err(e) => Err(e),
+        },
+        method::PLUGINS_SOURCES_REMOVE => match params::<PluginSourceRemoveParams>(req.params) {
+            Ok(p) => {
+                let _guard = state.changes.lock().await;
+                let paths = state.paths.clone();
+                blocking(move || plugin_registry::remove_source(&paths, &p.source))
+                    .await
+                    .and_then(|sources| to_value(PluginSourcesResult { sources }))
             }
             Err(e) => Err(e),
         },
@@ -676,24 +757,33 @@ async fn running_of(state: &State, names: &[String]) -> Vec<String> {
     out
 }
 
-/// Install or update a plugin from a local folder. Services of an older
-/// copy are stopped first and started again afterwards.
+/// Where a plugin is installed from.
+enum PluginFrom {
+    /// A folder on this computer (unsigned, for plugin authors).
+    Local(PathBuf),
+    /// A downloaded and verified registry package.
+    Registry(plugin_registry::Package),
+}
+
+/// Install or update a plugin. Services of an older copy are stopped first
+/// and started again afterwards.
 async fn install_plugin(
     state: &State,
-    path: String,
+    from: PluginFrom,
 ) -> Result<javal_env_core::rpc::PluginInfo, RpcError> {
-    let src = PathBuf::from(path);
     let guard = state.changes.lock().await;
     let paths = state.paths.clone();
-    let check_src = src.clone();
-    let (old, m) = blocking(move || {
-        let (m, _) = plugins::check_local(&paths, &check_src)?;
+    let (old, m, from) = blocking(move || {
+        let (m, _) = match &from {
+            PluginFrom::Local(src) => plugins::check_local(&paths, src)?,
+            PluginFrom::Registry(pkg) => plugins::check_dir(&paths, &pkg.dir, &pkg.meta)?,
+        };
         let old = match plugins::service_names(&paths, &m.id) {
             Ok(names) => names,
             Err(installer::InstallError::NotFound(_)) => Vec::new(),
             Err(e) => return Err(e),
         };
-        Ok((old, m))
+        Ok((old, m, from))
     })
     .await?;
     let was_running = running_of(state, &old).await;
@@ -702,7 +792,15 @@ async fn install_plugin(
     }
     let paths = state.paths.clone();
     let shim = state.shim_exe.clone();
-    let result = blocking(move || plugins::install_local(&paths, shim.as_deref(), &src)).await;
+    let result = blocking(move || match from {
+        PluginFrom::Local(src) => plugins::install_local(&paths, shim.as_deref(), &src),
+        PluginFrom::Registry(pkg) => {
+            let mut meta = pkg.meta.clone();
+            meta.installed_at = plugins::now_secs();
+            plugins::install_dir(&paths, shim.as_deref(), &pkg.dir, meta)
+        }
+    })
+    .await;
     drop(guard);
     if was_running.is_empty() {
         return result;
