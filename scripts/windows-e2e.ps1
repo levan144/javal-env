@@ -123,7 +123,9 @@ try {
 
     Step "a standard (non-admin) user gets their own block"
     $pw = "Jv!" + [guid]::NewGuid().ToString("N").Substring(0, 20) + "aA1"
-    net user $user $pw /add | Out-Null
+    # /Y: net asks for confirmation when a password is longer than 14 characters.
+    net user $user $pw /add /Y | Out-Null
+    if ($LASTEXITCODE -ne 0) { Fail "could not create the test user" }
     $usid = (New-Object System.Security.Principal.NTAccount($user)).Translate(
         [System.Security.Principal.SecurityIdentifier]).Value
     $ubin = Join-Path $root "bin"
