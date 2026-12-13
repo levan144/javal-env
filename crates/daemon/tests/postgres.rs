@@ -45,7 +45,7 @@ fn fake_initdb() -> ! {
     for want in [
         "-U",
         "postgres",
-        "--auth=trust",
+        "--auth=scram-sha-256",
         "--encoding=UTF8",
         "--no-locale",
     ] {
@@ -56,6 +56,12 @@ fn fake_initdb() -> ! {
     }
     let data = PathBuf::from(after("-D").expect("-D"));
     std::fs::create_dir_all(&data).expect("data");
+    // The password comes in a file, never on the command line.
+    let pwfile = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--pwfile="))
+        .expect("--pwfile=");
+    std::fs::copy(pwfile, data.join("pw-seen")).expect("read pwfile");
     std::fs::write(data.join("PG_VERSION"), "16\n").expect("PG_VERSION");
     std::fs::write(data.join("postgresql.conf"), "port = 1111\n").expect("conf");
     std::process::exit(0);
@@ -161,6 +167,15 @@ async fn first_start_inits_and_pg_ctl_stops() {
     let info: ServiceInfo = serde_json::from_value(r.result.expect("started")).expect("info");
     assert_eq!(info.status, "running");
     assert!(svc.join("data/PG_VERSION").is_file());
+    let password = std::fs::read_to_string(svc.join("password")).expect("password file");
+    assert_eq!(
+        std::fs::read_to_string(svc.join("data/pw-seen")).expect("seen"),
+        format!("{password}\n")
+    );
+    assert!(
+        !svc.join(".initdb-password").exists(),
+        "password file for initdb is removed"
+    );
     assert!(svc.join("conf.d/custom.conf").is_file());
     std::net::TcpStream::connect(("127.0.0.1", PORT)).expect("listening right after start");
 

@@ -44,6 +44,10 @@ pub mod method {
     /// Last lines of a service log. Params: [`super::LogsParams`].
     /// Result: [`super::LogsResult`].
     pub const SERVICES_LOGS: &str = "services.logs";
+    /// Host, port, superuser and generated password of a database service
+    /// (`mariadb`, `postgresql`). Params: [`super::ServiceParams`].
+    /// Result: [`super::DbCredentials`].
+    pub const DB_CREDENTIALS: &str = "db.credentials";
     /// All sites with their resolved PHP version. Returns [`super::SitesResult`].
     pub const SITES_LIST: &str = "sites.list";
     /// Add or replace a site ([`super::SiteAddParams`]); reloads the web server
@@ -319,6 +323,24 @@ pub struct ServicesResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceParams {
     pub service: String,
+}
+
+/// Result of `db.credentials`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbCredentials {
+    pub service: String,
+    pub host: String,
+    pub port: u16,
+    /// Superuser: `root` (MariaDB) or `postgres`.
+    pub user: String,
+    /// Generated when Javal Env created the data folder; `None` for a
+    /// folder made before that (or not made yet, see `note`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    /// `mysql://root:<password>@127.0.0.1:3307/` or `postgresql://...`.
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

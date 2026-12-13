@@ -4,6 +4,7 @@
 // `unsafe` is denied except in `process`, which wraps OS process APIs.
 #![deny(unsafe_code)]
 
+pub mod dbauth;
 pub mod hosts;
 pub mod installer;
 pub mod modules;
@@ -392,6 +393,15 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
                 Err(e) => Err(e),
             }
         }
+        method::DB_CREDENTIALS => match params::<ServiceParams>(req.params) {
+            Ok(p) => {
+                let paths = state.paths.clone();
+                blocking(move || dbauth::credentials(&paths, &p.service))
+                    .await
+                    .and_then(to_value)
+            }
+            Err(e) => Err(e),
+        },
         method::TLS_STATUS => {
             let paths = state.paths.clone();
             blocking(move || Ok(tls::status(&paths)))

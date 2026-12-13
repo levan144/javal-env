@@ -568,8 +568,10 @@ fn render_config(
 /// may run.
 const INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
-/// Create the MariaDB data folder with `mariadb-install-db`. Root gets no
-/// password and the server only listens on 127.0.0.1.
+/// Create the MariaDB data folder with `mariadb-install-db`, then give
+/// `root` a generated password (saved by [`crate::dbauth`]) by running
+/// `mariadbd --bootstrap` on the new folder. The server only listens on
+/// 127.0.0.1.
 fn init_mariadb(version_dir: &Path, state: &Path, logs: &Path, port: u16) -> Result<()> {
     let tool = ["mariadb-install-db", "mysql_install_db"]
         .iter()
@@ -583,20 +585,49 @@ fn init_mariadb(version_dir: &Path, state: &Path, logs: &Path, port: u16) -> Res
                 version_dir.display()
             ))
         })?;
+    let server = ["mariadbd", "mysqld"]
+        .iter()
+        .find_map(|name| {
+            find_executable(version_dir, name)
+                .or_else(|| find_executable(&version_dir.join("sbin"), name))
+        })
+        .ok_or_else(|| {
+            InstallError::NotFound(format!(
+                "{} has no mariadbd, so the root password cannot be set",
+                version_dir.display()
+            ))
+        })?;
     let tmp = state.join("data.tmp");
     let args = db_platform::install_args(version_dir, &tmp, port);
-    init_data(
-        &tool,
-        &args,
-        state,
-        &logs.join("mariadb-install.log"),
-        "MariaDB",
-    )
+    let log = logs.join("mariadb-install.log");
+    let boot_log = logs.join("mariadb-bootstrap.log");
+    crate::dbauth::forget(state);
+    init_data(&tool, &args, state, &log, "MariaDB", |tmp, deadline| {
+        let password = crate::dbauth::generate()?;
+        let args = db_platform::bootstrap_args(version_dir, tmp);
+        let sql = crate::dbauth::mariadb_bootstrap_sql(&password);
+        run_bounded(
+            &server,
+            &args,
+            state,
+            &boot_log,
+            Some(sql.as_bytes()),
+            deadline,
+        )
+        .map_err(|reason| {
+            InstallError::Failed(format!(
+                "setting the MariaDB root password failed ({reason}); see {}",
+                boot_log.display()
+            ))
+        })?;
+        crate::dbauth::store(state, &password)
+    })
 }
 
-/// Create the PostgreSQL data folder with `initdb`: superuser `postgres`,
-/// trust authentication (the server only listens on 127.0.0.1), UTF-8, and
-/// the C locale so the result does not depend on the machine's language.
+/// Create the PostgreSQL data folder with `initdb`: superuser `postgres`
+/// with a generated password (saved by [`crate::dbauth`]) and
+/// `scram-sha-256` authentication, UTF-8, and the C locale so the result
+/// does not depend on the machine's language.
 fn init_postgres(version_dir: &Path, state: &Path, logs: &Path) -> Result<()> {
     let tool = find_executable(version_dir, "initdb").ok_or_else(|| {
         InstallError::NotFound(format!(
@@ -605,51 +636,108 @@ fn init_postgres(version_dir: &Path, state: &Path, logs: &Path) -> Result<()> {
         ))
     })?;
     let tmp = state.join("data.tmp");
+    // initdb reads the password from a file, never from the command line.
+    crate::dbauth::forget(state);
+    let password = crate::dbauth::generate()?;
+    let pwfile = state.join(".initdb-password");
+    crate::tls::write_atomic(&pwfile, format!("{password}\n").as_bytes(), true)?;
     let args = vec![
         "-D".to_owned(),
         tmp.to_string_lossy().into_owned(),
         "-U".to_owned(),
         "postgres".to_owned(),
-        "--auth=trust".to_owned(),
+        format!("--pwfile={}", pwfile.display()),
+        "--auth=scram-sha-256".to_owned(),
         "--encoding=UTF8".to_owned(),
         "--no-locale".to_owned(),
     ];
-    init_data(
+    let r = init_data(
         &tool,
         &args,
         state,
         &logs.join("postgresql-init.log"),
         "PostgreSQL",
-    )
+        |_, _| crate::dbauth::store(state, &password),
+    );
+    let _ = fs::remove_file(&pwfile);
+    r
 }
 
-/// Run a database's setup tool into `<state>/data.tmp` and rename it to
-/// `data` only on success, so a failed first start never leaves a half-made
-/// database behind. The tool's output goes to `log`.
-fn init_data(tool: &Path, args: &[String], state: &Path, log: &Path, what: &str) -> Result<()> {
+/// Run a database's setup tool into `<state>/data.tmp`, then `finish` on
+/// that folder, and rename it to `data` only when both succeed, so a failed
+/// first start never leaves a half-made database behind. The tool's output
+/// goes to `log`. Both steps share one [`INIT_TIMEOUT`]; `finish` gets the
+/// deadline.
+fn init_data(
+    tool: &Path,
+    args: &[String],
+    state: &Path,
+    log: &Path,
+    what: &str,
+    finish: impl FnOnce(&Path, std::time::Instant) -> Result<()>,
+) -> Result<()> {
     let tmp = state.join("data.tmp");
     let _ = fs::remove_dir_all(&tmp);
+    let deadline = std::time::Instant::now() + INIT_TIMEOUT;
+    if let Err(reason) = run_bounded(tool, args, state, log, None, deadline) {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(InstallError::Failed(format!(
+            "creating the {what} data folder failed ({reason}); see {}",
+            log.display()
+        )));
+    }
+    if let Err(e) = finish(&tmp, deadline) {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(e);
+    }
+    fs::rename(&tmp, state.join("data"))
+        .map_err(|e| InstallError::Failed(format!("moving {} into place: {e}", tmp.display())))
+}
+
+/// Why a [`run_bounded`] step failed: the deadline, or the log's last lines.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct StepFailed(String);
+
+/// Run `tool` with output to `log` (replaced), `stdin` fed from `input`,
+/// until `deadline` at most.
+fn run_bounded(
+    tool: &Path,
+    args: &[String],
+    cwd: &Path,
+    log: &Path,
+    input: Option<&[u8]>,
+    deadline: std::time::Instant,
+) -> std::result::Result<(), StepFailed> {
+    use std::io::Write as _;
     let out = fs::File::create(log)
-        .map_err(|e| InstallError::Failed(format!("creating {}: {e}", log.display())))?;
+        .map_err(|e| StepFailed(format!("creating {}: {e}", log.display())))?;
     let err = out
         .try_clone()
-        .map_err(|e| InstallError::Failed(format!("opening {}: {e}", log.display())))?;
+        .map_err(|e| StepFailed(format!("opening {}: {e}", log.display())))?;
     let mut cmd = std::process::Command::new(tool);
     cmd.args(args)
-        .current_dir(state)
-        .stdin(std::process::Stdio::null())
+        .current_dir(cwd)
+        .stdin(if input.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
         .stdout(out)
         .stderr(err);
     db_platform::hide_window(&mut cmd);
     let mut child = cmd
         .spawn()
-        .map_err(|e| InstallError::Failed(format!("running {}: {e}", tool.display())))?;
+        .map_err(|e| StepFailed(format!("running {}: {e}", tool.display())))?;
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        // Small input; closing stdin tells the tool it has everything.
+        let _ = stdin.write_all(input);
+    }
     // Bounded wait: this runs while the daemon holds its change lock.
-    let started = std::time::Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if started.elapsed() < INIT_TIMEOUT => {
+            Ok(None) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             Ok(None) | Err(_) => {
@@ -659,14 +747,12 @@ fn init_data(tool: &Path, args: &[String], state: &Path, log: &Path, what: &str)
             }
         }
     };
-    if status.is_some_and(|s| s.success()) {
-        return fs::rename(&tmp, state.join("data")).map_err(|e| {
-            InstallError::Failed(format!("moving {} into place: {e}", tmp.display()))
-        });
-    }
-    let _ = fs::remove_dir_all(&tmp);
-    let reason = match status {
-        None => format!("it did not finish within {} s", INIT_TIMEOUT.as_secs()),
+    match status {
+        Some(s) if s.success() => Ok(()),
+        None => Err(StepFailed(format!(
+            "setup did not finish within {} s",
+            INIT_TIMEOUT.as_secs()
+        ))),
         Some(_) => {
             let text = fs::read_to_string(log).unwrap_or_default();
             let last: Vec<&str> = text
@@ -676,13 +762,11 @@ fn init_data(tool: &Path, args: &[String], state: &Path, log: &Path, what: &str)
                 .rev()
                 .take(2)
                 .collect();
-            last.into_iter().rev().collect::<Vec<_>>().join(" / ")
+            Err(StepFailed(
+                last.into_iter().rev().collect::<Vec<_>>().join(" / "),
+            ))
         }
-    };
-    Err(InstallError::Failed(format!(
-        "creating the {what} data folder failed ({reason}); see {}",
-        log.display()
-    )))
+    }
 }
 
 /// Platform parts of running MariaDB.
@@ -690,12 +774,21 @@ fn init_data(tool: &Path, args: &[String], state: &Path, log: &Path, what: &str)
 mod db_platform {
     use std::path::Path;
 
-    /// `mariadb-install-db.exe` takes the data folder and port; root gets
-    /// no password.
+    /// `mariadb-install-db.exe` takes the data folder and port; the root
+    /// password is set afterwards by `--bootstrap`.
     pub fn install_args(_version_dir: &Path, data: &Path, port: u16) -> Vec<String> {
         vec![
             format!("--datadir={}", data.display()),
             format!("--port={port}"),
+        ]
+    }
+
+    /// `mariadbd --bootstrap` on a fresh data folder; SQL comes on stdin.
+    pub fn bootstrap_args(_version_dir: &Path, data: &Path) -> Vec<String> {
+        vec![
+            "--no-defaults".to_owned(),
+            "--bootstrap".to_owned(),
+            format!("--datadir={}", data.display()),
         ]
     }
 
@@ -723,6 +816,20 @@ mod db_platform {
             format!("--datadir={}", data.display()),
             "--auth-root-authentication-method=normal".to_owned(),
             "--skip-test-db".to_owned(),
+        ];
+        if is_root() {
+            args.push("--user=root".to_owned());
+        }
+        args
+    }
+
+    /// `mariadbd --bootstrap` on a fresh data folder; SQL comes on stdin.
+    pub fn bootstrap_args(version_dir: &Path, data: &Path) -> Vec<String> {
+        let mut args = vec![
+            "--no-defaults".to_owned(),
+            "--bootstrap".to_owned(),
+            format!("--basedir={}", version_dir.display()),
+            format!("--datadir={}", data.display()),
         ];
         if is_root() {
             args.push("--user=root".to_owned());

@@ -131,7 +131,7 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
 /// Write via a temporary file and rename, so readers never see half a file.
 /// `private` files are created owner-only on Unix; on Windows the data
 /// folder under `%LOCALAPPDATA%` is already private to the user.
-fn write_atomic(path: &Path, data: &[u8], private: bool) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, data: &[u8], private: bool) -> Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| InstallError::Failed(format!("{} has no folder", path.display())))?;
@@ -140,8 +140,10 @@ fn write_atomic(path: &Path, data: &[u8], private: bool) -> Result<()> {
         ".{}.tmp",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("file")
     ));
+    // A stale temp file could carry wider permissions; start fresh.
+    let _ = fs::remove_file(&tmp);
     let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     if private {
         use std::os::unix::fs::OpenOptionsExt;
