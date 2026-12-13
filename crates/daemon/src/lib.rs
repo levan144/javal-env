@@ -1,10 +1,14 @@
 //! The Javal Env daemon: one long-running process per user that owns all
 //! state. GUI, CLI and MCP are thin clients that talk to it over local IPC.
 
-#![forbid(unsafe_code)]
+// `unsafe` is denied except in `process`, which wraps OS process APIs.
+#![deny(unsafe_code)]
 
 pub mod installer;
 pub mod modules;
+pub mod process;
+pub mod services;
+pub mod supervisor;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,12 +16,14 @@ use std::time::{Duration, Instant};
 use javal_env_core::ipc::{IpcError, Listener, ServerStream, read_message, write_message};
 use javal_env_core::paths::Paths;
 use javal_env_core::rpc::{
-    Id, InstallParams, InstalledResult, ModuleParams, ModulesResult, PingResult, RemoveParams,
-    Request, Response, RpcError, StatusResult, ToolFilter, code, method,
+    Id, InstallParams, InstalledResult, LogsParams, LogsResult, ModuleParams, ModulesResult,
+    PingResult, RemoveParams, Request, Response, RpcError, ServiceParams, ServicesResult,
+    StatusResult, ToolFilter, code, method,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::path::PathBuf;
+use supervisor::Supervisor;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinSet;
@@ -36,6 +42,7 @@ pub struct State {
     /// Installs, removals and module switches run one at a time so two
     /// clients cannot race on the same folders.
     changes: Mutex<()>,
+    supervisor: Supervisor,
 }
 
 impl State {
@@ -48,7 +55,13 @@ impl State {
             shim_exe,
             shutdown,
             changes: Mutex::new(()),
+            supervisor: Supervisor::default(),
         })
+    }
+
+    /// The service supervisor (tests start services through it directly).
+    pub fn supervisor(&self) -> &Supervisor {
+        &self.supervisor
     }
 
     /// Ask the daemon to stop accepting work and exit.
@@ -96,6 +109,7 @@ pub async fn serve(mut listener: Listener, state: Arc<State>) -> Result<(), IpcE
     if drained.is_err() {
         connections.shutdown().await;
     }
+    state.supervisor.stop_all().await;
     Ok(())
 }
 
@@ -197,6 +211,22 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
         method::VERSIONS_REMOVE => match params::<RemoveParams>(req.params) {
             Ok(p) => {
                 let _guard = state.changes.lock().await;
+                let dir = state.paths.versions_dir().join(&p.tool).join(&p.version);
+                let busy = state.supervisor.using_dir(&dir).await;
+                if !busy.is_empty() {
+                    return respond(
+                        req.id,
+                        Err(RpcError::new(
+                            code::INVALID_PARAMS,
+                            format!(
+                                "{} {} is in use by {}; stop it first",
+                                p.tool,
+                                p.version,
+                                busy.join(", ")
+                            ),
+                        )),
+                    );
+                }
                 let paths = state.paths.clone();
                 let shim = state.shim_exe.clone();
                 blocking(move || {
@@ -222,19 +252,85 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
                     let _guard = state.changes.lock().await;
                     let paths = state.paths.clone();
                     let shim = state.shim_exe.clone();
-                    blocking(move || modules::set_enabled(&paths, shim.as_deref(), &p.module, on))
-                        .await
-                        .and_then(to_value)
+                    let r = blocking(move || {
+                        modules::set_enabled(&paths, shim.as_deref(), &p.module, on)
+                    })
+                    .await;
+                    // A module that is off runs no services.
+                    if let Ok(m) = &r
+                        && !on
+                    {
+                        for s in services::of_module(&m.id) {
+                            state.supervisor.stop(&s).await;
+                        }
+                    }
+                    r.and_then(to_value)
                 }
                 Err(e) => Err(e),
             }
         }
+        method::SERVICES_LIST => services::list(&state.paths, &state.supervisor)
+            .await
+            .map_err(rpc_err)
+            .and_then(|services| to_value(ServicesResult { services })),
+        method::SERVICES_START | method::SERVICES_STOP | method::SERVICES_RESTART => {
+            match params::<ServiceParams>(req.params) {
+                Ok(p) => service_action(state, &req.method, &p.service)
+                    .await
+                    .and_then(to_value),
+                Err(e) => Err(e),
+            }
+        }
+        method::SERVICES_LOGS => match params::<LogsParams>(req.params) {
+            Ok(p) => {
+                let paths = state.paths.clone();
+                blocking(move || services::logs(&paths, &p.service, p.lines.unwrap_or(100)))
+                    .await
+                    .and_then(|lines| to_value(LogsResult { lines }))
+            }
+            Err(e) => Err(e),
+        },
         other => Err(RpcError::new(
             code::METHOD_NOT_FOUND,
             format!("unknown method `{other}`"),
         )),
     };
     respond(req.id, result)
+}
+
+fn rpc_err(e: installer::InstallError) -> RpcError {
+    RpcError::new(e.code(), e.to_string())
+}
+
+async fn service_action(
+    state: &State,
+    action: &str,
+    name: &str,
+) -> Result<javal_env_core::rpc::ServiceInfo, RpcError> {
+    let _guard = state.changes.lock().await;
+    // Validate the name before touching the supervisor.
+    services::get(&state.paths, &state.supervisor, name)
+        .await
+        .map_err(rpc_err)?;
+    if action != method::SERVICES_START {
+        state.supervisor.stop(name).await;
+    }
+    // Starting a running service changes nothing (and must not rewrite its
+    // config under it).
+    let running = state.supervisor.active_spec(name).await.is_some();
+    if action != method::SERVICES_STOP && !running {
+        let paths = state.paths.clone();
+        let owned = name.to_owned();
+        let spec = blocking(move || services::prepare(&paths, &owned)).await?;
+        state
+            .supervisor
+            .start(spec)
+            .await
+            .map_err(|e| rpc_err(services::map_supervise(e)))?;
+    }
+    services::get(&state.paths, &state.supervisor, name)
+        .await
+        .map_err(rpc_err)
 }
 
 /// Decode params; missing params count as `{}`.

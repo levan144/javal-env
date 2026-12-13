@@ -33,6 +33,17 @@ pub mod method {
     /// Switch a module off and remove its shims; installed versions stay.
     /// Params: [`super::ModuleParams`]. Result: [`super::ModuleInfo`].
     pub const MODULES_DISABLE: &str = "modules.disable";
+    /// Every service and its state. Result: [`super::ServicesResult`].
+    pub const SERVICES_LIST: &str = "services.list";
+    /// Start a service. Params: [`super::ServiceParams`]. Result: [`super::ServiceInfo`].
+    pub const SERVICES_START: &str = "services.start";
+    /// Stop a service. Params: [`super::ServiceParams`]. Result: [`super::ServiceInfo`].
+    pub const SERVICES_STOP: &str = "services.stop";
+    /// Stop then start. Params: [`super::ServiceParams`]. Result: [`super::ServiceInfo`].
+    pub const SERVICES_RESTART: &str = "services.restart";
+    /// Last lines of a service log. Params: [`super::LogsParams`].
+    /// Result: [`super::LogsResult`].
+    pub const SERVICES_LOGS: &str = "services.logs";
 }
 
 /// Standard and application error codes.
@@ -50,6 +61,8 @@ pub mod code {
     pub const INSTALL_FAILED: i64 = -32003;
     /// The tool's module is switched off.
     pub const MODULE_DISABLED: i64 = -32004;
+    /// A port the service needs is taken by another program.
+    pub const PORT_IN_USE: i64 = -32005;
 }
 
 /// Request id. Notifications (no id) are not used by Javal Env.
@@ -240,6 +253,52 @@ pub struct ModulesResult {
 pub struct ModuleParams {
     /// Full id (`ge.javal.env.php`) or short name (`php`).
     pub module: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceInfo {
+    pub name: String,
+    /// Module id that owns the service.
+    pub module: String,
+    pub module_enabled: bool,
+    /// `stopped`, `running`, `restarting` or `failed`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// Unix seconds when the current process started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
+    /// Version that runs (highest installed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub ports: Vec<u16>,
+    /// Why it failed, when `status` is `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    pub log: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServicesResult {
+    pub services: Vec<ServiceInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceParams {
+    pub service: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogsParams {
+    pub service: String,
+    /// Default 100, at most 5000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogsResult {
+    pub lines: Vec<String>,
 }
 
 #[cfg(test)]

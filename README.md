@@ -60,6 +60,16 @@ jve enable postgresql    # creates shims once a version is installed
 jve disable apache       # removes shims; installed versions stay
 ```
 
+### Services
+
+```sh
+jve services            # state, version, ports, pid
+jve start nginx         # http://127.0.0.1/ shows the welcome page
+jve logs nginx -n 50
+jve restart nginx
+jve stop nginx
+```
+
 ### Installing versions
 
 The daemon starts on its own when a command needs it.

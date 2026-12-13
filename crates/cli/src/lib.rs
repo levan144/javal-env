@@ -14,8 +14,9 @@ use javal_env_core::paths::Paths;
 use javal_env_core::registry::{SignatureFile, key_id, sign};
 use javal_env_core::resolve::resolve_binary;
 use javal_env_core::rpc::{
-    AvailableResult, InstallParams, InstallResult, InstalledResult, ModuleInfo, ModuleParams,
-    ModulesResult, RemoveParams, StatusResult, ToolFilter, method,
+    AvailableResult, InstallParams, InstallResult, InstalledResult, LogsParams, LogsResult,
+    ModuleInfo, ModuleParams, ModulesResult, RemoveParams, ServiceInfo, ServiceParams,
+    ServicesResult, StatusResult, ToolFilter, method,
 };
 use serde_json::Value;
 
@@ -85,6 +86,21 @@ enum Cmd {
     Disable {
         /// Module name (`php`) or id (`ge.javal.env.php`).
         module: String,
+    },
+    /// List services and their state.
+    Services,
+    /// Start a service, e.g. `nginx`.
+    Start { service: String },
+    /// Stop a service.
+    Stop { service: String },
+    /// Restart a service.
+    Restart { service: String },
+    /// Show the end of a service's log.
+    Logs {
+        service: String,
+        /// Number of lines.
+        #[arg(long, short = 'n', default_value_t = 50)]
+        lines: usize,
     },
     /// Tools for people who publish a registry.
     Registry {
@@ -320,11 +336,78 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Services => {
+            let mut c = client(&endpoint).await?;
+            let r: ServicesResult = c.call_as(method::SERVICES_LIST, Value::Null).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&r)?);
+            } else {
+                for s in &r.services {
+                    print_service(s);
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        cmd @ (Cmd::Start { .. } | Cmd::Stop { .. } | Cmd::Restart { .. }) => {
+            let (m, service) = match cmd {
+                Cmd::Start { service } => (method::SERVICES_START, service),
+                Cmd::Stop { service } => (method::SERVICES_STOP, service),
+                Cmd::Restart { service } => (method::SERVICES_RESTART, service),
+                _ => unreachable!("matched above"),
+            };
+            let mut c = client(&endpoint).await?;
+            let s: ServiceInfo = c
+                .call_as(m, serde_json::to_value(ServiceParams { service })?)
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&s)?);
+            } else {
+                print_service(&s);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Logs { service, lines } => {
+            let mut c = client(&endpoint).await?;
+            let r: LogsResult = c
+                .call_as(
+                    method::SERVICES_LOGS,
+                    serde_json::to_value(LogsParams {
+                        service,
+                        lines: Some(lines),
+                    })?,
+                )
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&r)?);
+            } else {
+                for l in &r.lines {
+                    println!("{l}");
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::Registry { action } => {
             registry(action)?;
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+fn print_service(s: &ServiceInfo) {
+    let ports: Vec<String> = s.ports.iter().map(u16::to_string).collect();
+    let detail = match (&s.pid, &s.message) {
+        (Some(pid), _) => format!("pid {pid}"),
+        (_, Some(m)) => m.clone(),
+        _ if !s.module_enabled => "module off".to_owned(),
+        _ => String::new(),
+    };
+    println!(
+        "{:<10} {:<10} {:<10} ports {:<8} {detail}",
+        s.name,
+        s.status,
+        s.version.as_deref().unwrap_or("-"),
+        ports.join(","),
+    );
 }
 
 /// Connect to the daemon, starting it first if it is not running.
@@ -549,6 +632,14 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn service_commands_parse() {
+        let c = Cli::try_parse_from(["jve", "logs", "nginx", "-n", "20"]).expect("logs");
+        assert!(matches!(c.command, Cmd::Logs { lines: 20, .. }));
+        let c = Cli::try_parse_from(["jve", "restart", "nginx"]).expect("restart");
+        assert!(matches!(c.command, Cmd::Restart { service } if service == "nginx"));
     }
 
     #[test]

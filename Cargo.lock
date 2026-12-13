@@ -522,6 +522,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "javal-env-core",
+ "libc",
  "serde",
  "serde_json",
  "sha2",
@@ -533,6 +534,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ureq",
+ "windows-sys 0.61.2",
  "zip",
 ]
 
