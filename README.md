@@ -75,10 +75,12 @@ jve stop nginx
 ```sh
 jve install mariadb
 jve start mariadb      # first start creates the data folder
-mariadb -h 127.0.0.1 -P 3307 -u root
+jve db mariadb         # host, port, user, generated password, URL
+mariadb -h 127.0.0.1 -P 3307 -u root -p
 ```
 
-Port 3307, root without a password, reachable only from this machine. Own settings go in
+Port 3307, reachable only from this machine. The first start gives `root` a random
+password; `jve db mariadb` shows it. Own settings go in
 `services\mariadb\conf.d\custom.cnf` under the data folder.
 
 ### PostgreSQL
@@ -87,10 +89,12 @@ Port 3307, root without a password, reachable only from this machine. Own settin
 jve enable postgresql
 jve install postgresql
 jve start postgresql   # first start creates the data folder
+jve db postgresql
 psql -h 127.0.0.1 -U postgres
 ```
 
-Port 5432, superuser `postgres` without a password, reachable only from this machine. Own
+Port 5432, reachable only from this machine. The first start gives `postgres` a random
+password; `jve db postgresql` shows it. Own
 settings go in `services\postgresql\conf.d\custom.conf` under the data folder.
 
 ### Sites

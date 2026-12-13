@@ -15,10 +15,10 @@ use javal_env_core::paths::Paths;
 use javal_env_core::registry::{SignatureFile, key_id, sign};
 use javal_env_core::resolve::resolve_binary;
 use javal_env_core::rpc::{
-    AvailableResult, HostsStatus, InstallParams, InstallResult, InstalledResult, LogsParams,
-    LogsResult, ModuleInfo, ModuleParams, ModulesResult, RemoveParams, ServiceInfo, ServiceParams,
-    ServicesResult, SiteAddParams, SiteInfo, SiteParams, SiteRemoved, SitesResult, StatusResult,
-    TlsStatus, ToolFilter, method,
+    AvailableResult, DbCredentials, HostsStatus, InstallParams, InstallResult, InstalledResult,
+    LogsParams, LogsResult, ModuleInfo, ModuleParams, ModulesResult, RemoveParams, ServiceInfo,
+    ServiceParams, ServicesResult, SiteAddParams, SiteInfo, SiteParams, SiteRemoved, SitesResult,
+    StatusResult, TlsStatus, ToolFilter, method,
 };
 use serde_json::Value;
 
@@ -97,6 +97,11 @@ enum Cmd {
     Stop { service: String },
     /// Restart a service.
     Restart { service: String },
+    /// Show how to connect to a database: host, port, user and password.
+    Db {
+        /// `mariadb` or `postgresql`.
+        service: String,
+    },
     /// Show the end of a service's log.
     Logs {
         service: String,
@@ -427,6 +432,31 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 println!("{}", serde_json::to_string(&s)?);
             } else {
                 print_service(&s);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Db { service } => {
+            let mut c = client(&endpoint).await?;
+            let d: DbCredentials = c
+                .call_as(
+                    method::DB_CREDENTIALS,
+                    serde_json::to_value(ServiceParams { service })?,
+                )
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&d)?);
+            } else {
+                println!("host      {}", d.host);
+                println!("port      {}", d.port);
+                println!("user      {}", d.user);
+                println!(
+                    "password  {}",
+                    d.password.as_deref().unwrap_or("(not set by Javal Env)")
+                );
+                println!("url       {}", d.url);
+                if let Some(n) = &d.note {
+                    println!("  note: {n}");
+                }
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -974,6 +1004,8 @@ mod tests {
     fn service_commands_parse() {
         let c = Cli::try_parse_from(["jve", "logs", "nginx", "-n", "20"]).expect("logs");
         assert!(matches!(c.command, Cmd::Logs { lines: 20, .. }));
+        let c = Cli::try_parse_from(["jve", "db", "mariadb"]).expect("db");
+        assert!(matches!(c.command, Cmd::Db { service } if service == "mariadb"));
         let c = Cli::try_parse_from(["jve", "restart", "nginx"]).expect("restart");
         assert!(matches!(c.command, Cmd::Restart { service } if service == "nginx"));
     }

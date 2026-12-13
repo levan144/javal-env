@@ -131,7 +131,7 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
 /// Write via a temporary file and rename, so readers never see half a file.
 /// `private` files are created owner-only on Unix; on Windows the data
 /// folder under `%LOCALAPPDATA%` is already private to the user.
-fn write_atomic(path: &Path, data: &[u8], private: bool) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, data: &[u8], private: bool) -> Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| InstallError::Failed(format!("{} has no folder", path.display())))?;

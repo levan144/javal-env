@@ -40,8 +40,8 @@ are split out once their boundaries are stable.
 - Methods so far: `daemon.ping`, `daemon.status`, `daemon.shutdown`,
   `versions.installed`, `versions.available`, `versions.install`, `versions.remove`,
   `modules.list`, `modules.enable`, `modules.disable`, `services.list`, `services.start`,
-  `services.stop`, `services.restart`, `services.logs`, `sites.list`, `sites.add`,
-  `sites.remove`, `tls.status`, `tls.trust`, `tls.untrust`, `hosts.status`, `hosts.sync`,
+  `services.stop`, `services.restart`, `services.logs`, `db.credentials`, `sites.list`,
+  `sites.add`, `sites.remove`, `tls.status`, `tls.trust`, `tls.untrust`, `hosts.status`, `hosts.sync`,
   `helper.install`, `helper.uninstall`.
 - Error codes beyond JSON-RPC's own: `-32001` registry, `-32002` not found, `-32003`
   install failed, `-32004` module is off, `-32005` port in use.
@@ -141,10 +141,10 @@ start (utf8mb4, 128 MiB buffer pool, `skip-name-resolve`), then includes `conf.d
 `bind-address=127.0.0.1` last so user settings cannot move them. On the first start the
 daemon runs `mariadb-install-db` (at most 180 s) into `data.tmp` and renames it to `data`
 only on success, so a failed first start leaves nothing half made; its output goes to
-`logs/mariadb-install.log`. `root` has no password and is reachable from 127.0.0.1 only.
-That is the usual local-dev trade-off (FlyEnv, Laragon and XAMPP do the same), but on a
-machine shared by several OS accounts every account can use it; a generated root
-password is planned for the desktop app.
+`logs/mariadb-install.log`. Before the rename, `mariadbd --bootstrap` runs on the new folder
+with SQL on stdin that gives `root` at `localhost`, `127.0.0.1` and `::1` a generated
+password and drops `root` at the machine's name and anonymous users (see "Database
+passwords"). A failed step removes the folder like a failed install.
 
 Clean stop: on Windows the manifest's `stop_event = "MySQLShutdown{pid}"` names the event
 mariadbd waits on, so the daemon sets it instead of killing the process; on Unix it gets
@@ -197,8 +197,8 @@ which avoids socket path limits. `postgresql.conf` is rewritten on every start: 
 initdb's `data/postgresql.conf` (memory sized for the machine), then `conf.d/`, where
 `custom.conf` is created once and never overwritten.
 
-On the first start (no `data` folder) the daemon runs `initdb -U postgres --auth=trust
---encoding=UTF8 --no-locale` through the same bounded `data.tmp` then rename step as
+On the first start (no `data` folder) the daemon runs `initdb -U postgres
+--pwfile=<file> --auth=scram-sha-256 --encoding=UTF8 --no-locale` through the same bounded `data.tmp` then rename step as
 MariaDB, logging to `logs/postgresql-init.log`. A `data` folder without `PG_VERSION` is
 refused with an error and never deleted. A data folder works only with the major version
 that made it, so the daemon reads `PG_VERSION` and runs the highest installed version of
@@ -206,11 +206,26 @@ that major; installing 17 next to a 16 cluster keeps running 16, and with no 16 
 the start says which major to install. Upgrading data between majors (`pg_upgrade`) is not
 automated yet.
 
-Superuser `postgres` has no password and the server listens on 127.0.0.1 only. As with
-MariaDB's root this is the usual local-dev trade-off, but it matters more here: a
-superuser can run programs (`COPY ... TO PROGRAM`) as the user that runs the server, so on
-a machine shared by several OS accounts any of them could. The generated password planned
-for the desktop app covers both databases.
+Superuser `postgres` gets a generated password; the password file for initdb is
+owner-only and removed right after. With scram-sha-256 for every connection, a password is
+needed even from this machine, which matters because a superuser can run programs (`COPY
+... TO PROGRAM`) as the user that runs the server.
+
+## Database passwords
+
+When the daemon creates a MariaDB or PostgreSQL data folder, it generates a 24-character
+password (letters and digits, from the OS random source) for the superuser and saves it in
+`services/<name>/password`: owner-only on Unix, and inside the user's own
+`%LOCALAPPDATA%` on Windows. The password never appears on a command line (stdin for
+MariaDB, a temporary file for initdb), so other processes cannot read it from the process
+list. `db.credentials` (CLI `jve db <service>`) returns host, port, user, password and a
+connection URL. Any client of the local API can read it, which is the same user who can
+read the file; the MCP server must redact it (Phase 4). FlyEnv, by comparison, sets the
+fixed password `root` for MySQL/MariaDB and uses trust authentication for PostgreSQL.
+
+Data folders made before this keep their superuser as it was (no password unless the user
+set one); `db.credentials` says so in `note`. A password the user changes later (for
+example in phpMyAdmin) is not tracked: the file keeps the generated one.
 
 Stop runs `pg_ctl stop -m fast` (`stop_binary`), which works on Windows too, where there are
 no signals; the manifest allows 60 s. A stop command that fails at once (for example before
