@@ -41,6 +41,7 @@ fn fake_worker(dir: &Path, name: &str) -> ServiceSpec {
         ports: vec![],
         log: dir.join("logs").join(format!("{name}.log")),
         version_dir: None,
+        stop_event: None,
     }
 }
 

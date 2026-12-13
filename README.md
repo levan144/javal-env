@@ -70,6 +70,17 @@ jve restart nginx
 jve stop nginx
 ```
 
+### MariaDB
+
+```sh
+jve install mariadb
+jve start mariadb      # first start creates the data folder
+mariadb -h 127.0.0.1 -P 3307 -u root
+```
+
+Port 3307, root without a password, reachable only from this machine. Own settings go in
+`services\mariadb\conf.d\custom.cnf` under the data folder.
+
 ### Sites
 
 ```sh

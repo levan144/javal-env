@@ -18,6 +18,7 @@ use crate::supervisor::{ServiceSpec, Status, SuperviseError, Supervisor, tail};
 type Result<T> = std::result::Result<T, InstallError>;
 
 const NGINX_TEMPLATE: &str = include_str!("../templates/nginx.conf");
+const MARIADB_TEMPLATE: &str = include_str!("../templates/my.ini");
 const WELCOME_PAGE: &str = "<!doctype html><meta charset=\"utf-8\"><title>Javal Env</title>\
 <h1>Javal Env is running</h1><p>Nginx is serving this page. Add a site to get started.</p>\n";
 
@@ -270,7 +271,7 @@ pub fn prepare(paths: &Paths, name: &str) -> Result<ServiceSpec> {
             .map_err(|e| InstallError::Failed(format!("creating {}: {e}", dir.display())))?;
     }
     if let Some(config) = &t.config {
-        render_config(paths, config, &version_dir, &state, &logs)?;
+        render_config(paths, t, config, &version_dir, &state, &logs)?;
     }
     let expand = |args: &[String]| -> Vec<String> {
         args.iter()
@@ -287,12 +288,14 @@ pub fn prepare(paths: &Paths, name: &str) -> Result<ServiceSpec> {
         ports: t.ports.clone(),
         log: log_path(paths, &t.name),
         version_dir: Some(version_dir),
+        stop_event: t.stop_event.clone(),
     })
 }
 
 /// Write the built-in config `name` for a service.
 fn render_config(
     paths: &Paths,
+    t: &ServiceTemplate,
     name: &str,
     version_dir: &Path,
     state: &Path,
@@ -323,10 +326,129 @@ fn render_config(
             }
             Ok(())
         }
+        "mariadb" => {
+            let port = t.ports.first().copied().unwrap_or(3307);
+            let text = expand_arg(MARIADB_TEMPLATE, version_dir, state, logs)
+                .replace("{port}", &port.to_string())
+                .replace("{platform}", &mariadb_platform_lines(state));
+            write(state.join("my.ini"), text)?;
+            let custom = state.join("conf.d").join("custom.cnf");
+            if !custom.exists() {
+                write(
+                    custom,
+                    "# Your MariaDB settings. Javal Env never overwrites this file.\n\
+                     [mysqld]\n# max_connections = 300\n"
+                        .to_owned(),
+                )?;
+            }
+            if !state.join("data").is_dir() {
+                init_mariadb(version_dir, state, logs, port)?;
+            }
+            Ok(())
+        }
         other => Err(InstallError::Failed(format!(
             "no built-in config named `{other}`"
         ))),
     }
+}
+
+/// Lines only one platform needs.
+fn mariadb_platform_lines(state: &Path) -> String {
+    let mut s = String::new();
+    if cfg!(unix) {
+        s.push_str(&format!(
+            "socket=\"{}\"\n",
+            javal_env_core::site::slashes(&state.join("mysqld.sock").to_string_lossy())
+        ));
+        // mariadbd refuses to run as root unless told to (containers, CI).
+        if running_as_root() {
+            s.push_str("user=root\n");
+        }
+    }
+    s
+}
+
+#[cfg(target_os = "linux")]
+fn running_as_root() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn running_as_root() -> bool {
+    false
+}
+
+/// Create the data folder with `mariadb-install-db`. It runs into
+/// `data.tmp` and is renamed only on success, so a failed first start never
+/// leaves a half-made database behind. Root gets no password and only
+/// listens on 127.0.0.1.
+fn init_mariadb(version_dir: &Path, state: &Path, logs: &Path, port: u16) -> Result<()> {
+    let tool = ["mariadb-install-db", "mysql_install_db"]
+        .iter()
+        .find_map(|name| {
+            find_executable(version_dir, name)
+                .or_else(|| find_executable(&version_dir.join("scripts"), name))
+        })
+        .ok_or_else(|| {
+            InstallError::NotFound(format!(
+                "{} has no mariadb-install-db, so the data folder cannot be created",
+                version_dir.display()
+            ))
+        })?;
+    let tmp = state.join("data.tmp");
+    let _ = fs::remove_dir_all(&tmp);
+    let mut cmd = std::process::Command::new(&tool);
+    if cfg!(windows) {
+        cmd.arg(format!("--datadir={}", tmp.display()))
+            .arg(format!("--port={port}"));
+    } else {
+        cmd.arg("--no-defaults")
+            .arg(format!("--basedir={}", version_dir.display()))
+            .arg(format!("--datadir={}", tmp.display()))
+            .arg("--auth-root-authentication-method=normal")
+            .arg("--skip-test-db");
+        if running_as_root() {
+            cmd.arg("--user=root");
+        }
+    }
+    cmd.current_dir(state).stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| InstallError::Failed(format!("running {}: {e}", tool.display())))?;
+    let log = logs.join("mariadb-install.log");
+    let _ = fs::write(
+        &log,
+        [out.stdout.as_slice(), out.stderr.as_slice()].concat(),
+    );
+    if !out.status.success() {
+        let _ = fs::remove_dir_all(&tmp);
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let last: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .rev()
+            .take(2)
+            .collect();
+        return Err(InstallError::Failed(format!(
+            "creating the MariaDB data folder failed ({}); see {}",
+            last.into_iter().rev().collect::<Vec<_>>().join(" / "),
+            log.display()
+        )));
+    }
+    fs::rename(&tmp, state.join("data"))
+        .map_err(|e| InstallError::Failed(format!("moving {} into place: {e}", tmp.display())))
 }
 
 /// Move a log over 10 MiB to `<name>.1` (services keep their own logs open,
@@ -416,6 +538,46 @@ pub fn of_module(id: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mariadb_spec_and_config() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let paths = Paths::under(dir.path());
+        let v = paths.versions_dir().join("mariadb").join("11.4.4");
+        fs::create_dir_all(v.join("bin")).expect("mkdir");
+        fs::write(
+            v.join("bin")
+                .join(format!("mariadbd{}", std::env::consts::EXE_SUFFIX)),
+            b"",
+        )
+        .expect("exe");
+        // No data folder and no install tool: a clear error, nothing half made.
+        assert!(matches!(
+            prepare(&paths, "mariadb"),
+            Err(InstallError::NotFound(_))
+        ));
+        let state = state_dir(&paths, "mariadb");
+        assert!(!state.join("data").exists() && !state.join("data.tmp").exists());
+
+        // With a data folder the tool is not needed.
+        fs::create_dir_all(state.join("data")).expect("data");
+        let spec = prepare(&paths, "mariadb").expect("spec");
+        assert_eq!(spec.ports, vec![3307]);
+        assert_eq!(spec.stop_event.as_deref(), Some("MySQLShutdown{pid}"));
+        assert!(spec.args[0].starts_with("--defaults-file="));
+        let ini = fs::read_to_string(state.join("my.ini")).expect("my.ini");
+        assert!(ini.contains("port=3307"));
+        assert!(ini.contains("bind-address=127.0.0.1"));
+        assert!(!ini.contains('{'), "{ini}");
+        let custom = state.join("conf.d/custom.cnf");
+        fs::write(&custom, "[mysqld]\nmax_connections=5\n").expect("edit");
+        prepare(&paths, "mariadb").expect("again");
+        assert!(
+            fs::read_to_string(&custom)
+                .expect("custom")
+                .contains("max_connections=5")
+        );
+    }
 
     #[test]
     fn nginx_spec_and_config() {

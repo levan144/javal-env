@@ -5,3 +5,13 @@ category = "database"
 description = "MariaDB server and client. Default port 3307."
 homepage = "https://mariadb.org/"
 binaries = ["mariadb", "mariadbd", "mariadb-dump", "mariadb-admin"]
+
+[[services]]
+name = "mariadb"
+binary = "mariadbd"
+# --defaults-file must come first. The daemon writes my.ini and creates the
+# data folder with mariadb-install-db on the first start.
+args = ["--defaults-file={state}/my.ini"]
+stop_event = "MySQLShutdown{pid}"
+ports = [3307]
+config = "mariadb"

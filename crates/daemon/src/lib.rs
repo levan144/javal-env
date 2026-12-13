@@ -390,11 +390,15 @@ async fn service_action(
             } else {
                 Vec::new()
             };
+            let ports = spec.ports.clone();
             state
                 .supervisor
                 .start(spec)
                 .await
                 .map_err(|e| rpc_err(services::map_supervise(e)))?;
+            // Report back once it accepts connections (databases take a
+            // moment), so a script can use it right after `jve start`.
+            wait_listening(&ports, Duration::from_secs(15)).await;
             let mut info = services::get(&state.paths, &state.supervisor, name)
                 .await
                 .map_err(rpc_err)?;
@@ -440,7 +444,7 @@ async fn wait_listening(ports: &[u16], limit: Duration) {
             .is_err()
         {
             if tokio::time::Instant::now() >= deadline {
-                warn!(port, "PHP worker is not listening yet");
+                warn!(port, "service is not listening yet");
                 return;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;

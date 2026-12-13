@@ -19,6 +19,7 @@
 //! args = ["-p", "{state}/", "-c", "{state}/conf/nginx.conf"]
 //! stop_args = ["-p", "{state}/", "-s", "quit"]   # optional graceful stop
 //! reload_args = ["-p", "{state}/", "-s", "reload"] # optional config reload
+//! stop_event = "MySQLShutdown{pid}"   # Windows: named event that asks for a clean stop
 //! ports = [80, 443]            # checked before start
 //! config = "nginx"             # built-in config the daemon renders first
 //! ```
@@ -131,6 +132,10 @@ pub struct ServiceTemplate {
     /// missing, or when it does not stop in time, the process is ended.
     #[serde(default)]
     pub stop_args: Option<Vec<String>>,
+    /// Windows only: name of an event the service waits on to shut down
+    /// cleanly; `{pid}` is replaced with its process id.
+    #[serde(default)]
+    pub stop_event: Option<String>,
     /// Run `binary` with these arguments to reload config without a restart.
     #[serde(default)]
     pub reload_args: Option<Vec<String>>,

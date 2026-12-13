@@ -19,7 +19,7 @@ use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use crate::process::{Group, prepare, prepare_service};
+use crate::process::{Group, prepare, prepare_service, request_stop_event};
 
 /// Crashes allowed within [`CRASH_WINDOW`] before giving up.
 pub const MAX_CRASHES: u32 = 5;
@@ -44,6 +44,8 @@ pub struct ServiceSpec {
     /// Version folder the program runs from (for display and for refusing
     /// to delete a version in use).
     pub version_dir: Option<PathBuf>,
+    /// Windows: named event (with `{pid}`) that asks the service to stop.
+    pub stop_event: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -373,7 +375,14 @@ async fn run(
 
 async fn graceful_stop(spec: &ServiceSpec, current: &mut Spawned, timeout: Duration) {
     let mut asked = false;
-    if let Some((program, args)) = &spec.stop {
+    if let Some(event) = &spec.stop_event {
+        let name = event.replace("{pid}", &current.pid.to_string());
+        asked = request_stop_event(&name);
+        if !asked && cfg!(windows) {
+            warn!(service = %spec.name, event = %name, "stop event not found");
+        }
+    }
+    if let (false, Some((program, args))) = (asked, &spec.stop) {
         let mut cmd = Command::new(program);
         cmd.args(args)
             .current_dir(&spec.cwd)
