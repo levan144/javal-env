@@ -115,6 +115,10 @@ struct CaRecord {
     serial: String,
     fingerprint: String,
     not_after: u64,
+    /// Serials of CAs this one replaced, so `untrust` can still remove
+    /// them from the trust store.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    previous_serials: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,7 +224,7 @@ fn load_ca(paths: &Paths) -> Result<Option<Ca>> {
     Ok(Some(Ca { key, record }))
 }
 
-fn create_ca(paths: &Paths) -> Result<Ca> {
+fn create_ca(paths: &Paths, previous_serials: Vec<String>) -> Result<Ca> {
     let dir = tls_dir(paths);
     let serial = random_serial()?;
     let common_name = format!("Javal Env Local CA {}", hex::encode(&serial[..4]));
@@ -237,6 +241,7 @@ fn create_ca(paths: &Paths) -> Result<Ca> {
         serial: hex::encode(&serial),
         fingerprint: hex::encode(Sha256::digest(cert.der())),
         not_after,
+        previous_serials,
     };
     // The record goes last: until it is written the files count as damaged,
     // so an interrupted write is never mistaken for a working CA.
@@ -258,12 +263,22 @@ fn remove_if_present(path: &Path) -> Result<()> {
 }
 
 /// The CA, created (or replaced, when it is close to expiry) if needed.
-fn ensure_ca(paths: &Paths) -> Result<Ca> {
+/// The flag says it was replaced: browsers do not trust the new one yet.
+fn ensure_ca(paths: &Paths) -> Result<(Ca, bool)> {
     match load_ca(paths)? {
-        Some(ca) if ca.record.not_after > now() + RENEW_DAYS * DAY => Ok(ca),
-        _ => create_ca(paths),
+        Some(ca) if ca.record.not_after > now() + RENEW_DAYS * DAY => Ok((ca, false)),
+        Some(old) => {
+            let mut previous = old.record.previous_serials;
+            previous.push(old.record.serial);
+            Ok((create_ca(paths, previous)?, true))
+        }
+        None => Ok((create_ca(paths, Vec::new())?, false)),
     }
 }
+
+/// Said once, when an expiring CA is replaced.
+pub const RENEWED: &str = "the local certificate authority was renewed because the old one was \
+                           about to expire; run `jve tls trust` so browsers trust the new one";
 
 /// Issue (or keep) the certificate in `files` for `domain`.
 fn ensure_cert(paths: &Paths, ca: &Ca, files: (PathBuf, PathBuf), domain: &str) -> Result<()> {
@@ -315,10 +330,10 @@ fn ensure_cert(paths: &Paths, ca: &Ca, files: (PathBuf, PathBuf), domain: &str) 
 
 /// Make sure the CA, the default `localhost` certificate and one
 /// certificate per `(site, domain)` exist and are current. Certificates of
-/// sites not in the list are deleted.
-pub fn ensure(paths: &Paths, sites: &[(String, String)]) -> Result<()> {
+/// sites not in the list are deleted. Returns warnings ([`RENEWED`]).
+pub fn ensure(paths: &Paths, sites: &[(String, String)]) -> Result<Vec<String>> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let ca = ensure_ca(paths)?;
+    let (ca, renewed) = ensure_ca(paths)?;
     ensure_cert(paths, &ca, default_cert_files(paths), DEFAULT_DOMAIN)?;
     for (name, domain) in sites {
         ensure_cert(paths, &ca, cert_files(paths, name), domain)?;
@@ -333,7 +348,12 @@ pub fn ensure(paths: &Paths, sites: &[(String, String)]) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(if renewed {
+        tracing::warn!("{RENEWED}");
+        vec![RENEWED.to_owned()]
+    } else {
+        Vec::new()
+    })
 }
 
 /// Where the CA is and whether it is trusted. Never creates anything.
@@ -359,7 +379,7 @@ pub fn status(paths: &Paths) -> TlsStatus {
 pub fn trust(paths: &Paths) -> Result<TlsStatus> {
     let record = {
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        ensure_ca(paths)?.record
+        ensure_ca(paths)?.0.record
     };
     trust::add(&ca_cert_path(paths), &record.serial)?;
     Ok(status(paths))
@@ -371,6 +391,12 @@ pub fn untrust(paths: &Paths) -> Result<TlsStatus> {
         .ok_or_else(|| InstallError::NotFound("there is no local CA yet".into()))?
         .record;
     trust::remove(&record.serial)?;
+    // Older CAs this one replaced, if they are still trusted.
+    for old in &record.previous_serials {
+        if trust::is_trusted(old) == Some(true) {
+            trust::remove(old)?;
+        }
+    }
     Ok(status(paths))
 }
 
@@ -592,6 +618,29 @@ mod tests {
         let new_fp = status(&paths).fingerprint.expect("fp");
         assert_ne!(old_fp, new_fp);
         assert_eq!(record(&paths, "shop").ca_fingerprint, new_fp);
+    }
+
+    #[test]
+    fn expiring_ca_is_renewed_with_a_warning_once() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let paths = Paths::under(dir.path());
+        let sites = [("shop".into(), "shop.test".into())];
+        assert!(ensure(&paths, &sites).expect("ensure").is_empty());
+        let json = tls_dir(&paths).join("ca.json");
+        let mut r: CaRecord =
+            serde_json::from_slice(&fs::read(&json).expect("read")).expect("record");
+        let old_serial = r.serial.clone();
+        r.not_after = now() + DAY;
+        fs::write(&json, serde_json::to_vec(&r).expect("json")).expect("write");
+
+        assert_eq!(ensure(&paths, &sites).expect("ensure"), [RENEWED]);
+        let r: CaRecord = serde_json::from_slice(&fs::read(&json).expect("read")).expect("record");
+        assert_ne!(r.serial, old_serial);
+        assert_eq!(r.previous_serials, [old_serial]);
+        assert!(
+            ensure(&paths, &sites).expect("ensure").is_empty(),
+            "said once"
+        );
     }
 
     #[test]

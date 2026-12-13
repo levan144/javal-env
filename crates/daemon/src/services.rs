@@ -430,10 +430,10 @@ fn render_config(
                 ));
                 https = false;
             }
-            let site_notes = sites::render_sites(paths, "nginx", state, version_dir, https)?;
             // render_sites turns HTTPS off when certificates fail.
-            https = https && site_notes.is_empty();
-            notes.extend(site_notes);
+            let rendered = sites::render_sites(paths, "nginx", state, version_dir, https)?;
+            https = rendered.https;
+            notes.extend(rendered.warnings);
             if !https {
                 ports.retain(|p| *p != HTTPS_PORT);
             }
@@ -471,9 +471,9 @@ fn render_config(
                 ));
                 https = false;
             }
-            let site_notes = sites::render_sites(paths, "apache", state, version_dir, https)?;
-            https = https && site_notes.is_empty();
-            notes.extend(site_notes);
+            let rendered = sites::render_sites(paths, "apache", state, version_dir, https)?;
+            https = rendered.https;
+            notes.extend(rendered.warnings);
             if !https {
                 ports.retain(|p| *p != https_port);
             }

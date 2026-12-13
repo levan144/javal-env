@@ -82,13 +82,13 @@ mod windows {
     }
 
     /// Overwrite the daemon's report file. It must already exist: we run
-    /// elevated and never create files where the user points us.
+    /// elevated and never create files where the user points us. The user
+    /// can change that folder, so the file is written only if it is a plain
+    /// file reached at exactly that path (no link or junction on the way).
     fn write_report(path: &std::path::Path, message: &str) {
         use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(path)
+        if let Some(mut f) = files::open_plain_file(path)
+            && f.set_len(0).is_ok()
         {
             let _ = f.write_all(message.as_bytes());
         }
@@ -106,6 +106,111 @@ mod windows {
 
     fn hosts() -> anyhow::Result<PathBuf> {
         Ok(hosts_path(&folders::system()?))
+    }
+
+    #[allow(unsafe_code)]
+    mod files {
+        //! Files the elevated installer touches in places the user controls.
+
+        use std::fs::{File, OpenOptions};
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use std::path::Path;
+
+        use anyhow::{Context, bail};
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, GetFileInformationByHandle,
+            GetFinalPathNameByHandleW, VOLUME_NAME_DOS, VOLUME_NAME_NT,
+        };
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        const MAX: usize = 4096;
+
+        /// Where `f` really is, with links resolved.
+        fn final_path(f: &File, flags: u32) -> Option<String> {
+            let mut buf = vec![0u16; MAX];
+            // SAFETY: the handle is open for the life of `f`; the buffer and
+            // its length match; the result is the length written (0 on
+            // failure, larger than the buffer if it is too small).
+            let n = unsafe {
+                GetFinalPathNameByHandleW(
+                    f.as_raw_handle() as HANDLE,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    flags,
+                )
+            } as usize;
+            (n > 0 && n < buf.len()).then(|| String::from_utf16_lossy(&buf[..n]))
+        }
+
+        /// The file this process was started from, as Windows mapped it
+        /// (`\Device\HarddiskVolumeN\...`). It follows renames.
+        fn image_path() -> Option<String> {
+            let mut buf = vec![0u16; MAX];
+            // SAFETY: a null name gives this program's own module, valid for
+            // the life of the process; the buffer and its length match.
+            let n = unsafe {
+                let base = GetModuleHandleW(std::ptr::null());
+                if base.is_null() {
+                    return None;
+                }
+                K32GetMappedFileNameW(
+                    GetCurrentProcess(),
+                    base as *const core::ffi::c_void,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                )
+            } as usize;
+            (n > 0 && n < buf.len()).then(|| String::from_utf16_lossy(&buf[..n]))
+        }
+
+        /// `path` opened for reading, held so it cannot be renamed, deleted
+        /// or changed, and checked to be the file this process runs from.
+        pub fn open_own_image(path: &Path) -> anyhow::Result<File> {
+            let f = OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(path)
+                .with_context(|| format!("opening {}", path.display()))?;
+            match (final_path(&f, VOLUME_NAME_NT), image_path()) {
+                (Some(a), Some(b)) if a.eq_ignore_ascii_case(&b) => Ok(f),
+                _ => bail!(
+                    "{} is no longer the program that was started; run the install again",
+                    path.display()
+                ),
+            }
+        }
+
+        /// `path` opened for writing if it is a plain file with one name,
+        /// reached without any link or junction. Never creates or truncates.
+        pub fn open_plain_file(path: &Path) -> Option<File> {
+            let f = OpenOptions::new()
+                .write(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+                .ok()?;
+            // SAFETY: an all-zero struct is valid for this plain C struct.
+            let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: the handle is open for the life of `f`; `info` is a
+            // valid, writable struct of the right type.
+            let ok = unsafe { GetFileInformationByHandle(f.as_raw_handle() as HANDLE, &mut info) };
+            if ok == 0
+                || info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)
+                    != 0
+                || info.nNumberOfLinks != 1
+            {
+                return None;
+            }
+            let real = final_path(&f, VOLUME_NAME_DOS)?;
+            let real = real.strip_prefix(r"\\?\").unwrap_or(&real);
+            let asked = path.to_string_lossy();
+            let asked = asked.strip_prefix(r"\\?\").unwrap_or(&asked);
+            real.eq_ignore_ascii_case(asked).then_some(f)
+        }
     }
 
     #[allow(unsafe_code)]
@@ -208,9 +313,24 @@ mod windows {
         if me == target {
             return Ok(target);
         }
+        // Copy from the very file this process runs from: the user can
+        // rename and replace the program at `me` after approving the prompt.
+        let mut source = files::open_own_image(&me)?;
         let staged = dir.join("javal-env-helper.new.exe");
-        std::fs::copy(&me, &staged)
-            .with_context(|| format!("copying the helper to {}", staged.display()))?;
+        let _ = std::fs::remove_file(&staged);
+        let copied = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)
+            .and_then(|mut out| {
+                std::io::copy(&mut source, &mut out)?;
+                out.sync_all()
+            });
+        if let Err(e) = copied {
+            let _ = std::fs::remove_file(&staged);
+            return Err(e).with_context(|| format!("copying the helper to {}", staged.display()));
+        }
+        drop(source);
         let old = dir.join(OLD_EXE);
         let _ = std::fs::remove_file(&old);
         if target.exists() {

@@ -7,12 +7,14 @@
 //! ```text
 //! # BEGIN javal-env S-1-5-21-...
 //! 127.0.0.1 shop.test
-//! ::1 shop.test
 //! # END javal-env S-1-5-21-...
 //! ```
 //!
 //! Only names under `.test` and `.localhost` are accepted, and they always
 //! point at loopback, so the helper cannot be used to redirect real websites.
+//! Only the IPv4 address is written: the web servers listen on 127.0.0.1,
+//! and an `::1` line would make clients that try IPv6 first get refused
+//! (on Windows, after a retry delay of about two seconds).
 
 use std::collections::BTreeSet;
 
@@ -155,7 +157,7 @@ pub fn with_block(hosts: &str, owner: &str, names: &[String]) -> Result<String, 
     out.push_str(&begin);
     out.push_str(nl);
     for n in names {
-        out.push_str(&format!("127.0.0.1 {n}{nl}::1 {n}{nl}"));
+        out.push_str(&format!("127.0.0.1 {n}{nl}"));
     }
     out.push_str(&end);
     out.push_str(nl);
@@ -226,7 +228,11 @@ mod tests {
         let base = "# system\r\n127.0.0.1 localhost\r\n";
         let a = with_block(base, ME, &v(&["shop.test"])).expect("a");
         assert!(a.starts_with(base), "rest kept");
-        assert!(a.contains("127.0.0.1 shop.test\r\n::1 shop.test\r\n"));
+        assert!(a.contains("127.0.0.1 shop.test\r\n# END"));
+        assert!(
+            !a.contains("::1"),
+            "no IPv6 line: servers listen on 127.0.0.1"
+        );
         assert_eq!(names_of(&a, ME), v(&["shop.test"]));
 
         let b = with_block(&a, YOU, &v(&["blog.test"])).expect("b");
