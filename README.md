@@ -95,6 +95,21 @@ once: the daemon rewrites the site config, starts or stops PHP and reloads Nginx
 names resolve once the hosts helper lands (Phase 2d); until then use
 `<name>.localhost` with `--domain`, or `curl -H "Host: shop.test" http://127.0.0.1/`.
 
+### HTTPS
+
+Every site is also served on `https://<domain>/` with a certificate from Javal Env's own
+local certificate authority, created on the first Nginx start.
+
+```sh
+jve tls trust     # trust the CA for your user; Windows asks you to confirm
+jve tls status    # CA file, SHA-256 fingerprint, trusted or not
+jve tls untrust   # stop trusting it
+```
+
+The CA can only sign `.test` and `.localhost` names, so even if its key leaked it could not
+be used to impersonate real websites. Chrome and Edge use the Windows certificate store;
+in Firefox set `security.enterprise_roots.enabled` to `true` in `about:config`.
+
 ### Installing versions
 
 The daemon starts on its own when a command needs it.

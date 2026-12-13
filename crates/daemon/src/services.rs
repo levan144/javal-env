@@ -319,7 +319,10 @@ fn render_config(
             }
             sites::render_nginx(paths, state, version_dir)?;
             rotate(&logs.join("nginx-access.log"));
-            let text = expand_arg(NGINX_TEMPLATE, version_dir, state, logs);
+            let text = expand_arg(NGINX_TEMPLATE, version_dir, state, logs).replace(
+                "{tls}",
+                &javal_env_core::site::slashes(&crate::tls::tls_dir(paths).to_string_lossy()),
+            );
             write(state.join("conf").join("nginx.conf"), text)?;
             let index = state.join("html").join("index.html");
             if !index.exists() {
@@ -634,7 +637,7 @@ mod tests {
         )
         .expect("exe");
         let spec = prepare(&paths, "nginx").expect("spec");
-        assert_eq!(spec.ports, vec![80]);
+        assert_eq!(spec.ports, vec![80, 443]);
         assert!(spec.args.contains(&"daemon off;".to_owned()));
         assert!(
             spec.stop
@@ -646,6 +649,13 @@ mod tests {
         let conf =
             fs::read_to_string(state_dir(&paths, "nginx").join("conf/nginx.conf")).expect("conf");
         assert!(conf.contains("listen       127.0.0.1:80"), "{conf}");
+        assert!(conf.contains("listen       127.0.0.1:443 ssl default_server"));
+        assert!(!conf.contains("{tls}"));
+        assert!(
+            crate::tls::cert_files(&paths, crate::tls::DEFAULT_CERT)
+                .0
+                .is_file()
+        );
         assert!(!conf.contains("{state}") && !conf.contains("{version}"));
         assert!(!conf.contains('\\'), "paths use forward slashes");
         assert!(state_dir(&paths, "nginx").join("html/index.html").is_file());

@@ -12,5 +12,5 @@ binary = "nginx"
 args = ["-p", "{state}/", "-c", "conf/nginx.conf", "-e", "logs/error.log", "-g", "daemon off;"]
 stop_args = ["-p", "{state}/", "-c", "conf/nginx.conf", "-e", "logs/error.log", "-s", "quit"]
 reload_args = ["-p", "{state}/", "-c", "conf/nginx.conf", "-e", "logs/error.log", "-s", "reload"]
-ports = [80]
+ports = [80, 443]
 config = "nginx"

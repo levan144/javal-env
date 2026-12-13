@@ -10,6 +10,7 @@ pub mod process;
 pub mod services;
 pub mod sites;
 pub mod supervisor;
+pub mod tls;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -329,6 +330,26 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
             }
             Err(e) => Err(e),
         },
+        method::TLS_STATUS => {
+            let paths = state.paths.clone();
+            blocking(move || Ok(tls::status(&paths)))
+                .await
+                .and_then(to_value)
+        }
+        method::TLS_TRUST | method::TLS_UNTRUST => {
+            let paths = state.paths.clone();
+            let add = req.method == method::TLS_TRUST;
+            // certutil waits for the user to answer Windows' dialog.
+            blocking(move || {
+                if add {
+                    tls::trust(&paths)
+                } else {
+                    tls::untrust(&paths)
+                }
+            })
+            .await
+            .and_then(to_value)
+        }
         other => Err(RpcError::new(
             code::METHOD_NOT_FOUND,
             format!("unknown method `{other}`"),

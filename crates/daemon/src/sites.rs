@@ -15,7 +15,7 @@ use javal_env_core::paths::Paths;
 use javal_env_core::resolve::find_executable;
 use javal_env_core::rpc::{SiteAddParams, SiteInfo};
 use javal_env_core::site::{
-    self, Site, SiteError, nginx_server, nginx_upstream, pool_name, pool_port, slashes,
+    self, Site, SiteError, TlsFiles, nginx_server, nginx_upstream, pool_name, pool_port, slashes,
 };
 use javal_env_core::version::{Version, VersionRequest, best_match, installed_versions};
 
@@ -23,6 +23,7 @@ use crate::installer::InstallError;
 use crate::modules;
 use crate::services::{log_path, state_dir};
 use crate::supervisor::ServiceSpec;
+use crate::tls;
 
 type Result<T> = std::result::Result<T, InstallError>;
 
@@ -183,6 +184,7 @@ fn info(site: &Site, installed: &[String], paths: &Paths, n: u16) -> SiteInfo {
     SiteInfo {
         name: site.name.clone(),
         url: format!("http://{domain}/"),
+        https_url: format!("https://{domain}/"),
         domain,
         root: site.root.display().to_string(),
         php: site.php.clone(),
@@ -303,6 +305,8 @@ pub fn render_nginx(paths: &Paths, nginx_state: &Path, nginx_version: &Path) -> 
             .join("fastcgi_params")
             .to_string_lossy(),
     );
+    let names: Vec<(String, String)> = sites.iter().map(|s| (s.name.clone(), s.domain())).collect();
+    tls::ensure(paths, &names)?;
     let mut upstreams = String::from("# Written by Javal Env; edits are lost.\n");
     let mut seen = Vec::new();
     for s in &sites {
@@ -313,7 +317,17 @@ pub fn render_nginx(paths: &Paths, nginx_state: &Path, nginx_version: &Path) -> 
             upstreams.push_str(&nginx_upstream(&p.name, &p.ports));
             seen.push(p.name.clone());
         }
-        let text = nginx_server(s, pool.as_ref().map(|p| p.name.as_str()), &fastcgi_params);
+        let (crt, key) = tls::cert_files(paths, &s.name);
+        let cert = TlsFiles {
+            cert: slashes(&crt.to_string_lossy()),
+            key: slashes(&key.to_string_lossy()),
+        };
+        let text = nginx_server(
+            s,
+            pool.as_ref().map(|p| p.name.as_str()),
+            &fastcgi_params,
+            &cert,
+        );
         let path = dir.join(format!("{SITE_FILE_PREFIX}{}.conf", s.name));
         fs::write(&path, text).map_err(io(&path))?;
     }
@@ -505,6 +519,10 @@ mod tests {
         render_nginx(&paths, &state, Path::new("/opt/nginx")).expect("render");
         let shop = fs::read_to_string(state.join("sites/site-shop.conf")).expect("shop");
         assert!(shop.contains("fastcgi_pass javal_env_php_8_3;"));
+        assert!(shop.contains("listen       127.0.0.1:443 ssl;"));
+        let (crt, key) = tls::cert_files(&paths, "shop");
+        assert!(crt.is_file() && key.is_file(), "site certificate issued");
+        assert!(shop.contains(&slashes(&crt.to_string_lossy())));
         let up = fs::read_to_string(state.join("sites").join(UPSTREAMS_FILE)).expect("up");
         assert!(up.contains("server 127.0.0.1:20833"));
 
@@ -515,6 +533,7 @@ mod tests {
         ));
         render_nginx(&paths, &state, Path::new("/opt/nginx")).expect("render");
         assert!(!state.join("sites/site-shop.conf").exists());
+        assert!(!crt.exists(), "certificate of a removed site is deleted");
         assert!(state.join("sites/site-docs.conf").exists());
         assert!(state.join("sites/mine.conf").exists());
         assert!(needed_pools(&paths).expect("pools").is_empty());
