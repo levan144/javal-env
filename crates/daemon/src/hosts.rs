@@ -9,7 +9,6 @@
 
 use javal_env_core::paths::Paths;
 use javal_env_core::rpc::HostsStatus;
-use javal_env_core::site;
 
 use crate::installer::InstallError;
 
@@ -33,7 +32,7 @@ impl HelperError {
 /// Every site domain, sorted. Fails when any site file does not load: a
 /// partial list would remove the other names from the hosts file.
 pub fn wanted(paths: &Paths) -> Result<Vec<String>, String> {
-    let mut names: Vec<String> = site::load_all(&site::sites_dir(paths))
+    let mut names: Vec<String> = crate::sites::load_sites(paths)
         .map_err(|e| e.to_string())?
         .iter()
         .map(|s| s.domain())
@@ -359,6 +358,7 @@ mod platform_install {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use javal_env_core::site;
 
     #[test]
     fn warnings_only_for_unmapped_test_names() {

@@ -99,6 +99,23 @@ Port 5432, reachable only from this machine. The first start gives `postgres` a 
 password; `jve db postgresql` shows it; `password` and `create` work as for MariaDB. Own
 settings go in `services\postgresql\conf.d\custom.conf` under the data folder.
 
+### phpMyAdmin
+
+```sh
+jve enable phpmyadmin
+jve install phpmyadmin
+jve install php
+jve start mariadb
+jve start nginx        # http://phpmyadmin.test/
+jve db mariadb         # the password to sign in as root
+```
+
+phpMyAdmin is a built-in site: it appears in `jve sites` while the module is on and a
+version is installed, and uses the newest installed PHP. It signs in to MariaDB on
+`127.0.0.1:3307` with a user and password (no empty passwords). Own settings go in
+`services\phpmyadmin\config.user.inc.php` under the data folder. A site of your own named
+`phpmyadmin`, or using `phpmyadmin.test`, takes its place.
+
 ### Sites
 
 ```sh

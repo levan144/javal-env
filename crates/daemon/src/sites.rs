@@ -22,6 +22,7 @@ use javal_env_core::version::{Version, VersionRequest, best_match, installed_ver
 
 use crate::installer::InstallError;
 use crate::modules;
+use crate::phpmyadmin;
 use crate::services::{log_path, state_dir};
 use crate::supervisor::ServiceSpec;
 use crate::tls;
@@ -62,8 +63,24 @@ fn site_err(e: SiteError) -> InstallError {
     }
 }
 
-fn load_sites(paths: &Paths) -> Result<Vec<Site>> {
+/// The user's sites, from their files.
+fn user_sites(paths: &Paths) -> Result<Vec<Site>> {
     site::load_all(&site::sites_dir(paths)).map_err(site_err)
+}
+
+/// Every site: the user's, plus built-in ones (phpMyAdmin) whose name and
+/// domain no user site takes. Sorted by name.
+pub fn load_sites(paths: &Paths) -> Result<Vec<Site>> {
+    let mut all = user_sites(paths)?;
+    if let Some(b) = phpmyadmin::site(paths)?
+        && !all
+            .iter()
+            .any(|s| s.name == b.name || s.domain() == b.domain())
+    {
+        all.push(b);
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+    Ok(all)
 }
 
 fn installed_php(paths: &Paths) -> Result<Vec<String>> {
@@ -202,6 +219,7 @@ fn info(site: &Site, installed: &[String], paths: &Paths, n: u16) -> SiteInfo {
         php_version: pool.as_ref().map(|p| p.version.clone()),
         pool: pool.map(|p| p.name),
         warnings,
+        module: phpmyadmin::is_builtin(paths, site).then(|| phpmyadmin::MODULE.to_owned()),
     }
 }
 
@@ -259,7 +277,8 @@ pub fn add(paths: &Paths, p: SiteAddParams) -> Result<SiteInfo> {
             site.root.display()
         )));
     }
-    let existing = load_sites(paths)?;
+    // Built-in sites give way to the user's, so only theirs can clash.
+    let existing = user_sites(paths)?;
     let domain = site.domain();
     if let Some(other) = existing
         .iter()
@@ -307,6 +326,11 @@ pub fn remove(paths: &Paths, name: &str) -> Result<()> {
     match fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if name == phpmyadmin::NAME && phpmyadmin::site(paths)?.is_some() {
+                return Err(InstallError::Invalid(format!(
+                    "`{name}` is built in; turn it off with `jve disable {name}`"
+                )));
+            }
             Err(InstallError::NotFound(format!("no site named `{name}`")))
         }
         Err(e) => Err(InstallError::Failed(format!(
@@ -384,6 +408,11 @@ pub fn render_sites(
                 key: slashes(&key.to_string_lossy()),
             }
         });
+        if phpmyadmin::is_builtin(paths, s)
+            && let Err(e) = phpmyadmin::write_config(paths, &s.root)
+        {
+            warnings.push(format!("phpMyAdmin config not written: {}", e));
+        }
         let pool = pool.as_ref().map(|p| p.name.as_str());
         let text = match server {
             "apache" => apache_vhost(s, pool, cert.as_ref()),
@@ -523,6 +552,73 @@ mod tests {
             php: php.map(str::to_owned),
             server: None,
         }
+    }
+
+    #[test]
+    fn phpmyadmin_is_a_builtin_site() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let paths = Paths::under(dir.path());
+        install_php(&paths, "8.3.14", &[]);
+        fs::create_dir_all(paths.config_file().parent().expect("parent")).expect("mkdir");
+        fs::write(
+            paths.config_file(),
+            "[modules]\nenabled = [\"ge.javal.env.nginx\", \"ge.javal.env.php\", \"ge.javal.env.phpmyadmin\"]\n",
+        )
+        .expect("config");
+        fs::create_dir_all(paths.versions_dir().join("nginx/1.27.3")).expect("nginx");
+        let pma = paths.versions_dir().join("phpmyadmin").join("5.2.2");
+        fs::create_dir_all(&pma).expect("mkdir");
+
+        let found = list(&paths).expect("list");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "phpmyadmin");
+        assert_eq!(found[0].domain, "phpmyadmin.test");
+        assert_eq!(found[0].pool.as_deref(), Some("php-8.3"));
+        assert_eq!(found[0].module.as_deref(), Some("ge.javal.env.phpmyadmin"));
+        assert!(found[0].warnings.is_empty(), "{:?}", found[0].warnings);
+        assert_eq!(
+            needed_pools(&paths, &all_servers())
+                .expect("pools")
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            ["php-8.3"]
+        );
+
+        // Written like any site, with phpMyAdmin's config beside it.
+        let state = dir.path().join("nginx-state");
+        render_sites(&paths, "nginx", &state, dir.path(), false).expect("render");
+        let conf = fs::read_to_string(state.join("sites/site-phpmyadmin.conf")).expect("conf");
+        assert!(conf.contains("phpmyadmin.test"));
+        assert!(pma.join("config.inc.php").is_file());
+
+        // It cannot be removed as a site.
+        let err = remove(&paths, "phpmyadmin").expect_err("built in");
+        assert!(err.to_string().contains("jve disable phpmyadmin"), "{err}");
+
+        // A user site may take its domain, and then wins.
+        let www = dir.path().join("www");
+        fs::create_dir_all(&www).expect("www");
+        let mut p = params("tools", &www, None);
+        p.domain = Some("phpmyadmin.test".into());
+        add(&paths, p).expect("user site wins");
+        let found = list(&paths).expect("list");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "tools");
+        assert_eq!(found[0].module, None);
+        remove(&paths, "tools").expect("remove");
+
+        // Or its name.
+        add(&paths, params("phpmyadmin", &www, None)).expect("own phpmyadmin");
+        let found = list(&paths).expect("list");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].root, www.display().to_string());
+        assert_eq!(found[0].module, None);
+        remove(&paths, "phpmyadmin").expect("remove own");
+        assert_eq!(
+            list(&paths).expect("list")[0].module.as_deref(),
+            Some("ge.javal.env.phpmyadmin")
+        );
     }
 
     #[test]
