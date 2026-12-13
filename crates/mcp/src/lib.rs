@@ -19,12 +19,12 @@ pub mod redact;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use audit::{Audit, Record};
+use audit::{Audit, Record, Status};
 use javal_env_core::ipc::{Endpoint, IpcError, connect};
 use javal_env_core::launch::{self, DaemonClient};
-use javal_env_core::rpc::{DbCredentials, method};
+use javal_env_core::rpc::{DbCredentials, Event, METRICS_INTERVAL_MS, TopicsParams, method, topic};
 use redact::Redactor;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -57,22 +57,35 @@ impl Level {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown allow level `{0}`: use read, change or full")]
+pub struct UnknownLevel(pub String);
+
 impl std::str::FromStr for Level {
-    type Err = String;
+    type Err = UnknownLevel;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "read" => Ok(Self::Read),
             "change" => Ok(Self::Change),
             "full" => Ok(Self::Full),
-            other => Err(format!(
-                "unknown allow level `{other}`: use read, change or full"
-            )),
+            other => Err(UnknownLevel(other.to_string())),
         }
     }
 }
 
-/// Level each tool needs. Tools not listed need [`Level::Read`].
-const NEEDS: [(&str, Level); 15] = [
+/// Level each tool needs. A tool missing here needs [`Level::Full`], so a
+/// new tool is never offered at a lower level by mistake.
+const NEEDS: [(&str, Level); 25] = [
+    ("status", Level::Read),
+    ("list_services", Level::Read),
+    ("service_logs", Level::Read),
+    ("metrics", Level::Read),
+    ("list_sites", Level::Read),
+    ("list_modules", Level::Read),
+    ("list_versions", Level::Read),
+    ("database_info", Level::Read),
+    ("https_status", Level::Read),
+    ("hosts_status", Level::Read),
     ("start_service", Level::Change),
     ("stop_service", Level::Change),
     ("restart_service", Level::Change),
@@ -94,7 +107,7 @@ pub fn needs(tool: &str) -> Level {
     NEEDS
         .iter()
         .find(|(t, _)| *t == tool)
-        .map_or(Level::Read, |(_, l)| *l)
+        .map_or(Level::Full, |(_, l)| *l)
 }
 
 /// Where the daemon is and what the server may do.
@@ -283,13 +296,41 @@ impl JavalEnvMcp {
         Fut: Future<Output = Result<(Value, Vec<String>), IpcError>>,
     {
         let started = Instant::now();
+        let changes = needs(tool) > Level::Read;
         // Secrets are fetched first, so a failed job is still redacted.
-        let mut secrets = Vec::new();
-        let outcome = match self.connect().await {
+        let (client, secrets) = match self.connect().await {
             Ok(mut c) => {
-                secrets = self.known_secrets(&mut c).await;
-                job(c).await
+                let secrets = self.known_secrets(&mut c).await;
+                (Ok(c), secrets)
             }
+            Err(e) => (Err(e), Vec::new()),
+        };
+        let redactor = Redactor::new(secrets.clone());
+        let logged_args = redactor.json(&args);
+        let write = |status, error: Option<&str>, millis| {
+            self.audit.write(&Record {
+                at: audit::now_millis(),
+                tool,
+                level: self.opts.level.as_str(),
+                arguments: &logged_args,
+                status,
+                error,
+                millis,
+            })
+        };
+        let audit_error = |e: std::io::Error| {
+            format!(
+                "cannot write the audit log {}: {e}",
+                self.audit.path().display()
+            )
+        };
+        // A change is logged before it runs: if that fails, it does not run.
+        if changes && client.is_ok() {
+            write(Status::Started, None, None)
+                .map_err(|e| McpError::internal_error(audit_error(e), None))?;
+        }
+        let outcome = match client {
+            Ok(c) => job(c).await,
             Err(e) => Err(e),
         };
         let (result, error) = match outcome {
@@ -307,34 +348,27 @@ impl JavalEnvMcp {
             }
             Err(e) => {
                 // The agent sees the daemon's reason; its secrets stay hidden.
-                let msg = Redactor::new(secrets.clone()).text(&e.to_string());
+                let msg = redactor.text(&e.to_string());
                 (
                     CallToolResult::error(vec![ContentBlock::text(msg.clone())]),
                     Some(msg),
                 )
             }
         };
-        let redactor = Redactor::new(secrets);
-        let logged_args = redactor.json(&args);
-        let logged_error = error.as_deref().map(|e| redactor.text(e));
-        let record = Record {
-            at: audit::now_millis(),
-            tool,
-            level: self.opts.level.as_str(),
-            arguments: &logged_args,
-            ok: error.is_none(),
-            error: logged_error.as_deref(),
-            millis: started.elapsed().as_millis(),
+        let status = if error.is_some() {
+            Status::Failed
+        } else {
+            Status::Ok
         };
-        self.audit.write(&record).map_err(|e| {
-            McpError::internal_error(
-                format!(
-                    "cannot write the audit log {}: {e}",
-                    self.audit.path().display()
-                ),
-                None,
-            )
-        })?;
+        let millis = Some(started.elapsed().as_millis());
+        if let Err(e) = write(status, error.as_deref(), millis) {
+            if !changes {
+                return Err(McpError::internal_error(audit_error(e), None));
+            }
+            // The change already ran and its `started` line is in the log:
+            // report the real outcome so the agent does not repeat it.
+            eprintln!("javal-env mcp: {}", audit_error(e));
+        }
         Ok(result)
     }
 
@@ -421,22 +455,39 @@ impl JavalEnvMcp {
     }
 
     #[tool(
-        description = "CPU and memory of each running service, latest sample (sampled every 2 s while asked).",
+        description = "CPU and memory of each running service right now. Takes about 2 seconds: the daemon samples only while someone asks.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn metrics(&self) -> Result<CallToolResult, McpError> {
         self.run("metrics", json!({}), |mut c| async move {
-            let h = c.call(method::METRICS_HISTORY, json!({})).await?;
-            // Latest sample per service; the history is oldest first.
-            let mut latest = serde_json::Map::new();
-            if let Some(samples) = h["samples"].as_array() {
-                for s in samples {
-                    if let Some(name) = s["service"].as_str() {
-                        latest.insert(name.to_string(), s.clone());
+            // The daemon samples only while subscribed. The first sample of
+            // a fresh sampler has no CPU rate yet, so take the second one.
+            c.call(
+                method::EVENTS_SUBSCRIBE,
+                serde_json::to_value(TopicsParams {
+                    topics: vec![topic::METRICS.into()],
+                    log_lines: None,
+                })?,
+            )
+            .await?;
+            let wait = Duration::from_millis(METRICS_INTERVAL_MS * 3 + 1000);
+            let mut latest = Vec::new();
+            let mut seen = 0;
+            let _ = tokio::time::timeout(wait, async {
+                while seen < 2 {
+                    if let Event::Metrics { samples } = c.next_event().await? {
+                        latest = samples;
+                        seen += 1;
                     }
                 }
-            }
-            Ok((Value::Object(latest), Vec::new()))
+                Ok::<_, IpcError>(())
+            })
+            .await;
+            let by_service: serde_json::Map<String, Value> = latest
+                .into_iter()
+                .map(|s| Ok((s.service.clone(), serde_json::to_value(s)?)))
+                .collect::<Result<_, serde_json::Error>>()?;
+            Ok((Value::Object(by_service), Vec::new()))
         })
         .await
     }
@@ -875,4 +926,32 @@ pub async fn serve_stdio(opts: Options) -> Result<(), ServeError> {
         .map_err(|e| ServeError::Init(Box::new(e)))?;
     service.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_tool_has_an_explicit_level() {
+        let server = JavalEnvMcp::new(Options {
+            endpoint: Endpoint::new("unused"),
+            daemon: None,
+            level: Level::Full,
+            audit: PathBuf::from("unused.log"),
+        });
+        let names = server.tool_names();
+        assert_eq!(names.len(), NEEDS.len());
+        for name in names {
+            assert!(
+                NEEDS.iter().any(|(t, _)| *t == name),
+                "{name} is missing from NEEDS"
+            );
+        }
+        assert_eq!(
+            needs("not_a_tool"),
+            Level::Full,
+            "unknown tools fail closed"
+        );
+    }
 }

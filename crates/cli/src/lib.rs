@@ -566,9 +566,14 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Cmd::Mcp { allow } => {
             // stdout belongs to the protocol: nothing else may print there.
+            let daemon = launch::daemon_next_to_current_exe()
+                .inspect_err(|e| {
+                    eprintln!("javal-env mcp: cannot start the daemon when needed: {e}");
+                })
+                .ok();
             javal_env_mcp::serve_stdio(javal_env_mcp::Options {
                 endpoint,
-                daemon: launch::daemon_next_to_current_exe().ok(),
+                daemon,
                 level: allow,
                 audit: paths.logs_dir().join("mcp-audit.log"),
             })

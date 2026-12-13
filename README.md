@@ -201,7 +201,8 @@ Choose how much the agent may do with `--allow`:
 | `full` | Also change superuser passwords, remove versions, trust the local CA, install the hosts helper |
 
 Database superuser passwords are masked in everything the agent sees below `full`. Every
-call is written to `logs/mcp-audit.log` in the data folder.
+call is written to `logs/mcp-audit.log` in the data folder; a change is logged before it
+runs.
 
 ### Installing versions
 

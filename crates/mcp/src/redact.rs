@@ -11,10 +11,6 @@ use serde_json::Value;
 /// What a hidden value is replaced with.
 pub const MASK: &str = "[redacted]";
 
-/// Shortest known secret that is replaced by value; shorter strings would
-/// mask ordinary words.
-const MIN_SECRET: usize = 6;
-
 /// Keys whose value is masked, in text (`password=x`) and in JSON.
 const SECRET_KEYS: [&str; 6] = [
     "password",
@@ -31,11 +27,10 @@ pub struct Redactor {
 }
 
 impl Redactor {
+    /// Every known secret is masked by value whatever its length: a short
+    /// password may also mask an ordinary word, which is the safe side.
     pub fn new(secrets: impl IntoIterator<Item = String>) -> Self {
-        let mut secrets: Vec<String> = secrets
-            .into_iter()
-            .filter(|s| s.len() >= MIN_SECRET)
-            .collect();
+        let mut secrets: Vec<String> = secrets.into_iter().filter(|s| !s.is_empty()).collect();
         // Longest first, so a secret that contains another is masked whole.
         secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
         secrets.dedup();
@@ -135,9 +130,11 @@ fn mask_pairs(text: &str) -> String {
         while i < bytes.len() && matches!(bytes[i], b'=' | b':' | b' ' | b'\t') {
             i += 1;
         }
-        // `password` alone (a word in a sentence) has no `=` or `:`.
+        // `password` alone (a word in a sentence) has no `=` or `:`; a
+        // command-line flag (`--password x`) is the one spaced form.
         let sep = &bytes[sep_start..i];
-        if !sep.iter().any(|b| matches!(b, b'=' | b':')) || sep.len() > 3 {
+        let flag = pos > 0 && bytes[pos - 1] == b'-' && !sep.is_empty();
+        if (!flag && !sep.iter().any(|b| matches!(b, b'=' | b':'))) || sep.len() > 3 {
             search = pos + key.len();
             continue;
         }
@@ -175,9 +172,22 @@ mod tests {
 
     #[test]
     fn known_secrets_are_masked_anywhere() {
-        let r = Redactor::new(["q8XkT2mVb7Lp".to_string(), "abc".to_string()]);
+        let r = Redactor::new([
+            "q8XkT2mVb7Lp".to_string(),
+            "r00t".to_string(),
+            String::new(),
+        ]);
         assert_eq!(r.text("login q8XkT2mVb7Lp ok"), "login [redacted] ok");
-        assert_eq!(r.text("abc stays (too short)"), "abc stays (too short)");
+        assert_eq!(
+            r.text("IDENTIFIED BY 'r00t'"),
+            "IDENTIFIED BY '[redacted]'",
+            "short passwords are masked too"
+        );
+        assert_eq!(
+            r.text("plain text"),
+            "plain text",
+            "an empty secret masks nothing"
+        );
     }
 
     #[test]
@@ -214,6 +224,11 @@ mod tests {
             "a word in a sentence is not a pair"
         );
         assert_eq!(r.text("password=[redacted]"), "password=[redacted]");
+        assert_eq!(
+            r.text("mysqladmin --user root --password hunter22 status"),
+            "mysqladmin --user root --password [redacted] status"
+        );
+        assert_eq!(r.text("-password x"), "-password [redacted]");
     }
 
     #[test]

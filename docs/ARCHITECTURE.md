@@ -547,10 +547,14 @@ daemon starts on its own when a tool needs it. Built on the official Rust SDK (`
   error messages, URLs. It also masks `password=`/`token:` style pairs and URL passwords.
   `database_info` shows the superuser password only at `full`. A password the agent chose
   or asked for (`create_database` user, `set_database_password`) is returned to it.
-- **Audit log:** one JSON line per call in `<data>/logs/mcp-audit.log` (time, tool, level,
-  redacted arguments, ok or redacted error, duration), rotated to `.1` at 5 MB. The server
-  refuses to start if the log cannot be written, and a call fails if its record cannot be
-  written.
+- **Audit log:** JSON lines in `<data>/logs/mcp-audit.log` (time, tool, level, redacted
+  arguments, `status`, redacted error, duration), rotated to `.1` at 5 MB under an OS file
+  lock, since each agent app starts its own server. A tool that changes something gets a
+  `started` line before it runs and does not run if that line cannot be written; reads
+  get one line after. The server refuses to start if the log cannot be written.
+- **Metrics:** the `metrics` tool subscribes to the daemon's metrics for about two
+  seconds and returns the second sample (the first has no CPU rate yet), so the sampler
+  still runs only while someone asks.
 
 FlyEnv, by comparison, runs MCP over Streamable HTTP on 127.0.0.1 with a bearer token and
 origin check (and an audit log).

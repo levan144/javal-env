@@ -176,7 +176,8 @@ async fn status_reads_the_daemon_and_is_audited() {
     let last = audit.last().expect("one record");
     assert_eq!(last["tool"], "status");
     assert_eq!(last["level"], "read");
-    assert_eq!(last["ok"], true);
+    assert_eq!(last["status"], "ok");
+    assert_eq!(audit.len(), 1, "a read is one line");
 }
 
 #[tokio::test]
@@ -188,10 +189,17 @@ async fn daemon_errors_reach_the_agent_and_the_audit() {
     assert!(text(&r).contains("no-such"), "{}", text(&r));
 
     let audit = audit_lines(&s);
+    let statuses: Vec<&str> = audit.iter().filter_map(|r| r["status"].as_str()).collect();
+    assert_eq!(
+        statuses,
+        ["started", "failed"],
+        "a change is logged before it runs"
+    );
     let last = audit.last().expect("record");
     assert_eq!(last["tool"], "start_service");
-    assert_eq!(last["ok"], false);
     assert_eq!(last["arguments"], json!({"service": "no-such"}));
+    assert!(last["millis"].is_number());
+    assert!(audit[0].get("millis").is_none());
 }
 
 #[tokio::test]
@@ -246,10 +254,22 @@ async fn full_level_shows_the_superuser_password() {
     assert!(!audit.contains(ROOT_PASSWORD), "{audit}");
 }
 
+#[tokio::test]
+async fn metrics_samples_on_demand() {
+    let s = daemon().await;
+    let c = client(&s, Level::Read).await;
+    let started = std::time::Instant::now();
+    let r = call(&c, "metrics", json!({})).await;
+    assert_ne!(r.is_error, Some(true), "{}", text(&r));
+    let v: Value = serde_json::from_str(&text(&r)).expect("json");
+    assert!(v.is_object(), "{v}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}
+
 #[test]
 fn levels_parse() {
-    assert_eq!("read".parse::<Level>(), Ok(Level::Read));
-    assert_eq!("full".parse::<Level>(), Ok(Level::Full));
+    assert_eq!("read".parse::<Level>().expect("read"), Level::Read);
+    assert_eq!("full".parse::<Level>().expect("full"), Level::Full);
     assert!("admin".parse::<Level>().is_err());
     assert!(Level::Read < Level::Change && Level::Change < Level::Full);
     assert_eq!(Level::default(), Level::Change);
