@@ -158,9 +158,27 @@ set JAVAL_ENV_HOME=$uhome
     if ($s -match "mine\.test") { Fail "admin status shows the other user's name" }
     if ($s -notmatch "blog\.test") { Fail "admin block damaged by the other user" }
 
-    Step "helper refuses names outside .test/.localhost and injected lines"
-    $pipe = New-Object System.IO.Pipes.NamedPipeClientStream(".", "javal-env-helper",
+    Step "helper drops anonymous clients (it cannot tell whose block they would change)"
+    # .NET's default impersonation level is None, which opens the pipe anonymously.
+    $anon = New-Object System.IO.Pipes.NamedPipeClientStream(".", "javal-env-helper",
         [System.IO.Pipes.PipeDirection]::InOut)
+    $anon.Connect(5000)
+    $dropped = $false
+    try {
+        $aw = New-Object System.IO.StreamWriter($anon); $aw.AutoFlush = $true
+        $aw.WriteLine('{"jsonrpc":"2.0","id":1,"method":"helper.set_hosts","params":{"names":["anon.test"]}}')
+        $ar = New-Object System.IO.StreamReader($anon)
+        if ($null -eq $ar.ReadLine()) { $dropped = $true }
+    } catch { $dropped = $true }
+    $anon.Dispose()
+    if (-not $dropped) { Fail "helper answered an anonymous client" }
+    if ((HostsText) -match "anon\.test") { Fail "anonymous client changed the hosts file" }
+
+    Step "helper refuses names outside .test/.localhost and injected lines"
+    # Identification level, like the daemon, so the helper can read the caller's SID.
+    $pipe = New-Object System.IO.Pipes.NamedPipeClientStream(".", "javal-env-helper",
+        [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::None,
+        [System.Security.Principal.TokenImpersonationLevel]::Identification)
     $pipe.Connect(5000)
     $w = New-Object System.IO.StreamWriter($pipe); $w.AutoFlush = $true
     $r = New-Object System.IO.StreamReader($pipe)
