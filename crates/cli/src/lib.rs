@@ -17,7 +17,7 @@ use javal_env_core::rpc::{
     AvailableResult, InstallParams, InstallResult, InstalledResult, LogsParams, LogsResult,
     ModuleInfo, ModuleParams, ModulesResult, RemoveParams, ServiceInfo, ServiceParams,
     ServicesResult, SiteAddParams, SiteInfo, SiteParams, SiteRemoved, SitesResult, StatusResult,
-    ToolFilter, method,
+    TlsStatus, ToolFilter, method,
 };
 use serde_json::Value;
 
@@ -110,11 +110,26 @@ enum Cmd {
         #[command(subcommand)]
         action: SiteCmd,
     },
+    /// HTTPS: the local certificate authority that signs site certificates.
+    Tls {
+        #[command(subcommand)]
+        action: TlsCmd,
+    },
     /// Tools for people who publish a registry.
     Registry {
         #[command(subcommand)]
         action: RegistryCmd,
     },
+}
+
+#[derive(Debug, Clone, Copy, Subcommand)]
+enum TlsCmd {
+    /// Show where the CA is and whether this computer trusts it.
+    Status,
+    /// Trust the CA for the current user (Windows asks you to confirm).
+    Trust,
+    /// Stop trusting the CA (the files stay).
+    Untrust,
 }
 
 #[derive(Debug, Subcommand)]
@@ -482,11 +497,47 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Tls { action } => {
+            let m = match action {
+                TlsCmd::Status => method::TLS_STATUS,
+                TlsCmd::Trust => method::TLS_TRUST,
+                TlsCmd::Untrust => method::TLS_UNTRUST,
+            };
+            let mut c = client(&endpoint).await?;
+            if cfg!(windows) && matches!(action, TlsCmd::Trust | TlsCmd::Untrust) && !cli.json {
+                println!("confirm in the Windows dialog if one opens...");
+            }
+            let st: TlsStatus = c.call_as(m, Value::Null).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&st)?);
+            } else {
+                print_tls(&st);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::Registry { action } => {
             registry(action)?;
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+fn print_tls(st: &TlsStatus) {
+    if !st.exists {
+        println!("no local CA yet; it is created when Nginx starts or by `jve tls trust`");
+        return;
+    }
+    println!("CA          {}", st.ca_cert);
+    if let Some(fp) = &st.fingerprint {
+        println!("SHA-256     {fp}");
+    }
+    println!("signs only  {}", st.permitted.join(", "));
+    let trusted = match st.trusted {
+        Some(true) => "yes",
+        Some(false) => "no (run `jve tls trust`)",
+        None => "unknown (add the CA file to your trust store yourself)",
+    };
+    println!("trusted     {trusted}");
 }
 
 fn print_site(s: &SiteInfo) {
@@ -496,6 +547,9 @@ fn print_site(s: &SiteInfo) {
         (None, None) => "static".to_owned(),
     };
     println!("{:<16} {:<32} {:<12} {}", s.name, s.url, php, s.root);
+    if !s.https_url.is_empty() {
+        println!("{:<16} {}", "", s.https_url);
+    }
     for w in &s.warnings {
         println!("  warning: {w}");
     }
@@ -773,6 +827,21 @@ mod tests {
                 .command,
             Cmd::Sites
         ));
+    }
+
+    #[test]
+    fn tls_commands_parse() {
+        for (arg, want) in [
+            ("status", TlsCmd::Status),
+            ("trust", TlsCmd::Trust),
+            ("untrust", TlsCmd::Untrust),
+        ] {
+            let c = Cli::try_parse_from(["jve", "tls", arg]).expect("tls");
+            assert!(
+                matches!(c.command, Cmd::Tls { action } if std::mem::discriminant(&action) == std::mem::discriminant(&want)),
+                "{arg}"
+            );
+        }
     }
 
     #[test]

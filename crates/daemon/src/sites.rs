@@ -15,7 +15,7 @@ use javal_env_core::paths::Paths;
 use javal_env_core::resolve::find_executable;
 use javal_env_core::rpc::{SiteAddParams, SiteInfo};
 use javal_env_core::site::{
-    self, Site, SiteError, nginx_server, nginx_upstream, pool_name, pool_port, slashes,
+    self, Site, SiteError, TlsFiles, nginx_server, nginx_upstream, pool_name, pool_port, slashes,
 };
 use javal_env_core::version::{Version, VersionRequest, best_match, installed_versions};
 
@@ -23,6 +23,7 @@ use crate::installer::InstallError;
 use crate::modules;
 use crate::services::{log_path, state_dir};
 use crate::supervisor::ServiceSpec;
+use crate::tls;
 
 type Result<T> = std::result::Result<T, InstallError>;
 
@@ -183,6 +184,7 @@ fn info(site: &Site, installed: &[String], paths: &Paths, n: u16) -> SiteInfo {
     SiteInfo {
         name: site.name.clone(),
         url: format!("http://{domain}/"),
+        https_url: format!("https://{domain}/"),
         domain,
         root: site.root.display().to_string(),
         php: site.php.clone(),
@@ -278,12 +280,32 @@ pub fn remove(paths: &Paths, name: &str) -> Result<()> {
 }
 
 /// Write the Nginx files for every site into `<nginx state>/sites/`,
-/// replacing the ones written before.
-pub fn render_nginx(paths: &Paths, nginx_state: &Path, nginx_version: &Path) -> Result<()> {
+/// replacing the ones written before. With `https`, sites also listen on
+/// 443 with certificates from the local CA. A TLS failure never takes HTTP
+/// down: the sites are written HTTP-only and the problem is returned.
+pub fn render_nginx(
+    paths: &Paths,
+    nginx_state: &Path,
+    nginx_version: &Path,
+    https: bool,
+) -> Result<Vec<String>> {
     let dir = nginx_state.join("sites");
     let io = |what: &Path| {
         let what = what.display().to_string();
         move |e: std::io::Error| InstallError::Failed(format!("{what}: {e}"))
+    };
+    let sites = load_sites(paths)?;
+    let mut warnings = Vec::new();
+    let https = https && {
+        let names: Vec<(String, String)> =
+            sites.iter().map(|s| (s.name.clone(), s.domain())).collect();
+        match tls::ensure(paths, &names) {
+            Ok(()) => true,
+            Err(e) => {
+                warnings.push(format!("HTTPS is off: {e}"));
+                false
+            }
+        }
     };
     fs::create_dir_all(&dir).map_err(io(&dir))?;
     for entry in fs::read_dir(&dir).map_err(io(&dir))? {
@@ -296,7 +318,6 @@ pub fn render_nginx(paths: &Paths, nginx_state: &Path, nginx_version: &Path) -> 
     }
     let installed = installed_php(paths)?;
     let n = workers(paths)?;
-    let sites = load_sites(paths)?;
     let fastcgi_params = slashes(
         &nginx_version
             .join("conf")
@@ -313,12 +334,25 @@ pub fn render_nginx(paths: &Paths, nginx_state: &Path, nginx_version: &Path) -> 
             upstreams.push_str(&nginx_upstream(&p.name, &p.ports));
             seen.push(p.name.clone());
         }
-        let text = nginx_server(s, pool.as_ref().map(|p| p.name.as_str()), &fastcgi_params);
+        let cert = https.then(|| {
+            let (crt, key) = tls::cert_files(paths, &s.name);
+            TlsFiles {
+                cert: slashes(&crt.to_string_lossy()),
+                key: slashes(&key.to_string_lossy()),
+            }
+        });
+        let text = nginx_server(
+            s,
+            pool.as_ref().map(|p| p.name.as_str()),
+            &fastcgi_params,
+            cert.as_ref(),
+        );
         let path = dir.join(format!("{SITE_FILE_PREFIX}{}.conf", s.name));
         fs::write(&path, text).map_err(io(&path))?;
     }
     let path = dir.join(UPSTREAMS_FILE);
-    fs::write(&path, upstreams).map_err(io(&path))
+    fs::write(&path, upstreams).map_err(io(&path))?;
+    Ok(warnings)
 }
 
 /// Specs for every worker of `pool`. Writes the pool's managed `php.ini`
@@ -502,9 +536,13 @@ mod tests {
         let state = tmp.path().join("nginx-state");
         fs::create_dir_all(state.join("sites")).expect("mkdir");
         fs::write(state.join("sites/mine.conf"), "# mine").expect("user file");
-        render_nginx(&paths, &state, Path::new("/opt/nginx")).expect("render");
+        render_nginx(&paths, &state, Path::new("/opt/nginx"), true).expect("render");
         let shop = fs::read_to_string(state.join("sites/site-shop.conf")).expect("shop");
         assert!(shop.contains("fastcgi_pass javal_env_php_8_3;"));
+        assert!(shop.contains("listen       127.0.0.1:443 ssl;"));
+        let (crt, key) = tls::cert_files(&paths, "shop");
+        assert!(crt.is_file() && key.is_file(), "site certificate issued");
+        assert!(shop.contains(&slashes(&crt.to_string_lossy())));
         let up = fs::read_to_string(state.join("sites").join(UPSTREAMS_FILE)).expect("up");
         assert!(up.contains("server 127.0.0.1:20833"));
 
@@ -513,8 +551,9 @@ mod tests {
             remove(&paths, "shop"),
             Err(InstallError::NotFound(_))
         ));
-        render_nginx(&paths, &state, Path::new("/opt/nginx")).expect("render");
+        render_nginx(&paths, &state, Path::new("/opt/nginx"), true).expect("render");
         assert!(!state.join("sites/site-shop.conf").exists());
+        assert!(!crt.exists(), "certificate of a removed site is deleted");
         assert!(state.join("sites/site-docs.conf").exists());
         assert!(state.join("sites/mine.conf").exists());
         assert!(needed_pools(&paths).expect("pools").is_empty());

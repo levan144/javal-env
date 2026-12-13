@@ -52,6 +52,12 @@ pub mod method {
     /// Remove a site ([`super::SiteParams`]); reloads the web server when it runs.
     /// Returns [`super::SiteRemoved`].
     pub const SITES_REMOVE: &str = "sites.remove";
+    /// Local CA path, fingerprint and trust state. Creates nothing.
+    pub const TLS_STATUS: &str = "tls.status";
+    /// Create the local CA if needed and add it to the user's trust store.
+    pub const TLS_TRUST: &str = "tls.trust";
+    /// Remove the local CA from the user's trust store.
+    pub const TLS_UNTRUST: &str = "tls.untrust";
 }
 
 /// Standard and application error codes.
@@ -324,6 +330,9 @@ pub struct SiteInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool: Option<String>,
     pub url: String,
+    /// `https://<domain>/`, served with a certificate from the local CA.
+    #[serde(default)]
+    pub https_url: String,
     /// Problems that keep the site from working (missing root, PHP not installed).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -356,6 +365,32 @@ pub struct SiteParams {
 /// the running web server could not be updated.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SiteRemoved {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Result of `tls.status`, `tls.trust` and `tls.untrust`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TlsStatus {
+    /// Path of the CA certificate (PEM).
+    pub ca_cert: String,
+    /// Whether the CA has been created yet (on first HTTPS use or `tls.trust`).
+    pub exists: bool,
+    /// SHA-256 of the CA certificate, lowercase hex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    /// CA expiry, Unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<u64>,
+    /// Whether the user's trust store holds the CA; `None` when unknown
+    /// (no automatic trust on this platform yet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted: Option<bool>,
+    /// Name suffixes the CA can sign for (`.test`, `.localhost`).
+    #[serde(default)]
+    pub permitted: Vec<String>,
+    /// Problems, such as damaged CA files or a web server that could not be
+    /// updated after `tls.trust`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }

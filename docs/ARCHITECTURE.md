@@ -40,7 +40,7 @@ are split out once their boundaries are stable.
   `versions.installed`, `versions.available`, `versions.install`, `versions.remove`,
   `modules.list`, `modules.enable`, `modules.disable`, `services.list`, `services.start`,
   `services.stop`, `services.restart`, `services.logs`, `sites.list`, `sites.add`,
-  `sites.remove`.
+  `sites.remove`, `tls.status`, `tls.trust`, `tls.untrust`.
 - Error codes beyond JSON-RPC's own: `-32001` registry, `-32002` not found, `-32003`
   install failed, `-32004` module is off, `-32005` port in use.
 
@@ -178,13 +178,45 @@ warning (on the `services.start` result or the `sites.*` result) and never keeps
 the other pools down. A broken site file is a warning in `services.list` too, not an error. `services.list` shows one entry per pool; `jve start php-8.2` starts a pool
 by hand. Service names starting with `php-` are reserved for pools.
 
+## HTTPS (local CA)
+
+Every site is served on `127.0.0.1:80` and `127.0.0.1:443`, and a default HTTPS server
+(`<data>/tls/default.crt`, for `localhost`) answers names without a site. Port 443 is
+optional: if another program holds it when Nginx starts, or the certificates cannot be
+written, Nginx starts HTTP-only and the start result says why. A reload keeps whatever
+the running Nginx listens on, and `services.list` shows the ports really in use.
+
+- **CA:** created on the first Nginx start (or `tls.trust`) in `<data>/tls/`: `ca.crt`,
+  `ca.key` (owner-only on Unix; `%LOCALAPPDATA%` is already private on Windows) and
+  `ca.json`. ECDSA P-256, valid 10 years, path length 0, and a critical
+  **name constraint** that permits only DNS names under `test` and `localhost`. A leaked
+  CA key therefore cannot impersonate real websites. Each install gets its own CA with a
+  random name suffix; there is no shared key.
+- **Site certificates:** `<data>/tls/sites/<site>.crt` (leaf plus CA) and `.key`, for the
+  site's domain, valid 397 days (browser maximum is 398). Written on every Nginx config
+  render and reissued when missing, within 30 days of expiry, after a domain change or
+  when the CA changed. A `.json` record next to each file holds domain, CA fingerprint and
+  expiry, so no X.509 parsing is needed. Certificates of removed sites are deleted. The CA
+  is recreated when it is within 30 days of expiry (the user must trust it again). Damaged
+  or partial CA files are never replaced silently, since the user may trust that CA: HTTPS
+  stays off with an error naming the folder. Records are removed before and written after
+  the key and certificate, so an interrupted write is reissued, not trusted.
+- **Trust is explicit:** `tls.trust` adds `ca.crt` to the **current user's** Root store
+  with `%SystemRoot%\System32\certutil.exe -user -addstore -f Root`. Windows shows its own
+  confirmation dialog; no admin rights are needed. `tls.untrust` removes it by serial
+  number; `tls.status` checks it with `certutil -user -store Root <serial>` (run without a
+  console window). After `tls.trust` the daemon re-renders and reloads a running Nginx, so
+  a CA created or renewed by it is served at once. Chrome and
+  Edge use the Windows store. Firefox reads it when `security.enterprise_roots.enabled` is
+  true. On macOS and Linux trust is manual for now: `tls.trust` returns the file path.
+
 ## Phase plan
 
 | Phase | Scope | Release |
 | --- | --- | --- |
 | 0 | Workspace, CI, daemon, IPC, CLI, shims | |
 | 1 | Signed registry, install pipeline, module manifests, on/off per module | |
-| 2 | Sites: vhosts, local CA + HTTPS, hosts via helper, PHP FastCGI pools, databases | |
+| 2 | Sites: vhosts, PHP FastCGI pools, MariaDB, local CA + HTTPS, hosts via helper, more servers | |
 | 3 | Desktop app: dashboard with per-service CPU/RAM, tray, logs, marketplace page | |
 | 4 | MCP server with risk levels, redaction and audit log | v0.1 |
 | 5 | Third-party manifest plugins | v0.2 |
