@@ -40,7 +40,7 @@ are split out once their boundaries are stable.
 - Methods so far: `daemon.ping`, `daemon.status`, `daemon.shutdown`,
   `versions.installed`, `versions.available`, `versions.install`, `versions.remove`,
   `modules.list`, `modules.enable`, `modules.disable`, `services.list`, `services.start`,
-  `services.stop`, `services.restart`, `services.logs`, `db.credentials`, `sites.list`,
+  `services.stop`, `services.restart`, `services.logs`, `db.credentials`, `db.set_password`, `db.create`, `sites.list`,
   `sites.add`, `sites.remove`, `tls.status`, `tls.trust`, `tls.untrust`, `hosts.status`, `hosts.sync`,
   `helper.install`, `helper.uninstall`.
 - Error codes beyond JSON-RPC's own: `-32001` registry, `-32002` not found, `-32003`
@@ -227,8 +227,35 @@ fixed password `root` for MySQL/MariaDB and uses trust authentication for Postgr
 A new first start deletes any old password file before it begins, and `db.credentials`
 reports a password only while the `data` folder exists, so a stale file never shows. Data
 folders made before this keep their superuser as it was (no password unless the user
-set one); `db.credentials` says so in `note`. A password the user changes later (for
-example in phpMyAdmin) is not tracked: the file keeps the generated one.
+set one); `db.credentials` says so in `note`. A password the user changes outside Javal
+Env (for example in phpMyAdmin) is not tracked: the file keeps the old one.
+
+### Choosing passwords and creating databases
+
+The generated password is only the default. Two calls change things, for the CLI, the GUI
+and MCP alike:
+
+- `db.set_password {service, user?, password?}` (`jve db <service> password [PW] [--user U]`):
+  a random password when `password` is left out. For the superuser before the first start,
+  it is kept in `password.next` and the first start uses it instead of a random one. On a
+  running server it runs `ALTER USER` for every host of the account (MariaDB) or `ALTER
+  ROLE` (PostgreSQL), signed in with the current password, then saves the new one. There
+  is never a window without authentication; FlyEnv instead restarts MySQL with
+  `--skip-grant-tables` to change a password.
+- `db.create {service, database, user?, password?}` (`jve db <service> create NAME [--user U]
+  [--password PW]`): creates the database (MariaDB `utf8mb4_unicode_ci`, PostgreSQL UTF-8)
+  and, with `user`, an account that may use only that database: MariaDB grants on `db.*`
+  for `localhost`, `127.0.0.1` and `::1`; PostgreSQL makes it the owner and revokes the
+  database from `PUBLIC`. An existing user gets the new password, and the answer warns in
+  `note`. The answer carries the connection details and URL. An existing database is
+  refused.
+
+The daemon runs the server's own client (`mariadb`, `psql`) from the running version, with
+the superuser password in the environment (`MYSQL_PWD`, `PGPASSWORD`) and the SQL on stdin.
+Database and user names must match `[a-z_][a-z0-9_]{0,62}` and server-owned names (`mysql`,
+`root`, `postgres`, `pg_*`, ...) are refused. Chosen passwords are 1-128 printable ASCII
+characters without spaces and are escaped as literals (MariaDB scripts first drop
+`NO_BACKSLASH_ESCAPES` for the session; PostgreSQL uses `E'...'`); URLs percent-encode them.
 
 Stop runs `pg_ctl stop -m fast` (`stop_binary`), which works on Windows too, where there are
 no signals; the manifest allows 60 s. A stop command that fails at once (for example before

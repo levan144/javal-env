@@ -48,6 +48,14 @@ pub mod method {
     /// (`mariadb`, `postgresql`). Params: [`super::ServiceParams`].
     /// Result: [`super::DbCredentials`].
     pub const DB_CREDENTIALS: &str = "db.credentials";
+    /// Change a database user's password, or the superuser's (also before the
+    /// first start, which then uses it). A random one when `password` is
+    /// left out. Params: [`super::DbPasswordParams`].
+    /// Result: [`super::DbCredentials`].
+    pub const DB_SET_PASSWORD: &str = "db.set_password";
+    /// Create a database, and optionally a user that may only use it.
+    /// Params: [`super::DbCreateParams`]. Result: [`super::DbCredentials`].
+    pub const DB_CREATE: &str = "db.create";
     /// All sites with their resolved PHP version. Returns [`super::SitesResult`].
     pub const SITES_LIST: &str = "sites.list";
     /// Add or replace a site ([`super::SiteAddParams`]); reloads the web server
@@ -337,10 +345,42 @@ pub struct DbCredentials {
     /// folder made before that (or not made yet, see `note`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
+    /// Database these details are for (`db.create`); `None` for the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
     /// `mysql://root:<password>@127.0.0.1:3307/` or `postgresql://...`.
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbPasswordParams {
+    /// `mariadb` or `postgresql`.
+    pub service: String,
+    /// The superuser (`root` / `postgres`) when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// New password: 1-128 printable ASCII characters, no spaces. A random
+    /// one when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbCreateParams {
+    /// `mariadb` or `postgresql`.
+    pub service: String,
+    /// New database: a-z, 0-9 and `_`, starting with a letter or `_`.
+    pub database: String,
+    /// User that gets all rights on this database only (created, or its
+    /// password reset when it exists). The superuser's details are returned
+    /// when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Password for `user`; random when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
