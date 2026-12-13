@@ -111,7 +111,11 @@ pub async fn list(paths: &Paths, sup: &Supervisor) -> Result<Vec<ServiceInfo>> {
 
 /// Pools that sites need plus any that run anyway (started by hand).
 async fn visible_pools(paths: &Paths, sup: &Supervisor) -> Result<Vec<Pool>> {
-    let mut pools = sites::needed_pools(paths)?;
+    // A broken site file must not hide every other service.
+    let mut pools = sites::needed_pools(paths).unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "cannot read sites; listing running PHP pools only");
+        Vec::new()
+    });
     for name in sup.names().await {
         if let Some(pool) = pool_of_worker(&name)
             && !pools.iter().any(|p| p.name == pool)
@@ -185,7 +189,7 @@ async fn pool_info(
         "failed"
     } else if statuses.is_empty() || statuses.iter().all(|s| matches!(s, Status::Stopped)) {
         "stopped"
-    } else if running.len() == statuses.len() {
+    } else if running.len() >= pool.ports.len() {
         "running"
     } else if statuses.iter().any(|s| matches!(s, Status::Stopping)) {
         "stopping"

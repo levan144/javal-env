@@ -147,9 +147,12 @@ workers from exiting on their own. Each pool gets a managed `php.ini` (rewritten
 start; enables common extensions the build ships) and `conf.d/custom.ini` for the user,
 which is never overwritten and loads last via `PHP_INI_SCAN_DIR`.
 
-Pools run only while a web server runs: they start before Nginx (and the daemon waits
-until their ports listen, at most 5 s), stop with it, and stop when the PHP or Nginx module
-is turned off. `services.list` shows one entry per pool; `jve start php-8.2` starts a pool
+Pools run only while a web server runs and the PHP module is on: they start before Nginx,
+stop with it, and stop when the PHP or Nginx module is turned off. Before starting Nginx the
+daemon waits until the pool ports listen (a bounded check of at most 5 s during start, not
+background polling). A pool starts all or nothing; a pool that cannot start is reported as a
+warning (on the `services.start` result or the `sites.*` result) and never keeps Nginx or
+the other pools down. A broken site file is a warning in `services.list` too, not an error. `services.list` shows one entry per pool; `jve start php-8.2` starts a pool
 by hand. Service names starting with `php-` are reserved for pools.
 
 ## Phase plan

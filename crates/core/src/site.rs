@@ -31,11 +31,6 @@ pub enum SiteError {
         path: String,
         source: Box<toml::de::Error>,
     },
-    #[error("writing {path}: {source}")]
-    Write {
-        path: String,
-        source: std::io::Error,
-    },
 }
 
 /// One site as stored on disk.
@@ -110,6 +105,7 @@ pub fn is_valid_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 63
         && !s.starts_with('-')
+        && !s.ends_with('-')
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
@@ -134,7 +130,7 @@ pub fn sites_dir(paths: &Paths) -> PathBuf {
     paths.config_dir().join("sites")
 }
 
-fn site_file(dir: &Path, name: &str) -> PathBuf {
+pub fn site_file(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.toml"))
 }
 
@@ -185,37 +181,6 @@ pub fn load_all(dir: &Path) -> Result<Vec<Site>, SiteError> {
     Ok(out)
 }
 
-/// Write `site` (validated) atomically.
-pub fn save(dir: &Path, site: &Site) -> Result<(), SiteError> {
-    site.validate()?;
-    let write_err = |path: &Path, source| SiteError::Write {
-        path: path.display().to_string(),
-        source,
-    };
-    std::fs::create_dir_all(dir).map_err(|e| write_err(dir, e))?;
-    let text = toml::to_string(site).map_err(|e| SiteError::Invalid(e.to_string()))?;
-    let path = site_file(dir, &site.name);
-    let tmp = dir.join(format!(".{}.toml.tmp", site.name));
-    std::fs::write(&tmp, text).map_err(|e| write_err(&tmp, e))?;
-    std::fs::rename(&tmp, &path).map_err(|e| write_err(&path, e))
-}
-
-/// Delete a site's file. Returns `false` when there was none.
-pub fn remove(dir: &Path, name: &str) -> Result<bool, SiteError> {
-    if !is_valid_name(name) {
-        return Err(SiteError::Invalid(format!("no site can be named `{name}`")));
-    }
-    let path = site_file(dir, name);
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(source) => Err(SiteError::Write {
-            path: path.display().to_string(),
-            source,
-        }),
-    }
-}
-
 /// Name of the PHP pool for a version: `php-8.3` (one pool per minor).
 pub fn pool_name(v: &Version) -> String {
     let p = v.parts();
@@ -252,10 +217,20 @@ pub fn nginx_upstream(pool: &str, ports: &[u16]) -> String {
     s
 }
 
+/// Paths in web server config use `/`. Only Windows paths are converted:
+/// on Unix a backslash is an ordinary file name character.
+pub fn slashes(path: &str) -> String {
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.to_owned()
+    }
+}
+
 /// Nginx `server` block for `site`. `pool` is the PHP pool when the site
 /// uses PHP; `fastcgi_params` is the path of Nginx's own params file.
 pub fn nginx_server(site: &Site, pool: Option<&str>, fastcgi_params: &str) -> String {
-    let root = site.root.to_string_lossy().replace('\\', "/");
+    let root = slashes(&site.root.to_string_lossy());
     let mut s = format!(
         "# Site `{name}`. Written by Javal Env from sites/{name}.toml; edits are lost.\n\
          server {{\n    listen       127.0.0.1:80;\n    server_name  {domain};\n    root         \"{root}\";\n",
@@ -307,7 +282,7 @@ mod tests {
         ok.validate().expect("valid");
         assert_eq!(ok.domain(), "my-app.test");
 
-        for bad in ["", "-x", "My", "a_b", "a.b", &"a".repeat(64)] {
+        for bad in ["", "-x", "x-", "My", "a_b", "a.b", &"a".repeat(64)] {
             assert!(site(bad, dir.path()).validate().is_err(), "{bad}");
         }
         let mut s = ok.clone();
@@ -332,29 +307,24 @@ mod tests {
     }
 
     #[test]
-    fn save_load_remove() {
+    fn load_all_sorts_and_checks_file_names() {
         let dir = tempfile::tempdir().expect("tmp");
         let sites = dir.path().join("sites");
         assert!(load_all(&sites).expect("empty").is_empty());
-        let b = site("b", dir.path());
-        let a = Site {
-            php: None,
-            ..site("a", dir.path())
-        };
-        save(&sites, &b).expect("save b");
-        save(&sites, &a).expect("save a");
-        let all = load_all(&sites).expect("load");
-        assert_eq!(all, vec![a, b]);
-        assert!(remove(&sites, "a").expect("remove"));
-        assert!(!remove(&sites, "a").expect("gone"));
-        assert!(remove(&sites, "../x").is_err());
-
+        std::fs::create_dir_all(&sites).expect("mkdir");
+        for name in ["b", "a"] {
+            let text = toml::to_string(&site(name, dir.path())).expect("toml");
+            std::fs::write(site_file(&sites, name), text).expect("write");
+        }
+        let names: Vec<_> = load_all(&sites)
+            .expect("load")
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(names, ["a", "b"]);
         // A file whose name does not match its site is refused.
-        std::fs::write(
-            sites.join("c.toml"),
-            format!("name = \"d\"\nroot = {:?}\n", dir.path()),
-        )
-        .expect("write");
+        let text = toml::to_string(&site("d", dir.path())).expect("toml");
+        std::fs::write(sites.join("c.toml"), text).expect("write");
         assert!(load_all(&sites).is_err());
     }
 

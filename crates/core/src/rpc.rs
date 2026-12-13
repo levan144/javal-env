@@ -50,6 +50,7 @@ pub mod method {
     /// when it runs. Returns [`super::SiteInfo`].
     pub const SITES_ADD: &str = "sites.add";
     /// Remove a site ([`super::SiteParams`]); reloads the web server when it runs.
+    /// Returns [`super::SiteRemoved`].
     pub const SITES_REMOVE: &str = "sites.remove";
 }
 
@@ -349,6 +350,14 @@ pub struct SiteAddParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SiteParams {
     pub name: String,
+}
+
+/// Result of `sites.remove`. The site is removed even when `warnings` says
+/// the running web server could not be updated.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteRemoved {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[cfg(test)]

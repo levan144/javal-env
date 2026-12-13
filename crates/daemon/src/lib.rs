@@ -19,7 +19,7 @@ use javal_env_core::paths::Paths;
 use javal_env_core::rpc::{
     Id, InstallParams, InstalledResult, LogsParams, LogsResult, ModuleParams, ModulesResult,
     PingResult, RemoveParams, Request, Response, RpcError, ServiceParams, ServicesResult,
-    SiteAddParams, SiteParams, SitesResult, StatusResult, ToolFilter, code, method,
+    SiteAddParams, SiteParams, SiteRemoved, SitesResult, StatusResult, ToolFilter, code, method,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -307,12 +307,7 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
                 let paths = state.paths.clone();
                 match blocking(move || sites::add(&paths, p)).await {
                     Ok(mut info) => {
-                        if let Err(e) = apply_sites(state).await {
-                            info.warnings.push(format!(
-                                "saved, but the web server was not updated: {}",
-                                e.message
-                            ));
-                        }
+                        info.warnings.extend(apply_sites(state).await);
                         to_value(info)
                     }
                     Err(e) => Err(e),
@@ -325,11 +320,9 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
                 let _guard = state.changes.lock().await;
                 let paths = state.paths.clone();
                 match blocking(move || sites::remove(&paths, &p.name)).await {
-                    Ok(()) => apply_sites(state).await.map(|()| Value::Null).map_err(|e| {
-                        RpcError::new(
-                            e.code,
-                            format!("removed, but the web server was not updated: {}", e.message),
-                        )
+                    // The site is gone either way; problems are warnings.
+                    Ok(()) => to_value(SiteRemoved {
+                        warnings: apply_sites(state).await,
                     }),
                     Err(e) => Err(e),
                 }
@@ -368,7 +361,11 @@ async fn service_action(
         if action != method::SERVICES_STOP {
             let paths = state.paths.clone();
             let owned = name.to_owned();
-            let pool = blocking(move || sites::pool_by_name(&paths, &owned)).await?;
+            let pool = blocking(move || {
+                modules::require_enabled(&paths, "php")?;
+                sites::pool_by_name(&paths, &owned)
+            })
+            .await?;
             start_pool(state, &pool).await?;
         }
     } else {
@@ -386,15 +383,25 @@ async fn service_action(
             let paths = state.paths.clone();
             let owned = name.to_owned();
             let spec = blocking(move || services::prepare(&paths, &owned)).await?;
-            // PHP first, so the first request already finds it.
-            if serves_sites {
-                sync_pools(state).await?;
-            }
+            // PHP first, so the first request already finds it. A broken
+            // pool must not keep the web server (and static sites) down.
+            let problems = if serves_sites {
+                sync_pools(state).await
+            } else {
+                Vec::new()
+            };
             state
                 .supervisor
                 .start(spec)
                 .await
                 .map_err(|e| rpc_err(services::map_supervise(e)))?;
+            let mut info = services::get(&state.paths, &state.supervisor, name)
+                .await
+                .map_err(rpc_err)?;
+            if !problems.is_empty() {
+                info.message = Some(format!("started, but {}", problems.join("; ")));
+            }
+            return Ok(info);
         }
     }
     services::get(&state.paths, &state.supervisor, name)
@@ -411,11 +418,11 @@ async fn start_pool(state: &State, pool: &sites::Pool) -> Result<(), RpcError> {
         if state.supervisor.active_spec(&spec.name).await.is_none() {
             // Clear a failed entry left from an earlier run.
             state.supervisor.stop(&spec.name).await;
-            state
-                .supervisor
-                .start(spec)
-                .await
-                .map_err(|e| rpc_err(services::map_supervise(e)))?;
+            if let Err(e) = state.supervisor.start(spec).await {
+                // All or nothing: a half pool would look healthy.
+                stop_pool(state, &pool.name).await;
+                return Err(rpc_err(services::map_supervise(e)));
+            }
         }
     }
     wait_listening(&pool.ports, Duration::from_secs(5)).await;
@@ -457,9 +464,26 @@ async fn stop_all_pools(state: &State) {
 
 /// Make the running pools match what the sites need: start missing ones,
 /// restart ones whose version or worker count changed, stop the rest.
-async fn sync_pools(state: &State) -> Result<(), RpcError> {
+/// Returns problems instead of failing, so one bad pool does not take the
+/// web server or other pools down with it.
+async fn sync_pools(state: &State) -> Vec<String> {
     let paths = state.paths.clone();
-    let needed = blocking(move || sites::needed_pools(&paths)).await?;
+    let wanted = blocking(move || {
+        // With the PHP module off no pool runs.
+        if modules::require_enabled(&paths, "php").is_err() {
+            return Ok(Vec::new());
+        }
+        sites::needed_pools(&paths)
+    })
+    .await;
+    let mut problems = Vec::new();
+    let needed = match wanted {
+        Ok(n) => n,
+        Err(e) => {
+            problems.push(e.message);
+            Vec::new()
+        }
+    };
     for name in state.supervisor.names().await {
         let Some(pool) = sites::pool_of_worker(&name) else {
             continue;
@@ -477,14 +501,18 @@ async fn sync_pools(state: &State) -> Result<(), RpcError> {
         }
     }
     for pool in &needed {
-        start_pool(state, pool).await?;
+        if let Err(e) = start_pool(state, pool).await {
+            warn!(pool = %pool.name, error = %e.message, "PHP pool did not start");
+            problems.push(format!("{} did not start: {}", pool.name, e.message));
+        }
     }
-    Ok(())
+    problems
 }
 
 /// After a site change: if a web server runs, rewrite its site files,
-/// line up the PHP pools and reload it.
-async fn apply_sites(state: &State) -> Result<(), RpcError> {
+/// line up the PHP pools and reload it. Returns what went wrong.
+async fn apply_sites(state: &State) -> Vec<String> {
+    let mut problems = Vec::new();
     for server in SITE_SERVERS {
         let Some(spec) = state.supervisor.active_spec(server).await else {
             continue;
@@ -494,13 +522,18 @@ async fn apply_sites(state: &State) -> Result<(), RpcError> {
         };
         let paths = state.paths.clone();
         let nginx_state = services::state_dir(&paths, server);
-        blocking(move || sites::render_nginx(&paths, &nginx_state, &version_dir)).await?;
-        sync_pools(state).await?;
-        services::reload(&spec, &state.paths)
-            .await
-            .map_err(rpc_err)?;
+        if let Err(e) =
+            blocking(move || sites::render_nginx(&paths, &nginx_state, &version_dir)).await
+        {
+            problems.push(format!("{server} config not written: {}", e.message));
+            continue;
+        }
+        problems.extend(sync_pools(state).await);
+        if let Err(e) = services::reload(&spec, &state.paths).await {
+            problems.push(e.to_string());
+        }
     }
-    Ok(())
+    problems
 }
 
 /// Decode params; missing params count as `{}`.

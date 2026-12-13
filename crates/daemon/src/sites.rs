@@ -15,7 +15,7 @@ use javal_env_core::paths::Paths;
 use javal_env_core::resolve::find_executable;
 use javal_env_core::rpc::{SiteAddParams, SiteInfo};
 use javal_env_core::site::{
-    self, Site, SiteError, nginx_server, nginx_upstream, pool_name, pool_port,
+    self, Site, SiteError, nginx_server, nginx_upstream, pool_name, pool_port, slashes,
 };
 use javal_env_core::version::{Version, VersionRequest, best_match, installed_versions};
 
@@ -241,15 +241,39 @@ pub fn add(paths: &Paths, p: SiteAddParams) -> Result<SiteInfo> {
             )));
         }
     }
-    site::save(&site::sites_dir(paths), &site).map_err(site_err)?;
+    save(&site::sites_dir(paths), &site)?;
     Ok(info(&site, &installed, paths, n))
 }
 
+/// Write `site` (validated) atomically.
+fn save(dir: &Path, site: &Site) -> Result<()> {
+    site.validate().map_err(site_err)?;
+    let fail = |path: &Path| {
+        let path = path.display().to_string();
+        move |e: std::io::Error| InstallError::Failed(format!("writing {path}: {e}"))
+    };
+    fs::create_dir_all(dir).map_err(fail(dir))?;
+    let text = toml::to_string(site).map_err(|e| InstallError::Failed(e.to_string()))?;
+    let path = site::site_file(dir, &site.name);
+    let tmp = dir.join(format!(".{}.toml.tmp", site.name));
+    fs::write(&tmp, text).map_err(fail(&tmp))?;
+    fs::rename(&tmp, &path).map_err(fail(&path))
+}
+
 pub fn remove(paths: &Paths, name: &str) -> Result<()> {
-    if site::remove(&site::sites_dir(paths), name).map_err(site_err)? {
-        Ok(())
-    } else {
-        Err(InstallError::NotFound(format!("no site named `{name}`")))
+    if !site::is_valid_name(name) {
+        return Err(InstallError::NotFound(format!("no site named `{name}`")));
+    }
+    let path = site::site_file(&site::sites_dir(paths), name);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(InstallError::NotFound(format!("no site named `{name}`")))
+        }
+        Err(e) => Err(InstallError::Failed(format!(
+            "removing {}: {e}",
+            path.display()
+        ))),
     }
 }
 
@@ -273,11 +297,12 @@ pub fn render_nginx(paths: &Paths, nginx_state: &Path, nginx_version: &Path) -> 
     let installed = installed_php(paths)?;
     let n = workers(paths)?;
     let sites = load_sites(paths)?;
-    let fastcgi_params = nginx_version
-        .join("conf")
-        .join("fastcgi_params")
-        .to_string_lossy()
-        .replace('\\', "/");
+    let fastcgi_params = slashes(
+        &nginx_version
+            .join("conf")
+            .join("fastcgi_params")
+            .to_string_lossy(),
+    );
     let mut upstreams = String::from("# Written by Javal Env; edits are lost.\n");
     let mut seen = Vec::new();
     for s in &sites {
@@ -374,7 +399,7 @@ fn managed_ini(pool: &Pool) -> String {
     if ext.is_dir() {
         s.push_str(&format!(
             "extension_dir = \"{}\"\n",
-            ext.to_string_lossy().replace('\\', "/")
+            slashes(&ext.to_string_lossy())
         ));
         for name in WANTED_EXTENSIONS {
             let file = if cfg!(windows) {

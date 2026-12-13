@@ -16,8 +16,8 @@ use javal_env_core::resolve::resolve_binary;
 use javal_env_core::rpc::{
     AvailableResult, InstallParams, InstallResult, InstalledResult, LogsParams, LogsResult,
     ModuleInfo, ModuleParams, ModulesResult, RemoveParams, ServiceInfo, ServiceParams,
-    ServicesResult, SiteAddParams, SiteInfo, SiteParams, SitesResult, StatusResult, ToolFilter,
-    method,
+    ServicesResult, SiteAddParams, SiteInfo, SiteParams, SiteRemoved, SitesResult, StatusResult,
+    ToolFilter, method,
 };
 use serde_json::Value;
 
@@ -466,13 +466,19 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             action: SiteCmd::Remove { name },
         } => {
             let mut c = client(&endpoint).await?;
-            c.call(
-                method::SITES_REMOVE,
-                serde_json::to_value(SiteParams { name: name.clone() })?,
-            )
-            .await?;
-            if !cli.json {
+            let r: SiteRemoved = c
+                .call_as(
+                    method::SITES_REMOVE,
+                    serde_json::to_value(SiteParams { name: name.clone() })?,
+                )
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&r)?);
+            } else {
                 println!("removed site {name}");
+                for w in &r.warnings {
+                    println!("  warning: {w}");
+                }
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -498,7 +504,8 @@ fn print_site(s: &SiteInfo) {
 fn print_service(s: &ServiceInfo) {
     let ports: Vec<String> = s.ports.iter().map(u16::to_string).collect();
     let detail = match (&s.pid, &s.message) {
-        (Some(pid), _) => format!("pid {pid}"),
+        (Some(pid), Some(m)) => format!("pid {pid} ({m})"),
+        (Some(pid), None) => format!("pid {pid}"),
         (_, Some(m)) => m.clone(),
         _ if !s.module_enabled => "module off".to_owned(),
         _ => String::new(),
