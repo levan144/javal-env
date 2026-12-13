@@ -4,6 +4,7 @@
 // `unsafe` is denied except in `process`, which wraps OS process APIs.
 #![deny(unsafe_code)]
 
+pub mod hosts;
 pub mod installer;
 pub mod modules;
 pub mod process;
@@ -85,6 +86,14 @@ pub async fn serve(mut listener: Listener, state: Arc<State>) -> Result<(), IpcE
     let mut stop = state.shutdown_signal();
     let mut connections = JoinSet::new();
     info!(endpoint = %state.endpoint, "daemon listening");
+    // Line up the hosts file once; later syncs follow site changes.
+    let paths = state.paths.clone();
+    tokio::spawn(async move {
+        let st = hosts::sync(&paths).await;
+        if st.supported && !st.helper {
+            info!(reason = ?st.warnings, "site names not synced to the hosts file");
+        }
+    });
     loop {
         tokio::select! {
             accepted = listener.accept() => {
@@ -309,6 +318,8 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
                 match blocking(move || sites::add(&paths, p)).await {
                     Ok(mut info) => {
                         info.warnings.extend(apply_sites(state).await);
+                        let st = hosts::sync(&state.paths).await;
+                        info.warnings.extend(hosts::site_warning(&st, &info.domain));
                         to_value(info)
                     }
                     Err(e) => Err(e),
@@ -322,14 +333,42 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
                 let paths = state.paths.clone();
                 match blocking(move || sites::remove(&paths, &p.name)).await {
                     // The site is gone either way; problems are warnings.
-                    Ok(()) => to_value(SiteRemoved {
-                        warnings: apply_sites(state).await,
-                    }),
+                    Ok(()) => {
+                        let warnings = apply_sites(state).await;
+                        // Drops the name; nothing to say if the helper is absent.
+                        hosts::sync(&state.paths).await;
+                        to_value(SiteRemoved { warnings })
+                    }
                     Err(e) => Err(e),
                 }
             }
             Err(e) => Err(e),
         },
+        method::HOSTS_STATUS => to_value(hosts::current(&state.paths).await),
+        method::HOSTS_SYNC => {
+            let _guard = state.changes.lock().await;
+            to_value(hosts::sync(&state.paths).await)
+        }
+        method::HELPER_INSTALL | method::HELPER_UNINSTALL => {
+            let install = req.method == method::HELPER_INSTALL;
+            // Waits for the user to answer the admin prompt.
+            match blocking(move || hosts::run_installer(install)).await {
+                Ok(()) if install => {
+                    // The service needs a moment to open its pipe.
+                    let mut st = hosts::sync(&state.paths).await;
+                    for _ in 0..20 {
+                        if st.helper {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        st = hosts::sync(&state.paths).await;
+                    }
+                    to_value(st)
+                }
+                Ok(()) => to_value(hosts::current(&state.paths).await),
+                Err(e) => Err(e),
+            }
+        }
         method::TLS_STATUS => {
             let paths = state.paths.clone();
             blocking(move || Ok(tls::status(&paths)))

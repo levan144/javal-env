@@ -24,6 +24,7 @@ child processes; the desktop app, the CLI and the MCP server only send it reques
 | `javal-env-daemon` | `javal-envd`: IPC server, request dispatch, installer, modules and shims, service supervisor | Phase 0, 1, 2a |
 | `javal-env-cli` | `javal-env` and `jve` binaries | Phase 0 |
 | `javal-env-shim` | Per-tool launcher that picks the project's version | Phase 0 |
+| `javal-env-helper` | Windows service that maps site names in the hosts file (only admin-level part) | Phase 2d |
 
 More crates (supervisor, registry, sites, plugin host, MCP, helper) start as modules and
 are split out once their boundaries are stable.
@@ -40,7 +41,8 @@ are split out once their boundaries are stable.
   `versions.installed`, `versions.available`, `versions.install`, `versions.remove`,
   `modules.list`, `modules.enable`, `modules.disable`, `services.list`, `services.start`,
   `services.stop`, `services.restart`, `services.logs`, `sites.list`, `sites.add`,
-  `sites.remove`, `tls.status`, `tls.trust`, `tls.untrust`.
+  `sites.remove`, `tls.status`, `tls.trust`, `tls.untrust`, `hosts.status`, `hosts.sync`,
+  `helper.install`, `helper.uninstall`.
 - Error codes beyond JSON-RPC's own: `-32001` registry, `-32002` not found, `-32003`
   install failed, `-32004` module is off, `-32005` port in use.
 
@@ -209,6 +211,34 @@ the running Nginx listens on, and `services.list` shows the ports really in use.
   a CA created or renewed by it is served at once. Chrome and
   Edge use the Windows store. Firefox reads it when `security.enterprise_roots.enabled` is
   true. On macOS and Linux trust is manual for now: `tls.trust` returns the file path.
+
+## Hosts helper (`.test` names)
+
+Only administrators may write the hosts file, so a small Windows service does it:
+`javal-env-helper` (crate `javal-env-helper`, service `JavalEnvHelper`, LocalSystem).
+
+- **Install:** `helper.install` runs `javal-env-helper install` through
+  `Start-Process -Verb RunAs`, so Windows shows the UAC prompt once. The installer copies
+  the binary to `%ProgramFiles%\Javal\Env\helper\` (admin-only, so no user process can
+  swap the program that runs as SYSTEM), registers an auto-start service and starts it.
+  `helper.uninstall` stops and deletes it and removes every Javal Env hosts block.
+- **Protocol:** JSON-RPC on `\\.\pipe\javal-env-helper`. The pipe DACL allows SYSTEM and
+  administrators full access and interactive users read/write; remote clients are
+  rejected. Methods: `helper.ping`, `helper.get_hosts`, `helper.set_hosts {names}`.
+- **Scope:** the helper only ever writes `127.0.0.1 <name>` and `::1 <name>` lines, for
+  lowercase names under `.test` or `.localhost` (checked by `javal_env_core::hosts`), at
+  most 1000 per user. It cannot point any name at another address or touch other lines.
+- **Per user:** each caller gets its own block, `# BEGIN javal-env <SID>` ...
+  `# END javal-env <SID>`. The SID comes from the client process token
+  (`GetNamedPipeClientProcessId`), never from the request, so one user cannot change
+  another's names.
+- **Writes:** read, replace the block, write in place (keeps the file's ACL), only when
+  something changed; the original is copied once to `hosts.javal-env.bak`. A hosts file
+  that is not UTF-8 is left alone with an error.
+- **Daemon side:** syncs all site domains on start and after `sites.add` / `sites.remove`
+  (no polling), with a 5 s timeout. If the helper is missing, adding a `.test` site
+  returns a warning; `.localhost` names need no helper in most browsers.
+- macOS and Linux: no helper yet; `hosts.*` explain how to add the lines by hand.
 
 ## Phase plan
 

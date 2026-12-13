@@ -78,7 +78,12 @@ async fn add_list_remove() {
     .await;
     let info: SiteInfo = serde_json::from_value(r.result.expect("added")).expect("info");
     assert_eq!(info.pool.as_deref(), Some("php-8.3"));
-    assert!(info.warnings.is_empty(), "{:?}", info.warnings);
+    // Only the hosts helper (not installed here) may complain.
+    assert!(
+        info.warnings.iter().all(|w| w.contains("will not resolve")),
+        "{:?}",
+        info.warnings
+    );
 
     let r = call(
         &state,

@@ -58,6 +58,25 @@ pub mod method {
     pub const TLS_TRUST: &str = "tls.trust";
     /// Remove the local CA from the user's trust store.
     pub const TLS_UNTRUST: &str = "tls.untrust";
+    /// Whether site names resolve: helper state and mapped names.
+    /// Returns [`super::HostsStatus`].
+    pub const HOSTS_STATUS: &str = "hosts.status";
+    /// Send every site's domain to the helper now. Returns [`super::HostsStatus`].
+    pub const HOSTS_SYNC: &str = "hosts.sync";
+    /// Install the helper service (Windows asks for admin approval).
+    /// Returns [`super::HostsStatus`].
+    pub const HELPER_INSTALL: &str = "helper.install";
+    /// Remove the helper service and every Javal Env hosts entry.
+    /// Returns [`super::HostsStatus`].
+    pub const HELPER_UNINSTALL: &str = "helper.uninstall";
+
+    /// Helper service methods (spoken on its own pipe, not the daemon's).
+    /// Version of the helper. Result: `{"version": "..."}`.
+    pub const HELPER_PING: &str = "helper.ping";
+    /// Replace the caller's hosts block. Params and result: [`super::HostNames`].
+    pub const HELPER_SET_HOSTS: &str = "helper.set_hosts";
+    /// The caller's mapped names. Result: [`super::HostNames`].
+    pub const HELPER_GET_HOSTS: &str = "helper.get_hosts";
 }
 
 /// Standard and application error codes.
@@ -391,6 +410,27 @@ pub struct TlsStatus {
     pub permitted: Vec<String>,
     /// Problems, such as damaged CA files or a web server that could not be
     /// updated after `tls.trust`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Names for (or from) the caller's block in the hosts file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostNames {
+    pub names: Vec<String>,
+}
+
+/// Result of `hosts.*` and `helper.*`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostsStatus {
+    /// Whether this platform has a helper (Windows only for now).
+    pub supported: bool,
+    /// Whether the helper service answered.
+    pub helper: bool,
+    /// Site domains that should resolve to 127.0.0.1.
+    pub wanted: Vec<String>,
+    /// Names in this user's block of the hosts file right now.
+    pub mapped: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }

@@ -175,7 +175,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
     }
 }
 
+#[cfg(windows)]
+pub use platform::client_sid;
 pub use platform::{Listener, ServerStream, connect};
+
+/// Pipe of the helper service that edits the hosts file (machine-wide).
+#[cfg(windows)]
+pub const HELPER_PIPE: &str = r"\\.\pipe\javal-env-helper";
 
 #[cfg(unix)]
 mod platform {
@@ -288,7 +294,23 @@ mod platform {
         /// Create the first pipe instance. Fails if another process already
         /// owns the name, which also blocks pipe-squatting.
         pub async fn bind(endpoint: &Endpoint) -> Result<Self, IpcError> {
-            let security = security::PipeSecurity::current_user_only()?;
+            Self::bind_secured(endpoint, security::PipeSecurity::current_user_only()?)
+        }
+
+        /// The helper service's pipe: SYSTEM and administrators get full
+        /// access, signed-in (interactive) users may read and write. The
+        /// helper checks who is calling with [`client_sid`].
+        pub async fn bind_for_interactive_users(endpoint: &Endpoint) -> Result<Self, IpcError> {
+            Self::bind_secured(
+                endpoint,
+                security::PipeSecurity::from_sddl("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)")?,
+            )
+        }
+
+        fn bind_secured(
+            endpoint: &Endpoint,
+            security: security::PipeSecurity,
+        ) -> Result<Self, IpcError> {
             let next = create(endpoint, &security, true).map_err(|e| {
                 if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
                     IpcError::AlreadyRunning(endpoint.to_string())
@@ -308,6 +330,12 @@ mod platform {
             let fresh = create(&self.endpoint, &self.security, false)?;
             Ok(std::mem::replace(&mut self.next, fresh))
         }
+    }
+
+    /// SID (`S-1-5-21-...`) of the user whose process is on the other end
+    /// of a connected pipe.
+    pub fn client_sid(pipe: &NamedPipeServer) -> std::io::Result<String> {
+        security::client_sid(pipe)
     }
 
     fn create(
@@ -352,7 +380,10 @@ mod platform {
         impl PipeSecurity {
             pub fn current_user_only() -> std::io::Result<Self> {
                 let sid = current_user_sid()?;
-                let sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})");
+                Self::from_sddl(&format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})"))
+            }
+
+            pub fn from_sddl(sddl: &str) -> std::io::Result<Self> {
                 let wide: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
                 let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
                 // SAFETY: `wide` is NUL-terminated; on success the OS allocates
@@ -402,11 +433,41 @@ mod platform {
         }
 
         fn current_user_sid() -> std::io::Result<String> {
+            // SAFETY: the pseudo handle of the current process needs no closing.
+            unsafe { process_user_sid(GetCurrentProcess()) }
+        }
+
+        pub fn client_sid(pipe: &NamedPipeServer) -> std::io::Result<String> {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            };
+            let mut pid = 0u32;
+            // SAFETY: `pipe` is a connected pipe handle owned by `pipe`; the
+            // process handle is checked and closed before returning.
+            unsafe {
+                if GetNamedPipeClientProcessId(pipe.as_raw_handle() as HANDLE, &mut pid) == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if process.is_null() {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let sid = process_user_sid(process);
+                CloseHandle(process);
+                sid
+            }
+        }
+
+        /// # Safety
+        /// `process` must be a valid process handle with query access.
+        unsafe fn process_user_sid(process: HANDLE) -> std::io::Result<String> {
             // SAFETY: standard token query sequence; every handle and buffer
             // is checked and released before returning.
             unsafe {
                 let mut token: HANDLE = ptr::null_mut();
-                if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 let mut len = 0u32;
