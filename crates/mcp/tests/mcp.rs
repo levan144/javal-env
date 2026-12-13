@@ -1,0 +1,278 @@
+//! The MCP server end to end: an MCP client talks to it over an in-memory
+//! pipe, and it talks to a real daemon over the real IPC transport.
+
+use std::path::Path;
+
+use javal_env_core::ipc::{Endpoint, Listener};
+use javal_env_core::paths::Paths;
+use javal_env_daemon::{State, serve};
+use javal_env_mcp::{JavalEnvMcp, Level, Options};
+use rmcp::model::{CallToolRequestParams, CallToolResult};
+use rmcp::service::RunningService;
+use rmcp::{RoleClient, ServiceExt};
+use serde_json::{Value, json};
+
+const ROOT_PASSWORD: &str = "q8XkT2mVb7Lp4RwN9sHc3JdF";
+
+fn test_endpoint(dir: &Path) -> Endpoint {
+    #[cfg(unix)]
+    {
+        Endpoint::new(
+            dir.join("run")
+                .join("d.sock")
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+    #[cfg(windows)]
+    {
+        let _ = dir;
+        Endpoint::new(format!(
+            r"\\.\pipe\javal-env-mcp-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ))
+    }
+}
+
+struct Setup {
+    dir: tempfile::TempDir,
+    endpoint: Endpoint,
+}
+
+/// A daemon with a MariaDB superuser password and a log that mentions it.
+async fn daemon() -> Setup {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let state_dir = paths.data_dir().join("services").join("mariadb");
+    std::fs::create_dir_all(state_dir.join("data")).expect("mariadb data");
+    std::fs::write(state_dir.join("password"), ROOT_PASSWORD).expect("password");
+    std::fs::create_dir_all(paths.logs_dir()).expect("logs");
+    std::fs::write(
+        paths.logs_dir().join("mariadb.log"),
+        format!("ready\nconnect mysql://root:{ROOT_PASSWORD}@127.0.0.1:3307/\nlogin with {ROOT_PASSWORD}\n"),
+    )
+    .expect("log");
+
+    let endpoint = test_endpoint(dir.path());
+    let listener = Listener::bind(&endpoint).await.expect("bind");
+    let state = State::new(endpoint.to_string(), paths, None);
+    tokio::spawn(serve(listener, state));
+    Setup { dir, endpoint }
+}
+
+fn audit_path(s: &Setup) -> std::path::PathBuf {
+    s.dir.path().join("data").join("logs").join("mcp-audit.log")
+}
+
+async fn client(s: &Setup, level: Level) -> RunningService<RoleClient, ()> {
+    let server = JavalEnvMcp::new(Options {
+        endpoint: s.endpoint.clone(),
+        daemon: None,
+        level,
+        audit: audit_path(s),
+    });
+    let (a, b) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        let running = server.serve(a).await.expect("server handshake");
+        let _ = running.waiting().await;
+    });
+    ().serve(b).await.expect("client handshake")
+}
+
+async fn call(c: &RunningService<RoleClient, ()>, tool: &str, args: Value) -> CallToolResult {
+    let mut p = CallToolRequestParams::new(tool.to_string());
+    if let Value::Object(o) = args {
+        p = p.with_arguments(o);
+    }
+    c.call_tool(p).await.expect("tool call")
+}
+
+fn text(r: &CallToolResult) -> String {
+    r.content
+        .iter()
+        .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn audit_lines(s: &Setup) -> Vec<Value> {
+    std::fs::read_to_string(audit_path(s))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("audit line is JSON"))
+        .collect()
+}
+
+#[tokio::test]
+async fn levels_decide_which_tools_exist() {
+    let s = daemon().await;
+    let names = |tools: Vec<rmcp::model::Tool>| -> Vec<String> {
+        tools.into_iter().map(|t| t.name.to_string()).collect()
+    };
+
+    let read = names(
+        client(&s, Level::Read)
+            .await
+            .list_all_tools()
+            .await
+            .expect("list"),
+    );
+    assert!(read.contains(&"status".to_string()));
+    assert!(read.contains(&"service_logs".to_string()));
+    assert!(!read.contains(&"start_service".to_string()), "{read:?}");
+
+    let change = names(
+        client(&s, Level::Change)
+            .await
+            .list_all_tools()
+            .await
+            .expect("list"),
+    );
+    assert!(change.contains(&"start_service".to_string()));
+    assert!(change.contains(&"create_database".to_string()));
+    assert!(
+        !change.contains(&"set_database_password".to_string()),
+        "{change:?}"
+    );
+
+    let full = names(
+        client(&s, Level::Full)
+            .await
+            .list_all_tools()
+            .await
+            .expect("list"),
+    );
+    assert!(full.contains(&"set_database_password".to_string()));
+    assert!(full.contains(&"uninstall_hosts_helper".to_string()));
+    assert_eq!(full.len(), 25, "{full:?}");
+
+    // A hidden tool cannot be called by name either.
+    let c = client(&s, Level::Read).await;
+    let mut p = CallToolRequestParams::new("start_service");
+    p = p.with_arguments(
+        json!({"service": "nginx"})
+            .as_object()
+            .cloned()
+            .expect("obj"),
+    );
+    assert!(c.call_tool(p).await.is_err(), "unknown at read level");
+}
+
+#[tokio::test]
+async fn status_reads_the_daemon_and_is_audited() {
+    let s = daemon().await;
+    let c = client(&s, Level::Read).await;
+    let r = call(&c, "status", json!({})).await;
+    assert_ne!(r.is_error, Some(true), "{}", text(&r));
+    let v: Value = serde_json::from_str(&text(&r)).expect("json reply");
+    assert_eq!(v["daemon"]["version"], javal_env_core::VERSION);
+    assert!(v["services"].is_array());
+
+    let audit = audit_lines(&s);
+    let last = audit.last().expect("one record");
+    assert_eq!(last["tool"], "status");
+    assert_eq!(last["level"], "read");
+    assert_eq!(last["status"], "ok");
+    assert_eq!(audit.len(), 1, "a read is one line");
+}
+
+#[tokio::test]
+async fn daemon_errors_reach_the_agent_and_the_audit() {
+    let s = daemon().await;
+    let c = client(&s, Level::Change).await;
+    let r = call(&c, "start_service", json!({"service": "no-such"})).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("no-such"), "{}", text(&r));
+
+    let audit = audit_lines(&s);
+    let statuses: Vec<&str> = audit.iter().filter_map(|r| r["status"].as_str()).collect();
+    assert_eq!(
+        statuses,
+        ["started", "failed"],
+        "a change is logged before it runs"
+    );
+    let last = audit.last().expect("record");
+    assert_eq!(last["tool"], "start_service");
+    assert_eq!(last["arguments"], json!({"service": "no-such"}));
+    assert!(last["millis"].is_number());
+    assert!(audit[0].get("millis").is_none());
+}
+
+#[tokio::test]
+async fn secrets_are_masked_below_full() {
+    let s = daemon().await;
+    let c = client(&s, Level::Change).await;
+
+    let logs = text(
+        &call(
+            &c,
+            "service_logs",
+            json!({"service": "mariadb", "lines": 10}),
+        )
+        .await,
+    );
+    assert!(logs.contains("ready"), "{logs}");
+    assert!(!logs.contains(ROOT_PASSWORD), "{logs}");
+    assert!(logs.contains("[redacted]"), "{logs}");
+
+    let info = text(&call(&c, "database_info", json!({"service": "mariadb"})).await);
+    assert!(!info.contains(ROOT_PASSWORD), "{info}");
+    let v: Value = serde_json::from_str(&info).expect("json");
+    assert_eq!(v["user"], "root");
+    assert_eq!(v["password"], "[redacted]");
+
+    // Arguments in the audit log are masked too.
+    let _ = call(
+        &c,
+        "add_site",
+        json!({"name": "x", "root": format!("/tmp/{ROOT_PASSWORD}")}),
+    )
+    .await;
+    let audit = std::fs::read_to_string(audit_path(&s)).expect("audit");
+    assert!(!audit.contains(ROOT_PASSWORD), "{audit}");
+}
+
+#[tokio::test]
+async fn full_level_shows_the_superuser_password() {
+    let s = daemon().await;
+    let c = client(&s, Level::Full).await;
+    let info = text(&call(&c, "database_info", json!({"service": "mariadb"})).await);
+    let v: Value = serde_json::from_str(&info).expect("json");
+    assert_eq!(v["password"], ROOT_PASSWORD);
+    assert!(v["url"].as_str().expect("url").contains(ROOT_PASSWORD));
+
+    // Logs stay masked even at full: only the asked-for value is shown.
+    let logs = text(&call(&c, "service_logs", json!({"service": "mariadb"})).await);
+    assert!(!logs.contains(ROOT_PASSWORD), "{logs}");
+
+    // Never in the audit log.
+    let audit = std::fs::read_to_string(audit_path(&s)).expect("audit");
+    assert!(!audit.contains(ROOT_PASSWORD), "{audit}");
+}
+
+#[tokio::test]
+async fn metrics_samples_on_demand() {
+    let s = daemon().await;
+    let c = client(&s, Level::Read).await;
+    let started = std::time::Instant::now();
+    let r = call(&c, "metrics", json!({})).await;
+    assert_ne!(r.is_error, Some(true), "{}", text(&r));
+    let v: Value = serde_json::from_str(&text(&r)).expect("json");
+    assert!(v.is_object(), "{v}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}
+
+#[test]
+fn levels_parse() {
+    assert_eq!("read".parse::<Level>().expect("read"), Level::Read);
+    assert_eq!("full".parse::<Level>().expect("full"), Level::Full);
+    assert!("admin".parse::<Level>().is_err());
+    assert!(Level::Read < Level::Change && Level::Change < Level::Full);
+    assert_eq!(Level::default(), Level::Change);
+    assert_eq!(javal_env_mcp::needs("status"), Level::Read);
+    assert_eq!(javal_env_mcp::needs("remove_version"), Level::Full);
+}

@@ -1,0 +1,27 @@
+[package]
+name = "javal-env-mcp"
+description = "Javal Env MCP server: AI agents manage the local environment through the daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[dependencies]
+javal-env-core = { workspace = true, features = ["ipc"] }
+# No chrono (default feature, RUSTSEC-2026-0543).
+rmcp = { version = "3.13", default-features = false, features = ["base64", "macros", "server", "schemars", "transport-io"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+javal-env-daemon = { path = "../daemon" }
+rmcp = { version = "3.13", default-features = false, features = ["client", "transport-async-rw"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

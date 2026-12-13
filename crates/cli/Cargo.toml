@@ -22,6 +22,7 @@ path = "src/bin/jve.rs"
 
 [dependencies]
 javal-env-core = { workspace = true, features = ["ipc"] }
+javal-env-mcp.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true

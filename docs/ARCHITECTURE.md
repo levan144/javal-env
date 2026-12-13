@@ -26,6 +26,7 @@ child processes; the desktop app, the CLI and the MCP server only send it reques
 | `javal-env-shim` | Per-tool launcher that picks the project's version | Phase 0 |
 | `javal-env-helper` | Windows service that maps site names in the hosts file (only admin-level part) | Phase 2d |
 | `javal-env-app` | Desktop app (Tauri v2 shell around the Svelte 5 page in `app/`) | Phase 3b |
+| `javal-env-mcp` | MCP server (`jve mcp`): tools for AI agents over the local API, with allow levels, redaction and an audit log | Phase 4 |
 
 More crates (supervisor, registry, sites, plugin host, MCP, helper) start as modules and
 are split out once their boundaries are stable.
@@ -262,7 +263,7 @@ password (letters and digits, from the OS random source) for the superuser and s
 MariaDB, a temporary file for initdb), so other processes cannot read it from the process
 list. `db.credentials` (CLI `jve db <service>`) returns host, port, user, password and a
 connection URL. Any client of the local API can read it, which is the same user who can
-read the file; the MCP server must redact it (Phase 4). FlyEnv, by comparison, sets the
+read the file; the MCP server redacts it (see [MCP server](#mcp-server)). FlyEnv, by comparison, sets the
 fixed password `root` for MySQL/MariaDB and uses trust authentication for PostgreSQL.
 
 A new first start deletes any old password file before it begins, and `db.credentials`
@@ -520,6 +521,44 @@ TypeScript). The app is one more daemon client: it holds no state of its own.
 - **Theme:** system, light or dark, kept in the page's local storage (a window
   preference, not daemon state) and applied as `data-theme` on `<html>`.
 
+## MCP server
+
+`jve mcp` serves the [Model Context Protocol](https://modelcontextprotocol.io) on stdin and
+stdout, so an AI agent (Claude Desktop, Claude Code, Cursor, VS Code) starts it as a child
+process. It is one more client of the local API: every tool is a daemon RPC call, and the
+daemon starts on its own when a tool needs it. Built on the official Rust SDK (`rmcp`).
+
+- **Transport:** stdio only. No network listener, so no port, token or origin check to get
+  wrong; only programs the user runs can reach it.
+- **Allow levels** (`--allow` or `JAVAL_ENV_MCP_ALLOW`), each including the one before.
+  Tools above the level are not listed and cannot be called.
+
+  | Level | Tools |
+  | --- | --- |
+  | `read` | `status`, `list_services`, `service_logs`, `metrics`, `list_sites`, `list_modules`, `list_versions`, `database_info`, `https_status`, `hosts_status` |
+  | `change` (default) | `start_service`, `stop_service`, `restart_service`, `add_site`, `remove_site`, `enable_module`, `disable_module`, `install_version`, `create_database` |
+  | `full` | `set_database_password`, `remove_version`, `trust_https`, `untrust_https`, `install_hosts_helper`, `uninstall_hosts_helper` |
+
+  `full` holds what deletes data, changes the superuser password, changes what Windows
+  trusts or needs admin rights. Tools carry MCP hints (`readOnlyHint`, `destructiveHint`,
+  `idempotentHint`) so agents can ask before risky calls.
+- **Redaction:** before each call the server reads the MariaDB and PostgreSQL superuser
+  passwords (`db.credentials`) and masks them as `[redacted]` anywhere in a result: logs,
+  error messages, URLs. It also masks `password=`/`token:` style pairs and URL passwords.
+  `database_info` shows the superuser password only at `full`. A password the agent chose
+  or asked for (`create_database` user, `set_database_password`) is returned to it.
+- **Audit log:** JSON lines in `<data>/logs/mcp-audit.log` (time, tool, level, redacted
+  arguments, `status`, redacted error, duration), rotated to `.1` at 5 MB under an OS file
+  lock, since each agent app starts its own server. A tool that changes something gets a
+  `started` line before it runs and does not run if that line cannot be written; reads
+  get one line after. The server refuses to start if the log cannot be written.
+- **Metrics:** the `metrics` tool subscribes to the daemon's metrics for about two
+  seconds and returns the second sample (the first has no CPU rate yet), so the sampler
+  still runs only while someone asks.
+
+FlyEnv, by comparison, runs MCP over Streamable HTTP on 127.0.0.1 with a bearer token and
+origin check (and an audit log).
+
 ## Phase plan
 
 | Phase | Scope | Release |
@@ -543,5 +582,7 @@ TypeScript). The app is one more daemon client: it holds no state of its own.
 - **Ports:** Nginx on 80/443 and Apache on 8080/8443 by default; each site picks its
   server.
 - **Local domains:** `.test` only.
+- **MCP over stdio:** no listener; three allow levels (default `change`), redaction of
+  database passwords, audit log.
 - **MSRV 1.89:** required by the maintained `zip` crate (older releases have extraction
   advisories).
