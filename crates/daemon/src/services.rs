@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use javal_env_core::config::Config;
-use javal_env_core::module::{Catalog, Manifest, ServiceTemplate, expand_arg};
+use javal_env_core::module::{Catalog, Manifest, Origin, ServiceTemplate, expand_arg};
 use javal_env_core::paths::Paths;
 use javal_env_core::resolve::find_executable;
 use javal_env_core::rpc::ServiceInfo;
@@ -57,8 +57,8 @@ const POSTGRES_TEMPLATE: &str = include_str!("../templates/postgresql.conf");
 const WELCOME_PAGE: &str = "<!doctype html><meta charset=\"utf-8\"><title>Javal Env</title>\
 <h1>Javal Env is running</h1><p>{server} is serving this page. Add a site to get started.</p>\n";
 
-fn catalog() -> Result<Catalog> {
-    Catalog::builtin().map_err(|e| InstallError::Failed(e.to_string()))
+fn catalog(paths: &Paths) -> Result<Catalog> {
+    crate::modules::catalog(paths)
 }
 
 fn enabled(paths: &Paths) -> Result<Vec<String>> {
@@ -76,7 +76,7 @@ pub fn state_dir(paths: &Paths, service: &str) -> PathBuf {
 /// daemon restart does not stop them or start a second copy. Returns the
 /// names taken over.
 pub async fn adopt_running(paths: &Paths, sup: &Supervisor) -> Vec<String> {
-    let Ok(catalog) = catalog() else {
+    let Ok(catalog) = catalog(paths) else {
         return Vec::new();
     };
     let mut adopted = Vec::new();
@@ -184,7 +184,7 @@ async fn info(
 
 /// Every service of every module, sorted by name.
 pub async fn list(paths: &Paths, sup: &Supervisor) -> Result<Vec<ServiceInfo>> {
-    let catalog = catalog()?;
+    let catalog = catalog(paths)?;
     let enabled = enabled(paths)?;
     let mut out = Vec::new();
     for m in catalog.all() {
@@ -287,7 +287,7 @@ async fn pool_info(
         "restarting"
     };
     // Status of the PHP module itself decides `module_enabled`.
-    let php_id = catalog()
+    let php_id = Catalog::builtin()
         .ok()
         .and_then(|c| c.for_tool("php").map(|m| m.id.clone()))
         .unwrap_or_default();
@@ -323,7 +323,7 @@ pub async fn get(paths: &Paths, sup: &Supervisor, name: &str) -> Result<ServiceI
         };
         return Ok(pool_info(paths, sup, &pool, &enabled(paths)?).await);
     }
-    let catalog = catalog()?;
+    let catalog = catalog(paths)?;
     let (m, t) = lookup(&catalog, name)?;
     info(paths, sup, m, t, &enabled(paths)?).await
 }
@@ -337,7 +337,7 @@ pub fn prepare(paths: &Paths, name: &str) -> Result<ServiceSpec> {
 /// [`prepare`], plus problems that do not stop the service (Nginx without
 /// HTTPS because port 443 is taken, for example).
 pub fn prepare_with_notes(paths: &Paths, name: &str) -> Result<(ServiceSpec, Vec<String>)> {
-    let catalog = catalog()?;
+    let catalog = catalog(paths)?;
     let (m, t) = lookup(&catalog, name)?;
     if !enabled(paths)?.contains(&m.id) {
         return Err(InstallError::Disabled(format!(
@@ -390,6 +390,8 @@ pub fn prepare_with_notes(paths: &Paths, name: &str) -> Result<(ServiceSpec, Vec
         Some(config) => render_config(paths, t, config, &version_dir, &state, &logs, &mut ports)?,
         None => Vec::new(),
     };
+    render_files(m, t, &version_dir, &state, &logs)?;
+    run_init_steps(m, t, &version_dir, &state, &logs)?;
     let expand = |args: &[String]| -> Vec<String> {
         args.iter()
             .map(|a| expand_arg(a, &version_dir, &state, &logs))
@@ -411,6 +413,106 @@ pub fn prepare_with_notes(paths: &Paths, name: &str) -> Result<(ServiceSpec, Vec
             .then(|| run_record_path(paths, &t.name)),
     };
     Ok((spec, notes))
+}
+
+/// Write the config files a plugin ships as templates (`[[services.files]]`),
+/// filling settings and path placeholders. Destinations were checked to stay
+/// in the state folder when the manifest was loaded.
+fn render_files(
+    m: &Manifest,
+    t: &ServiceTemplate,
+    version_dir: &Path,
+    state: &Path,
+    logs: &Path,
+) -> Result<()> {
+    if t.files.is_empty() {
+        return Ok(());
+    }
+    let Origin::Plugin { dir } = &m.origin else {
+        return Err(InstallError::Failed(format!(
+            "{} lists template files but is not a plugin",
+            m.name
+        )));
+    };
+    for f in &t.files {
+        let src = dir.join(&f.template);
+        let text = fs::read_to_string(&src)
+            .map_err(|e| InstallError::Failed(format!("reading {}: {e}", src.display())))?;
+        let text = expand_arg(
+            &javal_env_core::plugin::fill_text(&text, &m.values),
+            version_dir,
+            state,
+            logs,
+        );
+        let dest = state_path(state, &f.dest);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| InstallError::Failed(format!("creating {}: {e}", parent.display())))?;
+        }
+        fs::write(&dest, text)
+            .map_err(|e| InstallError::Failed(format!("writing {}: {e}", dest.display())))?;
+    }
+    Ok(())
+}
+
+/// `{state}/a/b` as a path under `state`.
+fn state_path(state: &Path, p: &str) -> PathBuf {
+    let rest = p.strip_prefix("{state}/").unwrap_or(p);
+    rest.split('/')
+        .fold(state.to_path_buf(), |acc, part| acc.join(part))
+}
+
+/// Run the setup steps (`[[services.init]]`) whose `creates` path is still
+/// missing. Each step's output goes to `<state>/logs/init.log`.
+fn run_init_steps(
+    m: &Manifest,
+    t: &ServiceTemplate,
+    version_dir: &Path,
+    state: &Path,
+    logs: &Path,
+) -> Result<()> {
+    for (i, step) in t.init.iter().enumerate() {
+        let creates = state_path(state, &step.creates);
+        if creates.exists() {
+            continue;
+        }
+        let program = find_executable(version_dir, &step.binary).ok_or_else(|| {
+            InstallError::NotFound(format!(
+                "{} has no `{}` executable for its setup",
+                version_dir.display(),
+                step.binary
+            ))
+        })?;
+        let args: Vec<String> = step
+            .args
+            .iter()
+            .map(|a| expand_arg(a, version_dir, state, logs))
+            .collect();
+        let secs = step
+            .timeout_secs
+            .unwrap_or(javal_env_core::module::INIT_DEFAULT_TIMEOUT_SECS);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        let log = state.join("logs").join("init.log");
+        run_bounded_for(&program, &args, state, &log, None, deadline, secs).map_err(|e| {
+            InstallError::Failed(format!(
+                "{} setup step {} failed: {} (see {})",
+                m.name,
+                i + 1,
+                e.0,
+                log.display()
+            ))
+        })?;
+        if !creates.exists() {
+            if let Some(parent) = creates.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    InstallError::Failed(format!("creating {}: {e}", parent.display()))
+                })?;
+            }
+            fs::write(&creates, b"")
+                .map_err(|e| InstallError::Failed(format!("writing {}: {e}", creates.display())))?;
+        }
+    }
+    Ok(())
 }
 
 /// Port Nginx serves HTTPS on; optional, unlike 80.
@@ -748,6 +850,27 @@ fn run_bounded(
     input: Option<&[u8]>,
     deadline: std::time::Instant,
 ) -> std::result::Result<(), StepFailed> {
+    run_bounded_for(
+        tool,
+        args,
+        cwd,
+        log,
+        input,
+        deadline,
+        INIT_TIMEOUT.as_secs(),
+    )
+}
+
+/// [`run_bounded`] with the limit named in its timeout message.
+fn run_bounded_for(
+    tool: &Path,
+    args: &[String],
+    cwd: &Path,
+    log: &Path,
+    input: Option<&[u8]>,
+    deadline: std::time::Instant,
+    limit_secs: u64,
+) -> std::result::Result<(), StepFailed> {
     use std::io::Write as _;
     let out = fs::File::create(log)
         .map_err(|e| StepFailed(format!("creating {}: {e}", log.display())))?;
@@ -789,8 +912,7 @@ fn run_bounded(
     match status {
         Some(s) if s.success() => Ok(()),
         None => Err(StepFailed(format!(
-            "setup did not finish within {} s",
-            INIT_TIMEOUT.as_secs()
+            "setup did not finish within {limit_secs} s"
         ))),
         Some(_) => {
             let text = fs::read_to_string(log).unwrap_or_default();
@@ -902,7 +1024,7 @@ fn rotate(path: &Path) {
 /// without reload support are left alone.
 /// `pid` is the running main process, for a `reload_event`.
 pub async fn reload(spec: &ServiceSpec, paths: &Paths, pid: Option<u32>) -> Result<()> {
-    let catalog = catalog()?;
+    let catalog = catalog(paths)?;
     let (_, t) = lookup(&catalog, &spec.name)?;
     if let Some(check) = &t.check_args {
         run_tool(spec, paths, check, "config check").await?;
@@ -969,14 +1091,14 @@ pub fn map_supervise(e: SuperviseError) -> InstallError {
 
 /// Last lines of a service's log.
 pub fn logs(paths: &Paths, name: &str, lines: usize) -> Result<Vec<String>> {
-    check_log_name(name)?;
+    check_log_name(paths, name)?;
     let path = log_path(paths, name);
     tail(&path, lines.min(5000))
         .map_err(|e| InstallError::Failed(format!("reading {}: {e}", path.display())))
 }
 
 /// Whether `name` is a service (or PHP pool) that has a log.
-pub fn check_log_name(name: &str) -> Result<()> {
+pub fn check_log_name(paths: &Paths, name: &str) -> Result<()> {
     if is_pool(name) {
         if !name
             .strip_prefix(POOL_PREFIX)
@@ -986,15 +1108,15 @@ pub fn check_log_name(name: &str) -> Result<()> {
             return Err(InstallError::NotFound(format!("unknown service `{name}`")));
         }
     } else {
-        let catalog = catalog()?;
+        let catalog = catalog(paths)?;
         lookup(&catalog, name)?;
     }
     Ok(())
 }
 
 /// Services that belong to module `id`.
-pub fn of_module(id: &str) -> Vec<String> {
-    Catalog::builtin()
+pub fn of_module(paths: &Paths, id: &str) -> Vec<String> {
+    catalog(paths)
         .ok()
         .and_then(|c| {
             c.all()

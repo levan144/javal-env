@@ -43,6 +43,13 @@ pub struct Config {
     pub php: PhpConfig,
     #[serde(default)]
     pub services: ServicesConfig,
+    /// Values chosen for module settings, by module id:
+    /// `[module_settings."dev.example.mailpit"] smtp_port = 2525`.
+    #[serde(default)]
+    pub module_settings: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, crate::plugin::SettingValue>,
+    >,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

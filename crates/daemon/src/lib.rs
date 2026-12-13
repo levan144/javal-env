@@ -12,6 +12,7 @@ pub mod installer;
 pub mod metrics;
 pub mod modules;
 pub mod phpmyadmin;
+pub mod plugins;
 pub mod process;
 pub mod services;
 pub mod settings;
@@ -27,9 +28,10 @@ use javal_env_core::paths::Paths;
 use javal_env_core::rpc::{
     DbCreateParams, DbPasswordParams, Event, Id, InstallParams, InstalledResult, LogsParams,
     LogsResult, METRICS_INTERVAL_MS, MetricsHistoryParams, MetricsHistoryResult, ModuleParams,
-    ModulesResult, Notification, PingResult, RemoveParams, Request, Response, RpcError,
-    ServiceParams, ServicesResult, SettingsPatch, SiteAddParams, SiteParams, SiteRemoved,
-    SitesResult, StatusResult, ToolFilter, TopicsParams, TopicsResult, code, method,
+    ModuleSettingsPatch, ModulesResult, Notification, PingResult, PluginInstallLocalParams,
+    PluginRemoveParams, PluginsResult, RemoveParams, Request, Response, RpcError, ServiceParams,
+    ServicesResult, SettingsPatch, SiteAddParams, SiteParams, SiteRemoved, SitesResult,
+    StatusResult, ToolFilter, TopicsParams, TopicsResult, code, method,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -402,7 +404,7 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
                     if let Ok(m) = &r
                         && !on
                     {
-                        for s in services::of_module(&m.id) {
+                        for s in services::of_module(&state.paths, &m.id) {
                             state.supervisor.stop(&s).await;
                         }
                         // PHP pools need both PHP and a web server.
@@ -562,6 +564,46 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
             }
             Err(e) => Err(e),
         },
+        method::PLUGINS_LIST => {
+            let paths = state.paths.clone();
+            blocking(move || plugins::list(&paths))
+                .await
+                .and_then(|plugins| to_value(PluginsResult { plugins }))
+        }
+        method::PLUGINS_INSTALL_LOCAL => match params::<PluginInstallLocalParams>(req.params) {
+            Ok(p) => install_plugin(state, p.path).await.and_then(to_value),
+            Err(e) => Err(e),
+        },
+        method::PLUGINS_REMOVE => match params::<PluginRemoveParams>(req.params) {
+            Ok(p) => {
+                let _guard = state.changes.lock().await;
+                let services = services::of_module(&state.paths, &p.id);
+                for s in &services {
+                    state.supervisor.stop(s).await;
+                }
+                let paths = state.paths.clone();
+                let shim = state.shim_exe.clone();
+                blocking(move || {
+                    plugins::remove(&paths, shim.as_deref(), &p.id, p.purge, &services)
+                })
+                .await
+                .and_then(to_value)
+            }
+            Err(e) => Err(e),
+        },
+        method::MODULES_SETTINGS => match params::<ModuleParams>(req.params) {
+            Ok(p) => {
+                let paths = state.paths.clone();
+                blocking(move || plugins::settings(&paths, &p.module))
+                    .await
+                    .and_then(to_value)
+            }
+            Err(e) => Err(e),
+        },
+        method::MODULES_SET_SETTINGS => match params::<ModuleSettingsPatch>(req.params) {
+            Ok(p) => set_module_settings(state, p).await.and_then(to_value),
+            Err(e) => Err(e),
+        },
         method::TLS_STATUS => {
             let paths = state.paths.clone();
             blocking(move || Ok(tls::status(&paths)))
@@ -607,6 +649,72 @@ fn rpc_err(e: installer::InstallError) -> RpcError {
 
 /// Web servers that serve sites (and so need the PHP pools).
 const SITE_SERVERS: &[&str] = javal_env_core::site::SERVERS;
+
+/// Services among `names` that are running now.
+async fn running_of(state: &State, names: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for n in names {
+        if matches!(state.supervisor.status(n).await, Status::Running { .. }) {
+            out.push(n.clone());
+        }
+    }
+    out
+}
+
+/// Install or update a plugin from a local folder. Services of an older
+/// copy are stopped first and started again afterwards.
+async fn install_plugin(
+    state: &State,
+    path: String,
+) -> Result<javal_env_core::rpc::PluginInfo, RpcError> {
+    let src = PathBuf::from(path);
+    let guard = state.changes.lock().await;
+    let paths = state.paths.clone();
+    let check_src = src.clone();
+    let (m, _) = blocking(move || plugins::check_local(&paths, &check_src)).await?;
+    let old = services::of_module(&state.paths, &m.id);
+    let was_running = running_of(state, &old).await;
+    for s in &old {
+        state.supervisor.stop(s).await;
+    }
+    let paths = state.paths.clone();
+    let shim = state.shim_exe.clone();
+    let result = blocking(move || plugins::install_local(&paths, shim.as_deref(), &src)).await;
+    drop(guard);
+    // Start again what ran before, with the new copy (or the old one when
+    // the install failed and it was put back).
+    for s in &was_running {
+        if let Err(e) = service_action(state, method::SERVICES_START, s).await {
+            warn!(service = %s, error = %e.message, "could not start again after a plugin update");
+        }
+    }
+    result
+}
+
+/// Save module settings and restart the module's running services.
+async fn set_module_settings(
+    state: &State,
+    p: ModuleSettingsPatch,
+) -> Result<javal_env_core::rpc::ModuleSettings, RpcError> {
+    let guard = state.changes.lock().await;
+    let paths = state.paths.clone();
+    let (mut out, services) =
+        blocking(move || plugins::set_settings(&paths, &p.module, &p.values)).await?;
+    let running = running_of(state, &services).await;
+    drop(guard);
+    for s in running {
+        match service_action(state, method::SERVICES_RESTART, &s).await {
+            Ok(_) => out.restarted.push(s),
+            Err(e) => {
+                return Err(RpcError::new(
+                    e.code,
+                    format!("settings saved, but {s} did not restart: {}", e.message),
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
 
 async fn service_action(
     state: &State,

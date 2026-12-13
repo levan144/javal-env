@@ -1,8 +1,8 @@
 //! Modules: the units a user turns on and off (PHP, Nginx, MariaDB, ...).
 //!
 //! Each module is described by a TOML manifest. The built-in manifests live
-//! in `crates/core/modules/` and are compiled in; third-party manifests
-//! arrive with the plugin system in a later phase.
+//! in `crates/core/modules/` and are compiled in; plugins add more from
+//! `<data>/plugins/<id>/plugin.toml` (see [`crate::plugin`]).
 //!
 //! ```toml
 //! id = "ge.javal.env.php"
@@ -24,11 +24,22 @@
 //! check_args = ["-t"]                 # optional config test run before a reload
 //! ports = [80, 443]            # checked before start
 //! config = "nginx"             # built-in config the daemon renders first
+//!
+//! [[services.files]]           # config files rendered before every start
+//! template = "templates/web.conf"   # inside the plugin folder
+//! dest = "{state}/web.conf"         # always under the service's state folder
+//!
+//! [[services.init]]            # one-time setup before the first start
+//! binary = "web"
+//! args = ["--init", "{state}/data"]
+//! creates = "{state}/data"     # skipped once this exists
 //! ```
 //!
 //! Placeholders in `args`: `{version}` (the version folder), `{state}`
-//! (`<data>/services/<name>`), `{logs}` (the logs folder). Arguments are
-//! passed as a list, never through a shell.
+//! (`<data>/services/<name>`), `{logs}` (the logs folder). Plugins may also
+//! use `{settings.<key>}` for their typed settings; those are filled in when
+//! the manifest is loaded. Arguments are passed as a list, never through a
+//! shell.
 //!
 //! A disabled module keeps its installed versions on disk but has no shims,
 //! cannot install new versions and (from Phase 2) runs no services.
@@ -40,6 +51,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::paths::Paths;
+use crate::plugin::{self, SettingDef, SettingValue};
 use crate::registry::is_valid_name;
 
 /// Prefix of first-party module ids.
@@ -102,6 +114,50 @@ pub enum Category {
     Database,
     WebApp,
     Tool,
+    Cache,
+    Mail,
+    Storage,
+    Search,
+    Queue,
+    Other,
+}
+
+/// Text shown to people: one string, or one per language (`en`, `ka`, ...).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum LocalText {
+    Plain(String),
+    Translated(BTreeMap<String, String>),
+}
+
+impl Default for LocalText {
+    fn default() -> Self {
+        Self::Plain(String::new())
+    }
+}
+
+impl LocalText {
+    /// The text for `lang`, else English, else any translation.
+    pub fn get(&self, lang: &str) -> &str {
+        match self {
+            Self::Plain(s) => s,
+            Self::Translated(map) => map
+                .get(lang)
+                .or_else(|| map.get("en"))
+                .or_else(|| map.values().next())
+                .map_or("", String::as_str),
+        }
+    }
+}
+
+/// Where a manifest came from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Origin {
+    /// Compiled into this build.
+    #[default]
+    Builtin,
+    /// A plugin folder; templates are read from it.
+    Plugin { dir: PathBuf },
 }
 
 /// One module manifest.
@@ -113,13 +169,35 @@ pub struct Manifest {
     pub tool: String,
     pub category: Category,
     #[serde(default)]
-    pub description: String,
+    pub description: LocalText,
     #[serde(default)]
     pub homepage: Option<String>,
     #[serde(default)]
     pub binaries: Vec<String>,
     #[serde(default)]
     pub services: Vec<ServiceTemplate>,
+    /// Plugin format version; plugins must say `api = 1`.
+    #[serde(default)]
+    pub api: Option<u32>,
+    /// Plugin version (not the version of the program it runs).
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
+    /// SPDX licence of the plugin.
+    #[serde(default)]
+    pub license: Option<String>,
+    /// `<os>-<arch>` names it works on (`windows-x86_64`); empty means all.
+    #[serde(default)]
+    pub platforms: Vec<String>,
+    /// Typed values the user can change; `{settings.<key>}` in services.
+    #[serde(default)]
+    pub settings: BTreeMap<String, SettingDef>,
+    #[serde(skip)]
+    pub origin: Origin,
+    /// Setting values in effect (defaults plus the user's choices).
+    #[serde(skip)]
+    pub values: BTreeMap<String, SettingValue>,
 }
 
 /// A process the daemon can run for a module.
@@ -166,7 +244,42 @@ pub struct ServiceTemplate {
     /// takes it over instead of starting it again.
     #[serde(default)]
     pub outlive: bool,
+    /// Config files rendered from the plugin's templates before each start.
+    #[serde(default)]
+    pub files: Vec<FileTemplate>,
+    /// One-time setup commands run before a start, in order.
+    #[serde(default)]
+    pub init: Vec<InitStep>,
 }
+
+/// A config file a plugin ships as a template.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileTemplate {
+    /// Path inside the plugin folder, such as `templates/redis.conf`.
+    pub template: String,
+    /// Where it goes: `{state}/...`.
+    pub dest: String,
+}
+
+/// A setup command, skipped once `creates` exists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InitStep {
+    /// Program from the same version as the service.
+    pub binary: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// `{state}/...`: the step runs while this path is missing; after a
+    /// successful run an empty file is written there if the step made none.
+    pub creates: String,
+    /// Longest the step may run (default 120 s, at most 600).
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+/// Longest an init step may run when the manifest does not say.
+pub const INIT_DEFAULT_TIMEOUT_SECS: u64 = 120;
 
 /// Placeholders allowed in service arguments.
 pub const PLACEHOLDERS: &[&str] = &["{version}", "{state}", "{logs}"];
@@ -178,6 +291,22 @@ pub fn expand_arg(arg: &str, version: &Path, state: &Path, logs: &Path) -> Strin
     arg.replace("{version}", &slash(version))
         .replace("{state}", &slash(state))
         .replace("{logs}", &slash(logs))
+}
+
+/// A `{state}/...` path with no way out of the state folder.
+pub fn is_valid_state_path(p: &str) -> bool {
+    p.strip_prefix("{state}/").is_some_and(|rest| {
+        !rest.is_empty()
+            && !rest.contains(['{', '}', '\\', ':'])
+            && rest
+                .split('/')
+                .all(|part| !part.is_empty() && part != "." && part != "..")
+    })
+}
+
+/// Arguments that would make a service listen on every interface.
+pub fn binds_everywhere(arg: &str) -> bool {
+    arg.contains("0.0.0.0") || arg.contains("[::]") || arg == "::" || arg.ends_with("=::")
 }
 
 fn check_placeholders(arg: &str) -> bool {
@@ -195,13 +324,41 @@ fn check_placeholders(arg: &str) -> bool {
 }
 
 impl Manifest {
-    /// Parse and validate one manifest; `file` names it in errors.
+    /// Parse and validate one built-in manifest; `file` names it in errors.
     pub fn parse(file: &str, text: &str) -> Result<Self, ModuleError> {
+        Self::parse_as(file, text, Origin::Builtin, &BTreeMap::new())
+    }
+
+    /// Parse and validate a manifest from `origin`, filling
+    /// `{settings.<key>}` from `chosen` (the user's values; defaults for the
+    /// rest). Plugins get stricter checks than built-in modules.
+    pub fn parse_as(
+        file: &str,
+        text: &str,
+        origin: Origin,
+        chosen: &BTreeMap<String, SettingValue>,
+    ) -> Result<Self, ModuleError> {
         let bad = |message: String| ModuleError::Manifest {
             file: file.to_owned(),
             message,
         };
-        let m: Manifest = toml::from_str(text).map_err(|e| bad(e.to_string()))?;
+        let mut table: toml::Table = toml::from_str(text).map_err(|e| bad(e.to_string()))?;
+        let defs: BTreeMap<String, SettingDef> = match table.get("settings") {
+            Some(v) => v
+                .clone()
+                .try_into()
+                .map_err(|e| bad(format!("settings: {e}")))?,
+            None => BTreeMap::new(),
+        };
+        let values = plugin::resolve_settings(&defs, chosen).map_err(bad)?;
+        if let Some(services) = table.get_mut("services") {
+            plugin::fill_settings(services, &values).map_err(bad)?;
+        }
+        let mut m: Manifest = toml::Value::Table(table)
+            .try_into()
+            .map_err(|e: toml::de::Error| bad(e.to_string()))?;
+        m.origin = origin;
+        m.values = values;
         if !is_valid_id(&m.id) {
             return Err(bad(format!("invalid id `{}`", m.id)));
         }
@@ -292,8 +449,58 @@ impl Manifest {
             if s.ports.contains(&0) {
                 return Err(bad(format!("service `{}` lists port 0", s.name)));
             }
+            for f in &s.files {
+                if !is_valid_state_path(&f.dest) {
+                    return Err(bad(format!(
+                        "service `{}` file dest `{}` must be `{{state}}/<path>`",
+                        s.name, f.dest
+                    )));
+                }
+                if !plugin::is_valid_package_path(&f.template) {
+                    return Err(bad(format!(
+                        "service `{}` template `{}` must be a relative path inside the plugin",
+                        s.name, f.template
+                    )));
+                }
+            }
+            for step in &s.init {
+                if !is_valid_name(&step.binary) || step.binary.contains('.') {
+                    return Err(bad(format!("invalid init binary `{}`", step.binary)));
+                }
+                if !is_valid_state_path(&step.creates) {
+                    return Err(bad(format!(
+                        "service `{}` init `creates` must be `{{state}}/<path>`",
+                        s.name
+                    )));
+                }
+                if step.timeout_secs.is_some_and(|t| t == 0 || t > 600) {
+                    return Err(bad(format!(
+                        "service `{}` init timeout_secs must be 1-600",
+                        s.name
+                    )));
+                }
+                if let Some(a) = step.args.iter().find(|a| !check_placeholders(a)) {
+                    return Err(bad(format!(
+                        "service `{}` init argument `{a}` uses an unknown placeholder",
+                        s.name
+                    )));
+                }
+            }
+        }
+        if let Origin::Plugin { .. } = m.origin {
+            plugin::check_plugin_rules(&m).map_err(bad)?;
         }
         Ok(m)
+    }
+
+    /// The description in `lang`, falling back to English.
+    pub fn describe(&self, lang: &str) -> &str {
+        self.description.get(lang)
+    }
+
+    /// Whether this module came from a plugin.
+    pub fn is_plugin(&self) -> bool {
+        matches!(self.origin, Origin::Plugin { .. })
     }
 
     /// `php` for `ge.javal.env.php`; the full id for other publishers.

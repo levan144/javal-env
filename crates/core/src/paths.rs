@@ -128,6 +128,11 @@ impl Paths {
         self.data.join("shims")
     }
 
+    /// Installed plugins, one folder per id.
+    pub fn plugins_dir(&self) -> PathBuf {
+        self.data.join("plugins")
+    }
+
     /// Service and daemon logs.
     pub fn logs_dir(&self) -> PathBuf {
         self.data.join("logs")

@@ -57,6 +57,10 @@ workspace = true
 name = "pools"
 harness = false
 
+[[test]]
+name = "plugins"
+harness = false
+
 # Same trick for MariaDB: the binary also plays mariadbd and mariadb-install-db.
 [[test]]
 name = "mariadb"

@@ -45,7 +45,8 @@ are split out once their boundaries are stable.
   `services.stop`, `services.restart`, `services.logs`, `db.credentials`, `db.set_password`, `db.create`, `sites.list`,
   `sites.add`, `sites.remove`, `tls.status`, `tls.trust`, `tls.untrust`, `hosts.status`, `hosts.sync`,
   `helper.install`, `helper.uninstall`, `events.subscribe`, `events.unsubscribe`,
-  `metrics.history`.
+  `metrics.history`, `plugins.list`, `plugins.install_local`, `plugins.remove`,
+  `modules.settings`, `modules.set_settings`.
 - Error codes beyond JSON-RPC's own: `-32001` registry, `-32002` not found, `-32003`
   install failed, `-32004` module is off, `-32005` port in use.
 
@@ -128,6 +129,10 @@ A module is a TOML manifest: `id` (`ge.javal.env.php`), `name`, `tool` (registry
 PostgreSQL and phpMyAdmin. Two modules may not share a tool or a binary name, so MariaDB
 exposes `mariadb*` names and MySQL `mysql*` names.
 
+Categories: `language`, `web-server`, `database`, `web-app`, `tool`, `cache`, `mail`,
+`storage`, `search`, `queue`, `other`. A description is a string or a table of
+translations (`[description] en = "..." ka = "..."`).
+
 `config.toml` `[modules] enabled` lists the modules that are on; without it PHP, Nginx and
 MariaDB are on. The daemon edits only that key and keeps comments. A module that is off
 keeps its installed versions, has no shims and cannot install new versions (`-32004`).
@@ -138,6 +143,61 @@ switch: one copy of `javal-env-shim` per binary of each enabled module with at l
 installed version, plus `shims/shims.json` mapping each shim to its tool, which the shim
 reads to find `mysqld` under `versions/mysql/`. A shim that is running on Windows is
 renamed into `<data>/tmp` and deleted by the next sweep.
+
+## Plugins
+
+A plugin is a module that does not ship with Javal Env: a folder with `plugin.toml`, in
+the module format, plus config templates. No plugin code runs inside Javal Env; the
+daemon reads the manifest, renders the templates and runs the program from the plugin's
+tool exactly as it does for built-in modules (code plugins are Phase 6, as WASM).
+
+Package layout: `plugin.toml`, optional `README.md`, `LICENSE`, `icon.svg`, and
+`templates/...`. Nothing else (hidden top-level entries such as `.git` are skipped),
+no links, at most 200 files, 1 MiB per file and 4 MiB in all, names of letters, digits,
+`.`, `_` and `-`, four levels deep at most.
+
+Plugin fields on top of the module format:
+
+- `api = 1` (required), `version` (required, the plugin's own), `author`, `license`,
+  `platforms` (`windows-x86_64`, or just `windows`; empty means all).
+- `[settings.<key>]`: `type` (`port`, `int`, `bool`, `string`, `choice`), `default`,
+  optional `label`, `description` (string or translations), `min`, `max`, `choices`.
+  Ports are 1024-65535; text has no braces or control characters and 256 bytes at most.
+  Values chosen by the user are kept in `config.toml` under
+  `[module_settings."<id>"]`.
+- `{settings.<key>}` in any string under `[[services]]`. It is filled when the manifest is
+  loaded, as values in the parsed TOML (never by editing the text), so
+  `ports = ["{settings.port}"]` becomes a number. An unknown key is an error.
+- `[[services.files]]` `template` (path in the package) and `dest` (`{state}/...`): written
+  before every start with settings and path placeholders filled in.
+- `[[services.init]]` `binary`, `args`, `creates` (`{state}/...`) and `timeout_secs`
+  (default 120, at most 600): run in order before a start while `creates` is missing;
+  output in `<state>/logs/init.log`; an empty file is written at `creates` if the step
+  made nothing there.
+
+Rules only plugins follow (built-in manifests are reviewed with the code): ids under
+`ge.javal.env.` are reserved; no built-in `config`; ports 1024 and up; no argument that
+listens on every interface (`0.0.0.0`, `[::]`, `::`). Every module still has its own
+tool, binaries and service names, so a plugin cannot take over PHP's shim or MariaDB's
+service.
+
+Installed plugins live in `<data>/plugins/<id>/` with `.javal-env-plugin.json` (source,
+original path, time). The catalog is built-in modules plus each plugin folder that loads,
+matches its folder name, runs on this platform and does not clash with what is already
+in; the others are reported by `plugins.list` with the reason and are otherwise ignored.
+
+Install from a folder (`plugins.install_local`, `jve plugin install <path> --dev`) is for
+plugin authors and is unsigned: the daemon checks the folder (`plugin::lint`), checks it
+fits with the other modules using the settings already saved for it, copies only the
+package files into `<data>/tmp/install-plugin-*`, checks the copy again, then swaps it in
+by rename. A new plugin is switched on; an update stops the plugin's running services and
+starts them again afterwards. `plugins.remove` stops its services, switches it off and
+deletes the folder; `purge` also deletes its services' state folders and saved settings.
+`modules.set_settings` checks every value against its definition, checks the manifest
+still loads, saves, and restarts the module's running services. Signed plugin sources
+follow in 5b.
+
+CLI: `jve plugin list|install|remove|lint|settings|set`.
 
 ## Services
 
@@ -603,7 +663,7 @@ origin check (and an audit log).
 | 2 | Sites: vhosts, PHP FastCGI pools, MariaDB, local CA + HTTPS, hosts via helper, more servers | |
 | 3 | Desktop app: dashboard with per-service CPU/RAM, tray, logs, marketplace page | |
 | 4 | MCP server with risk levels, redaction and audit log | v0.1 |
-| 5 | Third-party manifest plugins | v0.2 |
+| 5 | Third-party manifest plugins (5a format + local install, 5b signed sources, 5c app + MCP, 5d first plugins) | v0.2 |
 | 6 | WASM plugins, front proxy, on-demand services | v0.3 |
 
 ## Key decisions

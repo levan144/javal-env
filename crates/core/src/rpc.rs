@@ -83,6 +83,22 @@ pub mod method {
     /// Change settings: params [`super::SettingsPatch`] (missing fields stay
     /// as they are). Returns [`super::Settings`].
     pub const SETTINGS_SET: &str = "settings.set";
+    /// Installed plugins, including ones that fail to load.
+    /// Result: [`super::PluginsResult`].
+    pub const PLUGINS_LIST: &str = "plugins.list";
+    /// Install or update a plugin from a folder on this computer (unsigned;
+    /// for plugin authors). Params: [`super::PluginInstallLocalParams`].
+    /// Result: [`super::PluginInfo`].
+    pub const PLUGINS_INSTALL_LOCAL: &str = "plugins.install_local";
+    /// Stop a plugin's services and delete it. Params:
+    /// [`super::PluginRemoveParams`]. Result: [`super::PluginInfo`] (as it was).
+    pub const PLUGINS_REMOVE: &str = "plugins.remove";
+    /// A module's settings with their current values. Params:
+    /// [`super::ModuleParams`]. Result: [`super::ModuleSettings`].
+    pub const MODULES_SETTINGS: &str = "modules.settings";
+    /// Change module settings; running services of the module restart.
+    /// Params: [`super::ModuleSettingsPatch`]. Result: [`super::ModuleSettings`].
+    pub const MODULES_SET_SETTINGS: &str = "modules.set_settings";
     /// Local CA path, fingerprint and trust state. Creates nothing.
     pub const TLS_STATUS: &str = "tls.status";
     /// Create the local CA if needed and add it to the user's trust store.
@@ -300,13 +316,17 @@ pub struct ModuleInfo {
     pub id: String,
     pub name: String,
     pub tool: String,
-    /// `language`, `web-server`, `database`, `web-app` or `tool`.
+    /// `language`, `web-server`, `database`, `web-app`, `tool`, `cache`,
+    /// `mail`, `storage`, `search`, `queue` or `other`.
     pub category: String,
     pub description: String,
     pub enabled: bool,
     pub binaries: Vec<String>,
     /// Installed versions, highest first.
     pub installed: Vec<String>,
+    /// Whether the module comes from a plugin rather than this build.
+    #[serde(default)]
+    pub plugin: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,6 +338,90 @@ pub struct ModulesResult {
 pub struct ModuleParams {
     /// Full id (`ge.javal.env.php`) or short name (`php`).
     pub module: String,
+}
+
+/// What a plugin will do on this computer, shown before it is installed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginPermissions {
+    /// Ports its services listen on (127.0.0.1 only).
+    pub ports: Vec<u16>,
+    /// Commands it adds to PATH while it is on.
+    pub binaries: Vec<String>,
+    /// Long-running services it can start.
+    pub services: Vec<String>,
+    /// A service keeps running after Javal Env exits.
+    pub keeps_running: bool,
+    /// Number of one-time setup commands.
+    pub setup_steps: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginInfo {
+    /// Plugin id (also its folder name).
+    pub id: String,
+    /// Display name; the id when the plugin does not load.
+    pub name: String,
+    pub version: Option<String>,
+    pub author: Option<String>,
+    pub license: Option<String>,
+    pub description: String,
+    pub homepage: Option<String>,
+    /// Where it came from: `local` (a folder, unsigned).
+    pub source: String,
+    pub enabled: bool,
+    /// Why it does not load, when it does not.
+    pub error: Option<String>,
+    pub permissions: PluginPermissions,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginsResult {
+    pub plugins: Vec<PluginInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginInstallLocalParams {
+    /// Absolute path of the plugin folder.
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginRemoveParams {
+    pub id: String,
+    /// Also delete the services' data folders and the saved settings.
+    #[serde(default)]
+    pub purge: bool,
+}
+
+/// One setting of a module, with its value in effect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingInfo {
+    pub key: String,
+    /// `port`, `int`, `bool`, `string` or `choice`.
+    pub kind: String,
+    pub label: String,
+    pub description: String,
+    pub default: Value,
+    pub value: Value,
+    pub min: Option<i64>,
+    pub max: Option<i64>,
+    pub choices: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleSettings {
+    pub module: String,
+    pub settings: Vec<SettingInfo>,
+    /// Services restarted to apply a change.
+    #[serde(default)]
+    pub restarted: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleSettingsPatch {
+    pub module: String,
+    /// Setting key to new value (number, flag or text).
+    pub values: std::collections::BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
