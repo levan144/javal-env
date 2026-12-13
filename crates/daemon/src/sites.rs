@@ -376,6 +376,8 @@ pub fn pool_specs(paths: &Paths, pool: &Pool) -> Result<Vec<ServiceSpec>> {
             ports: vec![*port],
             log: log_path(paths, &pool.name),
             version_dir: Some(pool.version_dir.clone()),
+            stop_event: None,
+            stop_timeout: None,
         })
         .collect())
 }

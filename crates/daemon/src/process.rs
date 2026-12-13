@@ -43,6 +43,36 @@ pub fn prepare_service(cmd: &mut Command) {
     cmd.kill_on_drop(true);
 }
 
+/// Ask a process to stop by setting the named event it waits on. Only
+/// Windows has these; elsewhere this returns `Unsupported` so the caller
+/// falls back to a signal.
+pub fn request_stop_event(name: &str) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        windows::set_event(name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+/// Whether the daemon runs as root (Unix). Some servers refuse to run as
+/// root unless told so explicitly.
+pub fn is_root() -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid(2) takes no arguments, cannot fail and has no
+        // memory effects.
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 /// Owns whatever is needed to end a service's whole process tree.
 #[derive(Debug)]
 pub struct Group {
@@ -125,7 +155,29 @@ mod windows {
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
-    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+    use windows_sys::Win32::System::Threading::{
+        EVENT_MODIFY_STATE, OpenEventW, OpenThread, ResumeThread, SetEvent, THREAD_SUSPEND_RESUME,
+    };
+
+    /// Set a named event another process waits on (MariaDB and MySQL shut
+    /// down cleanly when `MySQLShutdown<pid>` is set).
+    pub fn set_event(name: &str) -> io::Result<()> {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is NUL-terminated and outlives the call; the handle
+        // is checked, used once and closed.
+        unsafe {
+            let event = OpenEventW(EVENT_MODIFY_STATE, 0, wide.as_ptr());
+            if event.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let ok = SetEvent(event);
+            CloseHandle(event);
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
 
     /// Resume every thread of a process created with CREATE_SUSPENDED (it
     /// has exactly one).

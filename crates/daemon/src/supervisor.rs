@@ -19,7 +19,7 @@ use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use crate::process::{Group, prepare, prepare_service};
+use crate::process::{Group, prepare, prepare_service, request_stop_event};
 
 /// Crashes allowed within [`CRASH_WINDOW`] before giving up.
 pub const MAX_CRASHES: u32 = 5;
@@ -44,6 +44,10 @@ pub struct ServiceSpec {
     /// Version folder the program runs from (for display and for refusing
     /// to delete a version in use).
     pub version_dir: Option<PathBuf>,
+    /// Windows: named event (with `{pid}`) that asks the service to stop.
+    pub stop_event: Option<String>,
+    /// How long a clean stop may take; the supervisor default when `None`.
+    pub stop_timeout: Option<Duration>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,11 +204,15 @@ impl Supervisor {
     /// Stop a service and wait until its processes are gone. While this
     /// runs the service reports `stopping`.
     pub async fn stop(&self, name: &str) {
+        let mut backstop = self.stop_timeout * 3;
         let task = {
             let mut entries = self.entries.lock().await;
             let Some(e) = entries.get_mut(name) else {
                 return;
             };
+            if let Some(t) = e.spec.stop_timeout {
+                backstop = backstop.max(t * 3);
+            }
             if !matches!(*lock(&e.status), Status::Failed { .. } | Status::Stopped) {
                 *lock(&e.status) = Status::Stopping;
             }
@@ -213,10 +221,7 @@ impl Supervisor {
         };
         if let Some(mut task) = task {
             // The task kills the tree after `stop_timeout`; this is a backstop.
-            if tokio::time::timeout(self.stop_timeout * 3, &mut task)
-                .await
-                .is_err()
-            {
+            if tokio::time::timeout(backstop, &mut task).await.is_err() {
                 warn!(service = %name, "stop did not finish; aborting supervision");
                 // Dropping the task's Child and Group ends the processes.
                 task.abort();
@@ -323,7 +328,12 @@ async fn run(
             _ = stop.wait_for(|s| *s) => None,
         };
         let Some(detail) = exited else {
-            graceful_stop(&spec, &mut current, stop_timeout).await;
+            graceful_stop(
+                &spec,
+                &mut current,
+                spec.stop_timeout.unwrap_or(stop_timeout),
+            )
+            .await;
             *lock(&status) = Status::Stopped;
             info!(service = %spec.name, "service stopped");
             return;
@@ -373,7 +383,17 @@ async fn run(
 
 async fn graceful_stop(spec: &ServiceSpec, current: &mut Spawned, timeout: Duration) {
     let mut asked = false;
-    if let Some((program, args)) = &spec.stop {
+    if let Some(event) = &spec.stop_event {
+        let name = event.replace("{pid}", &current.pid.to_string());
+        match request_stop_event(&name) {
+            Ok(()) => asked = true,
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {}
+            Err(e) => {
+                warn!(service = %spec.name, event = %name, error = %e, "could not set stop event");
+            }
+        }
+    }
+    if let (false, Some((program, args))) = (asked, &spec.stop) {
         let mut cmd = Command::new(program);
         cmd.args(args)
             .current_dir(&spec.cwd)

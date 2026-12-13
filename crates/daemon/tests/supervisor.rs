@@ -42,6 +42,8 @@ fn spec(dir: &Path, name: &str, mode: &str, ports: Vec<u16>) -> ServiceSpec {
         ports,
         log: dir.join("logs").join(format!("{name}.log")),
         version_dir: None,
+        stop_event: None,
+        stop_timeout: None,
     }
 }
 
@@ -162,4 +164,23 @@ async fn stop_all_ends_everything() {
     sup.stop_all().await;
     assert!(sup.names().await.is_empty());
     assert_eq!(sup.status("a").await, Status::Stopped);
+}
+
+#[tokio::test]
+async fn missing_stop_event_falls_back_to_ending_the_process() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let sup = Supervisor::new(Duration::from_millis(50), Duration::from_secs(5));
+    let mut s = spec(dir.path(), "evented", "run", vec![]);
+    // Nobody creates this event, so stop must still end the process
+    // (signal on Unix, kill on Windows) without waiting out the timeout.
+    s.stop_event = Some("JavalEnvTestNoSuchEvent{pid}".into());
+    sup.start(s).await.expect("start");
+    let pid = match wait_for(&sup, "evented", "running").await {
+        Status::Running { pid, .. } => pid,
+        other => panic!("{other:?}"),
+    };
+    let t = std::time::Instant::now();
+    sup.stop("evented").await;
+    assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+    assert!(!pid_alive(pid));
 }

@@ -76,6 +76,8 @@ async fn start_fake_nginx(state: &State, paths: &Paths) {
             ports: vec![],
             log: paths.logs_dir().join("nginx.log"),
             version_dir: Some(version_dir),
+            stop_event: None,
+            stop_timeout: None,
         })
         .await
         .expect("fake nginx");

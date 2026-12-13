@@ -125,6 +125,29 @@ writes `services/nginx/conf/nginx.conf` (listens on `127.0.0.1:80`, includes
 `services/nginx/sites/*.conf`, errors to stderr so they show in `jve logs nginx`) and a
 welcome page. The access log rotates at 10 MiB before each start.
 
+## MariaDB
+
+The `mariadb` service runs `mariadbd --defaults-file=services/mariadb/my.ini` on
+`127.0.0.1:3307` (3307 so it never fights a MySQL on 3306). `my.ini` is rewritten on every
+start (utf8mb4, 128 MiB buffer pool, `skip-name-resolve`), then includes `conf.d/`, where
+`custom.cnf` is created once and never overwritten, then sets `datadir`, `port` and
+`bind-address=127.0.0.1` last so user settings cannot move them. On the first start the
+daemon runs `mariadb-install-db` (at most 180 s) into `data.tmp` and renames it to `data`
+only on success, so a failed first start leaves nothing half made; its output goes to
+`logs/mariadb-install.log`. `root` has no password and is reachable from 127.0.0.1 only.
+That is the usual local-dev trade-off (FlyEnv, Laragon and XAMPP do the same), but on a
+machine shared by several OS accounts every account can use it; a generated root
+password is planned for the desktop app.
+
+Clean stop: on Windows the manifest's `stop_event = "MySQLShutdown{pid}"` names the event
+mariadbd waits on, so the daemon sets it instead of killing the process; on Unix it gets
+SIGTERM. The manifest gives MariaDB 60 s (`stop_timeout_secs`, default 10 s) before the
+tree is ended. `stop_event` must contain `{pid}` and only letters, digits and `_`, so a
+manifest cannot signal another program's events. `services.start` answers once the
+service's ports accept connections (at most 15 s, sooner if it crashes), so a script can
+connect right after `jve start mariadb`. Not yet done: keeping databases running across a
+daemon restart (planned: leave them out of the kill-on-close job and re-adopt by pid).
+
 ## Sites and PHP pools
 
 A site is `<config>/sites/<name>.toml` with `name`, `root`, optional `domain` (default
