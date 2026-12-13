@@ -223,6 +223,18 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+### Desktop app
+
+The app lives in `crates/app` (Tauri) and `app/` (Svelte). It needs Node 22+ and pnpm;
+on Linux also the WebKitGTK packages listed in the Tauri prerequisites.
+
+```sh
+pnpm --dir app install
+pnpm --dir app tauri dev        # app with hot reload, starts the daemon if needed
+pnpm --dir app dev              # page only, in a browser, against a fake daemon
+pnpm --dir app check && pnpm --dir app test
+```
+
 ## License
 
 Javal Env is free and open source under the [Apache License 2.0](LICENSE). Up to 5 sites

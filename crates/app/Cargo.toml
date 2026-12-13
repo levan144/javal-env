@@ -1,0 +1,38 @@
+[package]
+name = "javal-env-app"
+description = "Javal Env desktop app: a window onto the daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+publish = false
+
+[lib]
+name = "javal_env_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "javal-env-app"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2.6", features = [] }
+
+[dependencies]
+javal-env-core = { workspace = true, features = ["ipc"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tauri = { version = "2.11", features = [] }
+tauri-plugin-dialog = "2.7"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
