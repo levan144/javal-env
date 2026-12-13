@@ -758,6 +758,9 @@ fn rotate(path: &Path) {
 pub async fn reload(spec: &ServiceSpec, paths: &Paths, pid: Option<u32>) -> Result<()> {
     let catalog = catalog()?;
     let (_, t) = lookup(&catalog, &spec.name)?;
+    if let Some(check) = &t.check_args {
+        run_tool(spec, paths, check, "config check").await?;
+    }
     if cfg!(windows)
         && let Some(event) = &t.reload_event
     {
@@ -772,7 +775,16 @@ pub async fn reload(spec: &ServiceSpec, paths: &Paths, pid: Option<u32>) -> Resu
             ))
         });
     }
-    let (Some(args), Some(version_dir)) = (&t.reload_args, &spec.version_dir) else {
+    match &t.reload_args {
+        Some(args) => run_tool(spec, paths, args, "reload").await,
+        None => Ok(()),
+    }
+}
+
+/// Run the service's binary with manifest `args` and wait (15 s at most);
+/// a non-zero exit is an error carrying its stderr.
+async fn run_tool(spec: &ServiceSpec, paths: &Paths, args: &[String], what: &str) -> Result<()> {
+    let Some(version_dir) = &spec.version_dir else {
         return Ok(());
     };
     let state = state_dir(paths, &spec.name);
@@ -787,8 +799,8 @@ pub async fn reload(spec: &ServiceSpec, paths: &Paths, pid: Option<u32>) -> Resu
     crate::process::prepare(&mut cmd);
     let out = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
         .await
-        .map_err(|_| InstallError::Failed(format!("{} reload timed out", spec.name)))?
-        .map_err(|e| InstallError::Failed(format!("running {} reload: {e}", spec.name)))?;
+        .map_err(|_| InstallError::Failed(format!("{} {what} timed out", spec.name)))?
+        .map_err(|e| InstallError::Failed(format!("running {} {what}: {e}", spec.name)))?;
     if out.status.success() {
         Ok(())
     } else {

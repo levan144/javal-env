@@ -46,7 +46,11 @@ async fn status_and_site_warning_without_helper() {
     )
     .await;
     let info: SiteInfo = serde_json::from_value(r.result.expect("added")).expect("info");
-    assert!(info.warnings.is_empty(), ".localhost resolves in browsers");
+    assert!(
+        !info.warnings.iter().any(|w| w.contains("resolve")),
+        ".localhost resolves in browsers: {:?}",
+        info.warnings
+    );
 
     let r = call(&state, method::HOSTS_SYNC, Value::Null).await;
     let st: HostsStatus = serde_json::from_value(r.result.expect("sync")).expect("json");

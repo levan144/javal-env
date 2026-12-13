@@ -479,20 +479,37 @@ async fn service_action(
         if action != method::SERVICES_STOP && !running {
             let paths = state.paths.clone();
             let owned = name.to_owned();
-            let (spec, mut problems) =
-                blocking(move || services::prepare_with_notes(&paths, &owned)).await?;
-            // PHP first, so the first request already finds it. A broken
-            // pool must not keep the web server (and static sites) down.
-            if serves_sites {
-                problems.extend(sync_pools(state, Some(name)).await);
+            let started = async {
+                let (spec, mut problems) =
+                    blocking(move || services::prepare_with_notes(&paths, &owned)).await?;
+                // PHP first, so the first request already finds it. A broken
+                // pool must not keep the web server (and static sites) down.
+                if serves_sites {
+                    problems.extend(sync_pools(state, Some(name)).await);
+                }
+                let targets: Vec<(String, u16)> =
+                    spec.ports.iter().map(|p| (spec.name.clone(), *p)).collect();
+                state
+                    .supervisor
+                    .start(spec)
+                    .await
+                    .map_err(|e| rpc_err(services::map_supervise(e)))?;
+                Ok::<_, RpcError>((targets, problems))
             }
-            let targets: Vec<(String, u16)> =
-                spec.ports.iter().map(|p| (spec.name.clone(), *p)).collect();
-            state
-                .supervisor
-                .start(spec)
-                .await
-                .map_err(|e| rpc_err(services::map_supervise(e)))?;
+            .await;
+            let (targets, problems) = match started {
+                Ok(v) => v,
+                Err(e) => {
+                    // The server is down (a restart stopped it, or it never
+                    // started): pools that only it needed go too.
+                    if serves_sites {
+                        for p in sync_pools(state, None).await {
+                            warn!(problem = %p, "PHP pools after {name} did not start");
+                        }
+                    }
+                    return Err(e);
+                }
+            };
             // Report back once it accepts connections (databases take a
             // moment), so a script can use it right after `jve start`.
             wait_listening(state, &targets, Duration::from_secs(15)).await;
@@ -653,8 +670,11 @@ async fn apply_sites(state: &State) -> Vec<String> {
         }
         reload.push(spec);
     }
-    // PHP first, so the reloaded servers find their pools.
-    problems.extend(sync_pools(state, None).await);
+    // PHP first, so the reloaded servers find their pools. With no server
+    // running, pools started by hand are left alone.
+    if !reload.is_empty() {
+        problems.extend(sync_pools(state, None).await);
+    }
     for spec in reload {
         let pid = match state.supervisor.status(&spec.name).await {
             Status::Running { pid, .. } => Some(pid),

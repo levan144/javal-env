@@ -266,6 +266,13 @@ async fn pools_follow_each_server() {
         serde_json::from_value(r.result.expect("added")).expect("info");
     assert_eq!(info.server, "apache");
     assert_eq!(info.url, "http://shop.test:8080/");
+    assert!(
+        info.warnings
+            .iter()
+            .any(|w| w.contains("jve install apache")),
+        "{:?}",
+        info.warnings
+    );
     assert!(workers(&state).await.is_empty(), "Apache is not running");
     assert!(
         !paths
@@ -292,6 +299,29 @@ async fn pools_follow_each_server() {
     .expect("apache site");
     assert!(conf.contains("balancer://javal_env_php_8_3"), "{conf}");
     assert!(conf.contains("127.0.0.1:8080"), "{conf}");
+
+    // A restart that cannot start Apache again (its newest version has no
+    // httpd) leaves no pool running that only Apache needed.
+    let r = call(&state, method::SITES_REMOVE, json!({"name": "docs"})).await;
+    assert!(r.error.is_none(), "{r:?}");
+    std::fs::create_dir_all(paths.versions_dir().join("apache").join("9.9.9")).expect("mkdir");
+    let r = call(
+        &state,
+        method::SERVICES_RESTART,
+        json!({"service": "apache"}),
+    )
+    .await;
+    assert!(r.error.is_some(), "{r:?}");
+    assert!(workers(&state).await.is_empty());
+    std::fs::remove_dir(paths.versions_dir().join("apache").join("9.9.9")).expect("rmdir");
+    start_fake_server(&state, &paths, "apache", "httpd").await;
+    call(
+        &state,
+        method::SITES_ADD,
+        json!({"name": "docs", "root": www}),
+    )
+    .await;
+    assert_eq!(workers(&state).await.len(), 2);
 
     // Nginx stops: Apache still needs the pool.
     let r = call(&state, method::SERVICES_STOP, json!({"service": "nginx"})).await;

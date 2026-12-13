@@ -103,7 +103,8 @@ A manifest can declare `[[services]]`: `name`, `binary` (found in the highest in
 version), `args` with the placeholders `{version}`, `{state}` (`<data>/services/<name>`) and
 `{logs}`, optional `stop_args` for a graceful stop (run with `binary`, or with
 `stop_binary` from the same version, such as `pg_ctl`), optional `reload_args` (a config
-reload without a restart) and, Windows only, `stop_event` / `reload_event` (named events
+reload without a restart), optional `check_args` (a config test run before every reload; a
+failure keeps the old config running and is reported) and, Windows only, `stop_event` / `reload_event` (named events
 the server waits on, `{pid}` replaced with its process id; `reload_event` is used instead of
 `reload_args` there), `ports` and `config` (a built-in config the daemon writes before
 every start). Arguments are a list and never go through a shell.
@@ -170,7 +171,20 @@ Stop: SIGTERM on Unix; on Windows the event `ap<pid>_shutdown` that console http
 Reload: `httpd -k graceful` on Unix (signals the pid file's process). On Windows `-k`
 only talks to an installed Windows service, which may be someone else's Apache (XAMPP and
 others install `Apache2.4`), so the daemon sets `ap<pid>_restart` instead
-(`reload_event`). Windows Apache has no CI run yet.
+(`reload_event`). That event does not test the config, so `httpd -t` (`check_args`) runs
+first. Windows Apache has no CI run yet.
+
+PHP goes through `mod_proxy_fcgi` to a `balancer://` over the pool's php-cgi ports
+(`retry=0`, so a restarted worker is used again at once). Through a balancer,
+mod_proxy_fcgi passes `SCRIPT_FILENAME` with extra leading slashes, an empty `SCRIPT_NAME`
+and the file path as `PATH_INFO`; php-fpm repairs that, php-cgi does not. Each Apache site
+therefore sets the CGI variables itself with `ProxyFCGISetEnvIf` (`ProxyFCGIBackendType
+GENERIC`): `SCRIPT_FILENAME` as a plain path (keeping a Windows drive letter),
+`SCRIPT_NAME` from the path under the site root, `PATH_INFO` from the URL after `.php`.
+That matches what Nginx sends, so front controllers (`.htaccess` rewrites to `index.php`)
+and `/index.php/route` URLs behave the same on both servers. Sites read `.htaccess`
+(`AllowOverride All`); `mod_rewrite`, `mod_access_compat`, `mod_authz_host`, `mod_env` and
+`mod_headers` are loaded for it.
 
 ## PostgreSQL
 
@@ -212,7 +226,8 @@ A site is `<config>/sites/<name>.toml` with `name`, `root`, optional `domain` (d
 `<name>.test`, must end in `.test` or `.localhost`), optional `php` (a version request
 such as `8.3`) and optional `server` (`nginx`, the default, or `apache`). Each site has
 exactly one web server; its URLs carry the port when it is not 80/443
-(`http://shop.test:8080/`), and `sites.list` reports `server`. The files are the source of truth. Names, domains and roots are validated
+(`http://shop.test:8080/`), and `sites.list` reports `server`. A site whose server module is
+off or not installed gets a warning saying so. The files are the source of truth. Names, domains and roots are validated
 strictly because they end up inside web server config (no quotes, `$`, braces or `;`).
 
 On every web server start, and after `sites.add` / `sites.remove` while it runs, the daemon
@@ -233,7 +248,8 @@ which is never overwritten and loads last via `PHP_INI_SCAN_DIR`.
 
 Pools run only while the PHP module is on and a web server that has one of the pool's sites
 runs: they start before that server and stop when the last such server stops (a restart
-keeps them), or when PHP or that server's module is turned off. Both servers share a pool. Before starting Nginx the
+keeps them unless the server fails to come back), or when PHP or that server's module is
+turned off. Site changes with no server running leave pools started by hand alone. Both servers share a pool. Before starting Nginx the
 daemon waits until the pool ports listen (a bounded check of at most 5 s during start, not
 background polling). A pool starts all or nothing; a pool that cannot start is reported as a
 warning (on the `services.start` result or the `sites.*` result) and never keeps Nginx or

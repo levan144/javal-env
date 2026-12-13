@@ -188,6 +188,9 @@ fn info(site: &Site, installed: &[String], paths: &Paths, n: u16) -> SiteInfo {
             "PHP {php} is not installed, so .php files answer 503; try `jve install php {php}`"
         ));
     }
+    if let Some(w) = server_missing(paths, site.server()) {
+        warnings.push(w);
+    }
     SiteInfo {
         name: site.name.clone(),
         server: site.server().to_owned(),
@@ -199,6 +202,28 @@ fn info(site: &Site, installed: &[String], paths: &Paths, n: u16) -> SiteInfo {
         php_version: pool.as_ref().map(|p| p.version.clone()),
         pool: pool.map(|p| p.name),
         warnings,
+    }
+}
+
+/// Why `server` cannot serve sites yet (module off or not installed), if so.
+/// Nginx is on by default, so this mostly speaks about Apache.
+fn server_missing(paths: &Paths, server: &str) -> Option<String> {
+    let enabled = javal_env_core::config::Config::load(&paths.config_file())
+        .map(|c| c.enabled_modules())
+        .ok()?;
+    if !enabled
+        .iter()
+        .any(|m| m == &format!("ge.javal.env.{server}"))
+    {
+        return Some(format!(
+            "the {server} module is off, so this site is not served; try `jve enable {server}`"
+        ));
+    }
+    match installed_versions(&paths.versions_dir(), server) {
+        Ok(v) if v.is_empty() => Some(format!(
+            "{server} is not installed, so this site is not served; try `jve install {server}`"
+        )),
+        _ => None,
     }
 }
 

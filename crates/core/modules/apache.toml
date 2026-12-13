@@ -17,6 +17,8 @@ stop_event = "ap{pid}_shutdown"
 # that console httpd waits on is used instead.
 reload_args = ["-d", "{version}", "-f", "{state}/conf/httpd.conf", "-k", "graceful"]
 reload_event = "ap{pid}_restart"
+# The event does not test the config first; a bad file would stop Apache.
+check_args = ["-d", "{version}", "-f", "{state}/conf/httpd.conf", "-t"]
 # 8080/8443 so it runs next to Nginx; keep them equal to site::server_ports.
 ports = [8080, 8443]
 config = "apache"

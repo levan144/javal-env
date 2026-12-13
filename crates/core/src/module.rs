@@ -21,6 +21,7 @@
 //! reload_args = ["-p", "{state}/", "-s", "reload"] # optional config reload
 //! stop_event = "MySQLShutdown{pid}"   # Windows: named event that asks for a clean stop
 //! reload_event = "ap{pid}_restart"    # Windows: named event that reloads (instead of reload_args)
+//! check_args = ["-t"]                 # optional config test run before a reload
 //! ports = [80, 443]            # checked before start
 //! config = "nginx"             # built-in config the daemon renders first
 //! ```
@@ -148,6 +149,10 @@ pub struct ServiceTemplate {
     /// Run `binary` with these arguments to reload config without a restart.
     #[serde(default)]
     pub reload_args: Option<Vec<String>>,
+    /// Run `binary` with these arguments to test the config before a
+    /// reload; a failure keeps the old config running.
+    #[serde(default)]
+    pub check_args: Option<Vec<String>>,
     /// Windows only: name of an event that reloads the config; `{pid}` is
     /// replaced with the process id. Used instead of `reload_args` there.
     #[serde(default)]
@@ -270,7 +275,8 @@ impl Manifest {
                 .args
                 .iter()
                 .chain(s.stop_args.iter().flatten())
-                .chain(s.reload_args.iter().flatten());
+                .chain(s.reload_args.iter().flatten())
+                .chain(s.check_args.iter().flatten());
             for a in all_args {
                 if !check_placeholders(a) {
                     return Err(bad(format!(
