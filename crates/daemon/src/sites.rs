@@ -1,0 +1,524 @@
+//! Sites and the PHP pools that serve them.
+//!
+//! Site files under `<config>/sites/` are the source of truth. From them the
+//! daemon writes one Nginx `server` block per site and runs one php-cgi pool
+//! per PHP minor version that some site uses. A pool is N plain php-cgi
+//! processes (`php-8.3-w1` ... in the supervisor), each on its own port, with
+//! Nginx balancing between them. Windows has no PHP-FPM and php-cgi cannot
+//! fork workers there, so this is the same shape on every platform.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use javal_env_core::config::Config;
+use javal_env_core::paths::Paths;
+use javal_env_core::resolve::find_executable;
+use javal_env_core::rpc::{SiteAddParams, SiteInfo};
+use javal_env_core::site::{
+    self, Site, SiteError, nginx_server, nginx_upstream, pool_name, pool_port,
+};
+use javal_env_core::version::{Version, VersionRequest, best_match, installed_versions};
+
+use crate::installer::InstallError;
+use crate::modules;
+use crate::services::{log_path, state_dir};
+use crate::supervisor::ServiceSpec;
+
+type Result<T> = std::result::Result<T, InstallError>;
+
+/// Prefix of every PHP pool service name.
+pub const POOL_PREFIX: &str = "php-";
+
+/// Files in Nginx's `sites/` folder that the daemon owns. Anything else
+/// there is the user's and is left alone.
+const SITE_FILE_PREFIX: &str = "site-";
+const UPSTREAMS_FILE: &str = "_php-upstreams.conf";
+
+/// Extensions switched on when the PHP build ships them.
+const WANTED_EXTENSIONS: &[&str] = &[
+    "curl",
+    "exif",
+    "fileinfo",
+    "gd",
+    "intl",
+    "mbstring",
+    "mysqli",
+    "openssl",
+    "pdo_mysql",
+    "pdo_pgsql",
+    "pdo_sqlite",
+    "pgsql",
+    "sodium",
+    "sqlite3",
+    "zip",
+];
+
+fn site_err(e: SiteError) -> InstallError {
+    match e {
+        SiteError::Invalid(m) => InstallError::Invalid(m),
+        other => InstallError::Failed(other.to_string()),
+    }
+}
+
+fn load_sites(paths: &Paths) -> Result<Vec<Site>> {
+    site::load_all(&site::sites_dir(paths)).map_err(site_err)
+}
+
+fn installed_php(paths: &Paths) -> Result<Vec<String>> {
+    installed_versions(&paths.versions_dir(), "php")
+        .map_err(|e| InstallError::Failed(format!("reading installed PHP versions: {e}")))
+}
+
+/// A php-cgi pool: one PHP minor version, its newest installed patch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pool {
+    /// `php-8.3`
+    pub name: String,
+    /// Exact version that runs, e.g. `8.3.14`.
+    pub version: String,
+    pub version_dir: PathBuf,
+    pub ports: Vec<u16>,
+}
+
+impl Pool {
+    /// Supervisor name of worker `i` (0-based).
+    pub fn worker(&self, i: usize) -> String {
+        worker_name(&self.name, i)
+    }
+
+    pub fn workers(&self) -> Vec<String> {
+        (0..self.ports.len()).map(|i| self.worker(i)).collect()
+    }
+}
+
+pub fn worker_name(pool: &str, i: usize) -> String {
+    format!("{pool}-w{}", i + 1)
+}
+
+/// The pool a supervisor name belongs to (`php-8.3-w2` gives `php-8.3`).
+pub fn pool_of_worker(name: &str) -> Option<&str> {
+    let (pool, n) = name.rsplit_once("-w")?;
+    (pool.starts_with(POOL_PREFIX) && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(pool)
+}
+
+/// Pool for an installed PHP version: the newest patch of its minor.
+fn pool_for(paths: &Paths, v: &Version, installed: &[String], workers: u16) -> Option<Pool> {
+    let name = pool_name(v);
+    let minor = Version::parse(name.strip_prefix(POOL_PREFIX)?)?;
+    let newest = best_match(
+        &VersionRequest::Prefix(minor),
+        installed.iter().map(String::as_str),
+    )?;
+    let version = installed
+        .iter()
+        .find(|s| Version::parse(s).as_ref() == Some(&newest))?
+        .clone();
+    let ports = (0..workers)
+        .map(|w| pool_port(&newest, w))
+        .collect::<Option<Vec<u16>>>()?;
+    Some(Pool {
+        name,
+        version_dir: paths.versions_dir().join("php").join(&version),
+        version,
+        ports,
+    })
+}
+
+fn workers(paths: &Paths) -> Result<u16> {
+    Config::load(&paths.config_file())
+        .map(|c| c.php_workers())
+        .map_err(|e| InstallError::Invalid(e.to_string()))
+}
+
+/// The pool that would serve `site`, if its PHP version is installed.
+fn site_pool(paths: &Paths, site: &Site, installed: &[String], n: u16) -> Option<Pool> {
+    let request = site.php_request()?;
+    let v = best_match(&request, installed.iter().map(String::as_str))?;
+    pool_for(paths, &v, installed, n)
+}
+
+/// Pools that the current sites need, sorted by name.
+pub fn needed_pools(paths: &Paths) -> Result<Vec<Pool>> {
+    let installed = installed_php(paths)?;
+    let n = workers(paths)?;
+    let mut pools: Vec<Pool> = load_sites(paths)?
+        .iter()
+        .filter_map(|s| site_pool(paths, s, &installed, n))
+        .collect();
+    pools.sort_by(|a, b| a.name.cmp(&b.name));
+    pools.dedup_by(|a, b| a.name == b.name);
+    Ok(pools)
+}
+
+/// Pool by service name (`php-8.3`), whether or not a site needs it.
+pub fn pool_by_name(paths: &Paths, name: &str) -> Result<Pool> {
+    let not_found = || InstallError::NotFound(format!("unknown service `{name}`"));
+    let minor = name
+        .strip_prefix(POOL_PREFIX)
+        .and_then(Version::parse)
+        .filter(|v| v.parts().len() == 2)
+        .ok_or_else(not_found)?;
+    let installed = installed_php(paths)?;
+    pool_for(paths, &minor, &installed, workers(paths)?).ok_or_else(|| {
+        InstallError::NotFound(format!(
+            "PHP {} is not installed; try `jve install php {}`",
+            minor, minor
+        ))
+    })
+}
+
+fn info(site: &Site, installed: &[String], paths: &Paths, n: u16) -> SiteInfo {
+    let mut warnings = Vec::new();
+    if !site.root.is_dir() {
+        warnings.push(format!("folder {} does not exist", site.root.display()));
+    }
+    let pool = site_pool(paths, site, installed, n);
+    if let (Some(php), None) = (&site.php, &pool) {
+        warnings.push(format!(
+            "PHP {php} is not installed, so .php files answer 503; try `jve install php {php}`"
+        ));
+    }
+    let domain = site.domain();
+    SiteInfo {
+        name: site.name.clone(),
+        url: format!("http://{domain}/"),
+        domain,
+        root: site.root.display().to_string(),
+        php: site.php.clone(),
+        php_version: pool.as_ref().map(|p| p.version.clone()),
+        pool: pool.map(|p| p.name),
+        warnings,
+    }
+}
+
+pub fn list(paths: &Paths) -> Result<Vec<SiteInfo>> {
+    let installed = installed_php(paths)?;
+    let n = workers(paths)?;
+    Ok(load_sites(paths)?
+        .iter()
+        .map(|s| info(s, &installed, paths, n))
+        .collect())
+}
+
+/// Validate and save a site (adding or replacing it).
+pub fn add(paths: &Paths, p: SiteAddParams) -> Result<SiteInfo> {
+    let php = p.php.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let site = Site {
+        name: p.name.trim().to_owned(),
+        domain: p
+            .domain
+            .map(|d| d.trim().to_ascii_lowercase())
+            .filter(|d| !d.is_empty()),
+        root: PathBuf::from(p.root.trim()),
+        php,
+    };
+    site.validate().map_err(site_err)?;
+    if !site.root.is_dir() {
+        return Err(InstallError::Invalid(format!(
+            "folder {} does not exist",
+            site.root.display()
+        )));
+    }
+    let existing = load_sites(paths)?;
+    let domain = site.domain();
+    if let Some(other) = existing
+        .iter()
+        .find(|s| s.name != site.name && s.domain() == domain)
+    {
+        return Err(InstallError::Invalid(format!(
+            "site `{}` already uses {domain}",
+            other.name
+        )));
+    }
+    let installed = installed_php(paths)?;
+    let n = workers(paths)?;
+    if let Some(php) = &site.php {
+        modules::require_enabled(paths, "php")?;
+        if site_pool(paths, &site, &installed, n).is_none() {
+            return Err(InstallError::NotFound(format!(
+                "PHP {php} is not installed; try `jve install php {php}`"
+            )));
+        }
+    }
+    site::save(&site::sites_dir(paths), &site).map_err(site_err)?;
+    Ok(info(&site, &installed, paths, n))
+}
+
+pub fn remove(paths: &Paths, name: &str) -> Result<()> {
+    if site::remove(&site::sites_dir(paths), name).map_err(site_err)? {
+        Ok(())
+    } else {
+        Err(InstallError::NotFound(format!("no site named `{name}`")))
+    }
+}
+
+/// Write the Nginx files for every site into `<nginx state>/sites/`,
+/// replacing the ones written before.
+pub fn render_nginx(paths: &Paths, nginx_state: &Path, nginx_version: &Path) -> Result<()> {
+    let dir = nginx_state.join("sites");
+    let io = |what: &Path| {
+        let what = what.display().to_string();
+        move |e: std::io::Error| InstallError::Failed(format!("{what}: {e}"))
+    };
+    fs::create_dir_all(&dir).map_err(io(&dir))?;
+    for entry in fs::read_dir(&dir).map_err(io(&dir))? {
+        let path = entry.map_err(io(&dir))?.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name == UPSTREAMS_FILE || (name.starts_with(SITE_FILE_PREFIX) && name.ends_with(".conf"))
+        {
+            fs::remove_file(&path).map_err(io(&path))?;
+        }
+    }
+    let installed = installed_php(paths)?;
+    let n = workers(paths)?;
+    let sites = load_sites(paths)?;
+    let fastcgi_params = nginx_version
+        .join("conf")
+        .join("fastcgi_params")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let mut upstreams = String::from("# Written by Javal Env; edits are lost.\n");
+    let mut seen = Vec::new();
+    for s in &sites {
+        let pool = site_pool(paths, s, &installed, n);
+        if let Some(p) = &pool
+            && !seen.contains(&p.name)
+        {
+            upstreams.push_str(&nginx_upstream(&p.name, &p.ports));
+            seen.push(p.name.clone());
+        }
+        let text = nginx_server(s, pool.as_ref().map(|p| p.name.as_str()), &fastcgi_params);
+        let path = dir.join(format!("{SITE_FILE_PREFIX}{}.conf", s.name));
+        fs::write(&path, text).map_err(io(&path))?;
+    }
+    let path = dir.join(UPSTREAMS_FILE);
+    fs::write(&path, upstreams).map_err(io(&path))
+}
+
+/// Specs for every worker of `pool`. Writes the pool's managed `php.ini`
+/// (every start) and creates `conf.d/custom.ini` for the user's own
+/// settings once; files in `conf.d` load after `php.ini`, so they win.
+pub fn pool_specs(paths: &Paths, pool: &Pool) -> Result<Vec<ServiceSpec>> {
+    let program = find_executable(&pool.version_dir, "php-cgi").ok_or_else(|| {
+        InstallError::NotFound(format!("PHP {} has no php-cgi executable", pool.version))
+    })?;
+    let state = state_dir(paths, &pool.name);
+    let conf_d = state.join("conf.d");
+    for dir in [&conf_d, &paths.logs_dir()] {
+        fs::create_dir_all(dir)
+            .map_err(|e| InstallError::Failed(format!("creating {}: {e}", dir.display())))?;
+    }
+    let ini = state.join("php.ini");
+    fs::write(&ini, managed_ini(pool))
+        .map_err(|e| InstallError::Failed(format!("writing {}: {e}", ini.display())))?;
+    let custom = conf_d.join("custom.ini");
+    if !custom.exists() {
+        fs::write(
+            &custom,
+            "; Your PHP settings for this version. Javal Env never overwrites this file.\n\
+             ; Example: memory_limit = 1G\n",
+        )
+        .map_err(|e| InstallError::Failed(format!("writing {}: {e}", custom.display())))?;
+    }
+    let ini_arg = ini.to_string_lossy().into_owned();
+    Ok(pool
+        .ports
+        .iter()
+        .enumerate()
+        .map(|(i, port)| ServiceSpec {
+            name: pool.worker(i),
+            program: program.clone(),
+            args: vec![
+                "-b".into(),
+                format!("127.0.0.1:{port}"),
+                "-c".into(),
+                ini_arg.clone(),
+            ],
+            env: vec![
+                // Never exit after N requests; the supervisor would count
+                // that as a crash.
+                ("PHP_FCGI_MAX_REQUESTS".into(), "0".into()),
+                // One process per port; the pool is the processes.
+                ("PHP_FCGI_CHILDREN".into(), "0".into()),
+                (
+                    "PHP_INI_SCAN_DIR".into(),
+                    conf_d.to_string_lossy().into_owned(),
+                ),
+            ],
+            cwd: state.clone(),
+            stop: None,
+            ports: vec![*port],
+            log: log_path(paths, &pool.name),
+            version_dir: Some(pool.version_dir.clone()),
+        })
+        .collect())
+}
+
+fn managed_ini(pool: &Pool) -> String {
+    let mut s = format!(
+        "; Written by Javal Env for PHP {} on every start; edits are lost.\n\
+         ; Put your own settings in conf.d/custom.ini next to this file.\n\
+         memory_limit = 512M\n\
+         upload_max_filesize = 128M\n\
+         post_max_size = 128M\n\
+         max_execution_time = 120\n\
+         display_errors = On\n\
+         display_startup_errors = On\n\
+         error_reporting = E_ALL\n\
+         log_errors = On\n\
+         cgi.fix_pathinfo = 1\n",
+        pool.version
+    );
+    let ext = pool.version_dir.join("ext");
+    if ext.is_dir() {
+        s.push_str(&format!(
+            "extension_dir = \"{}\"\n",
+            ext.to_string_lossy().replace('\\', "/")
+        ));
+        for name in WANTED_EXTENSIONS {
+            let file = if cfg!(windows) {
+                format!("php_{name}.dll")
+            } else {
+                format!("{name}.so")
+            };
+            if ext.join(file).is_file() {
+                s.push_str(&format!("extension = {name}\n"));
+            }
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn install_php(paths: &Paths, version: &str, exts: &[&str]) {
+        let dir = paths.versions_dir().join("php").join(version);
+        fs::create_dir_all(dir.join("ext")).expect("mkdir");
+        fs::write(
+            dir.join(format!("php-cgi{}", std::env::consts::EXE_SUFFIX)),
+            b"",
+        )
+        .expect("exe");
+        for e in exts {
+            let file = if cfg!(windows) {
+                format!("php_{e}.dll")
+            } else {
+                format!("{e}.so")
+            };
+            fs::write(dir.join("ext").join(file), b"").expect("ext");
+        }
+    }
+
+    fn params(name: &str, root: &Path, php: Option<&str>) -> SiteAddParams {
+        SiteAddParams {
+            name: name.into(),
+            root: root.display().to_string(),
+            domain: None,
+            php: php.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn worker_names() {
+        assert_eq!(worker_name("php-8.3", 0), "php-8.3-w1");
+        assert_eq!(pool_of_worker("php-8.3-w12"), Some("php-8.3"));
+        assert_eq!(pool_of_worker("php-8.3"), None);
+        assert_eq!(pool_of_worker("nginx-w1"), None);
+    }
+
+    #[test]
+    fn add_list_render_remove() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let paths = Paths::under(tmp.path().join("home"));
+        let root = tmp.path().join("www");
+        fs::create_dir_all(&root).expect("root");
+
+        // PHP not installed yet.
+        assert!(matches!(
+            add(&paths, params("shop", &root, Some("8.3"))),
+            Err(InstallError::NotFound(_))
+        ));
+        // Missing folder.
+        assert!(matches!(
+            add(&paths, params("x", &tmp.path().join("nope"), None)),
+            Err(InstallError::Invalid(_))
+        ));
+
+        install_php(&paths, "8.3.9", &[]);
+        install_php(&paths, "8.3.14", &["mbstring", "openssl"]);
+        let info = add(&paths, params("shop", &root, Some("8.3"))).expect("add");
+        assert_eq!(info.php_version.as_deref(), Some("8.3.14"));
+        assert_eq!(info.pool.as_deref(), Some("php-8.3"));
+        assert_eq!(info.url, "http://shop.test/");
+        add(&paths, params("docs", &root, None)).expect("static site");
+
+        // Same domain twice is refused.
+        let mut dup = params("other", &root, None);
+        dup.domain = Some("shop.test".into());
+        assert!(matches!(add(&paths, dup), Err(InstallError::Invalid(_))));
+
+        let names: Vec<_> = list(&paths)
+            .expect("list")
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(names, ["docs", "shop"]);
+
+        let pools = needed_pools(&paths).expect("pools");
+        assert_eq!(pools.len(), 1);
+        assert_eq!(pools[0].ports, vec![20830, 20831, 20832, 20833]);
+
+        // Render, with a user file that must survive.
+        let state = tmp.path().join("nginx-state");
+        fs::create_dir_all(state.join("sites")).expect("mkdir");
+        fs::write(state.join("sites/mine.conf"), "# mine").expect("user file");
+        render_nginx(&paths, &state, Path::new("/opt/nginx")).expect("render");
+        let shop = fs::read_to_string(state.join("sites/site-shop.conf")).expect("shop");
+        assert!(shop.contains("fastcgi_pass javal_env_php_8_3;"));
+        let up = fs::read_to_string(state.join("sites").join(UPSTREAMS_FILE)).expect("up");
+        assert!(up.contains("server 127.0.0.1:20833"));
+
+        remove(&paths, "shop").expect("remove");
+        assert!(matches!(
+            remove(&paths, "shop"),
+            Err(InstallError::NotFound(_))
+        ));
+        render_nginx(&paths, &state, Path::new("/opt/nginx")).expect("render");
+        assert!(!state.join("sites/site-shop.conf").exists());
+        assert!(state.join("sites/site-docs.conf").exists());
+        assert!(state.join("sites/mine.conf").exists());
+        assert!(needed_pools(&paths).expect("pools").is_empty());
+    }
+
+    #[test]
+    fn pool_specs_and_ini() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let paths = Paths::under(tmp.path());
+        install_php(&paths, "8.2.20", &["mbstring"]);
+        fs::create_dir_all(paths.config_dir()).expect("config dir");
+        fs::write(paths.config_file(), "[php]\nworkers = 2\n").expect("config");
+        let pool = pool_by_name(&paths, "php-8.2").expect("pool");
+        assert!(matches!(
+            pool_by_name(&paths, "php-8.3"),
+            Err(InstallError::NotFound(_))
+        ));
+        assert!(pool_by_name(&paths, "php-8").is_err());
+        let specs = pool_specs(&paths, &pool).expect("specs");
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[1].name, "php-8.2-w2");
+        assert!(specs[1].args.contains(&"127.0.0.1:20821".to_owned()));
+        let ini = fs::read_to_string(state_dir(&paths, "php-8.2").join("php.ini")).expect("ini");
+        assert!(ini.contains("extension = mbstring"));
+        assert!(!ini.contains("extension = openssl"));
+        let custom = state_dir(&paths, "php-8.2").join("conf.d/custom.ini");
+        fs::write(&custom, "memory_limit = 1G\n").expect("edit");
+        pool_specs(&paths, &pool).expect("again");
+        assert_eq!(
+            fs::read_to_string(&custom).expect("custom"),
+            "memory_limit = 1G\n"
+        );
+    }
+}

@@ -18,6 +18,7 @@
 //! binary = "nginx"             # resolved inside the selected version
 //! args = ["-p", "{state}/", "-c", "{state}/conf/nginx.conf"]
 //! stop_args = ["-p", "{state}/", "-s", "quit"]   # optional graceful stop
+//! reload_args = ["-p", "{state}/", "-s", "reload"] # optional config reload
 //! ports = [80, 443]            # checked before start
 //! config = "nginx"             # built-in config the daemon renders first
 //! ```
@@ -130,6 +131,9 @@ pub struct ServiceTemplate {
     /// missing, or when it does not stop in time, the process is ended.
     #[serde(default)]
     pub stop_args: Option<Vec<String>>,
+    /// Run `binary` with these arguments to reload config without a restart.
+    #[serde(default)]
+    pub reload_args: Option<Vec<String>>,
     #[serde(default)]
     pub ports: Vec<u16>,
     /// Name of a built-in config the daemon writes before each start.
@@ -199,13 +203,23 @@ impl Manifest {
             if !is_valid_name(&s.name) || s.name.contains('.') {
                 return Err(bad(format!("invalid service name `{}`", s.name)));
             }
+            if s.name.starts_with("php-") {
+                return Err(bad(format!(
+                    "service name `{}` is reserved for PHP pools",
+                    s.name
+                )));
+            }
             if !names.insert(s.name.clone()) {
                 return Err(bad(format!("service `{}` is listed twice", s.name)));
             }
             if !is_valid_name(&s.binary) || s.binary.contains('.') {
                 return Err(bad(format!("invalid service binary `{}`", s.binary)));
             }
-            let all_args = s.args.iter().chain(s.stop_args.iter().flatten());
+            let all_args = s
+                .args
+                .iter()
+                .chain(s.stop_args.iter().flatten())
+                .chain(s.reload_args.iter().flatten());
             for a in all_args {
                 if !check_placeholders(a) {
                     return Err(bad(format!(

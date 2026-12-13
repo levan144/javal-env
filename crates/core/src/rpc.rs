@@ -44,6 +44,13 @@ pub mod method {
     /// Last lines of a service log. Params: [`super::LogsParams`].
     /// Result: [`super::LogsResult`].
     pub const SERVICES_LOGS: &str = "services.logs";
+    /// All sites with their resolved PHP version. Returns [`super::SitesResult`].
+    pub const SITES_LIST: &str = "sites.list";
+    /// Add or replace a site ([`super::SiteAddParams`]); reloads the web server
+    /// when it runs. Returns [`super::SiteInfo`].
+    pub const SITES_ADD: &str = "sites.add";
+    /// Remove a site ([`super::SiteParams`]); reloads the web server when it runs.
+    pub const SITES_REMOVE: &str = "sites.remove";
 }
 
 /// Standard and application error codes.
@@ -299,6 +306,49 @@ pub struct LogsParams {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogsResult {
     pub lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteInfo {
+    pub name: String,
+    pub domain: String,
+    pub root: String,
+    /// PHP version request as stored (`8.3`), if the site uses PHP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub php: Option<String>,
+    /// Installed PHP version it resolves to, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub php_version: Option<String>,
+    /// PHP pool service (`php-8.3`) that serves it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+    pub url: String,
+    /// Problems that keep the site from working (missing root, PHP not installed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SitesResult {
+    pub sites: Vec<SiteInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteAddParams {
+    pub name: String,
+    /// Absolute folder to serve.
+    pub root: String,
+    /// Defaults to `<name>.test`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    /// PHP version request; none serves static files only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub php: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteParams {
+    pub name: String,
 }
 
 #[cfg(test)]

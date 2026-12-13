@@ -16,7 +16,8 @@ use javal_env_core::resolve::resolve_binary;
 use javal_env_core::rpc::{
     AvailableResult, InstallParams, InstallResult, InstalledResult, LogsParams, LogsResult,
     ModuleInfo, ModuleParams, ModulesResult, RemoveParams, ServiceInfo, ServiceParams,
-    ServicesResult, StatusResult, ToolFilter, method,
+    ServicesResult, SiteAddParams, SiteInfo, SiteParams, SitesResult, StatusResult, ToolFilter,
+    method,
 };
 use serde_json::Value;
 
@@ -102,11 +103,38 @@ enum Cmd {
         #[arg(long, short = 'n', default_value_t = 50)]
         lines: usize,
     },
+    /// List sites.
+    Sites,
+    /// Add or remove a site.
+    Site {
+        #[command(subcommand)]
+        action: SiteCmd,
+    },
     /// Tools for people who publish a registry.
     Registry {
         #[command(subcommand)]
         action: RegistryCmd,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum SiteCmd {
+    /// Serve a folder as `<name>.test` (adding again replaces the site).
+    Add {
+        /// Site name: a-z, 0-9 and `-`.
+        name: String,
+        /// Folder to serve; the current folder if omitted.
+        path: Option<PathBuf>,
+        /// PHP version for this site (`8.3`, `latest`); static files only if omitted.
+        #[arg(long)]
+        php: Option<String>,
+        /// Host name ending in .test or .localhost; `<name>.test` if omitted.
+        #[arg(long)]
+        domain: Option<String>,
+    },
+    /// Remove a site (its files are not touched).
+    #[command(alias = "rm")]
+    Remove { name: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -386,10 +414,84 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Sites => {
+            let mut c = client(&endpoint).await?;
+            let r: SitesResult = c.call_as(method::SITES_LIST, Value::Null).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&r)?);
+            } else if r.sites.is_empty() {
+                println!("no sites yet; try `jve site add <name> [folder] --php 8.3`");
+            } else {
+                for s in &r.sites {
+                    print_site(s);
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Site {
+            action:
+                SiteCmd::Add {
+                    name,
+                    path,
+                    php,
+                    domain,
+                },
+        } => {
+            let folder = match path {
+                Some(p) => p,
+                None => std::env::current_dir()?,
+            };
+            // The daemon may run with another working folder.
+            let folder = std::path::absolute(&folder)?;
+            let mut c = client(&endpoint).await?;
+            let s: SiteInfo = c
+                .call_as(
+                    method::SITES_ADD,
+                    serde_json::to_value(SiteAddParams {
+                        name,
+                        root: folder.display().to_string(),
+                        domain,
+                        php,
+                    })?,
+                )
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&s)?);
+            } else {
+                print_site(&s);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Site {
+            action: SiteCmd::Remove { name },
+        } => {
+            let mut c = client(&endpoint).await?;
+            c.call(
+                method::SITES_REMOVE,
+                serde_json::to_value(SiteParams { name: name.clone() })?,
+            )
+            .await?;
+            if !cli.json {
+                println!("removed site {name}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::Registry { action } => {
             registry(action)?;
             Ok(ExitCode::SUCCESS)
         }
+    }
+}
+
+fn print_site(s: &SiteInfo) {
+    let php = match (&s.php_version, &s.php) {
+        (Some(v), _) => format!("php {v}"),
+        (None, Some(r)) => format!("php {r}?"),
+        (None, None) => "static".to_owned(),
+    };
+    println!("{:<16} {:<32} {:<12} {}", s.name, s.url, php, s.root);
+    for w in &s.warnings {
+        println!("  warning: {w}");
     }
 }
 
@@ -640,6 +742,30 @@ mod tests {
         assert!(matches!(c.command, Cmd::Logs { lines: 20, .. }));
         let c = Cli::try_parse_from(["jve", "restart", "nginx"]).expect("restart");
         assert!(matches!(c.command, Cmd::Restart { service } if service == "nginx"));
+    }
+
+    #[test]
+    fn site_commands_parse() {
+        let c = Cli::try_parse_from(["jve", "site", "add", "shop", "C:/www/shop", "--php", "8.3"])
+            .expect("add");
+        assert!(matches!(
+            c.command,
+            Cmd::Site { action: SiteCmd::Add { name, php: Some(p), path: Some(_), domain: None } }
+                if name == "shop" && p == "8.3"
+        ));
+        let c = Cli::try_parse_from(["jve", "site", "rm", "shop"]).expect("rm");
+        assert!(matches!(
+            c.command,
+            Cmd::Site {
+                action: SiteCmd::Remove { .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["jve", "sites"])
+                .expect("sites")
+                .command,
+            Cmd::Sites
+        ));
     }
 
     #[test]
