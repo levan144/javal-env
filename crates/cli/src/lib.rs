@@ -918,6 +918,9 @@ async fn plugin_cmd(
             if json {
                 println!("{}", serde_json::to_string(&p)?);
             } else {
+                for w in &p.warnings {
+                    eprintln!("warning: {w}");
+                }
                 println!(
                     "installed {} {}; it is {}",
                     p.name,
@@ -971,7 +974,16 @@ async fn plugin_cmd(
             if !json && !s.restarted.is_empty() {
                 println!("restarted {}", s.restarted.join(", "));
             }
-            Ok(ExitCode::SUCCESS)
+            if !json {
+                for p in &s.problems {
+                    eprintln!("warning: {p}");
+                }
+            }
+            Ok(if s.problems.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
         }
     }
 }

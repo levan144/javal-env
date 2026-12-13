@@ -45,7 +45,7 @@ are split out once their boundaries are stable.
   `services.stop`, `services.restart`, `services.logs`, `db.credentials`, `db.set_password`, `db.create`, `sites.list`,
   `sites.add`, `sites.remove`, `tls.status`, `tls.trust`, `tls.untrust`, `hosts.status`, `hosts.sync`,
   `helper.install`, `helper.uninstall`, `events.subscribe`, `events.unsubscribe`,
-  `metrics.history`, `plugins.list`, `plugins.install_local`, `plugins.remove`,
+  `metrics.history`, `plugins.list`, `plugins.inspect_local`, `plugins.install_local`, `plugins.remove`,
   `modules.settings`, `modules.set_settings`.
 - Error codes beyond JSON-RPC's own: `-32001` registry, `-32002` not found, `-32003`
   install failed, `-32004` module is off, `-32005` port in use.
@@ -152,7 +152,7 @@ daemon reads the manifest, renders the templates and runs the program from the p
 tool exactly as it does for built-in modules (code plugins are Phase 6, as WASM).
 
 Package layout: `plugin.toml`, optional `README.md`, `LICENSE`, `icon.svg`, and
-`templates/...`. Nothing else (hidden top-level entries such as `.git` are skipped),
+`templates/...`. Nothing else (hidden entries such as `.git` or `.DS_Store` are skipped),
 no links, at most 200 files, 1 MiB per file and 4 MiB in all, names of letters, digits,
 `.`, `_` and `-`, four levels deep at most.
 
@@ -166,8 +166,10 @@ Plugin fields on top of the module format:
   Values chosen by the user are kept in `config.toml` under
   `[module_settings."<id>"]`.
 - `{settings.<key>}` in any string under `[[services]]`. It is filled when the manifest is
-  loaded, as values in the parsed TOML (never by editing the text), so
-  `ports = ["{settings.port}"]` becomes a number. An unknown key is an error.
+  loaded, as values in the parsed TOML (never by editing the text): as text everywhere,
+  and as a number inside `ports`, so `ports = ["{settings.port}"]` reads as a port. An
+  unknown key is an error, and a service that names a `port` setting must list it in
+  `ports` (so it is checked before start and shown before install).
 - `[[services.files]]` `template` (path in the package) and `dest` (`{state}/...`): written
   before every start with settings and path placeholders filled in.
 - `[[services.init]]` `binary`, `args`, `creates` (`{state}/...`) and `timeout_secs`
@@ -177,7 +179,10 @@ Plugin fields on top of the module format:
 
 Rules only plugins follow (built-in manifests are reviewed with the code): ids under
 `ge.javal.env.` are reserved; no built-in `config`; ports 1024 and up; no argument that
-listens on every interface (`0.0.0.0`, `[::]`, `::`). Every module still has its own
+listens on every interface (`0.0.0.0`, `[::]`, `::`, `*`, or a host-less `:8025`,
+`*:8025`, `0:8025`), and no template containing `0.0.0.0`, `[::]` or `*:`. Plugins must
+name 127.0.0.1 explicitly; a program whose default is every interface needs its bind
+option set. Every module still has its own
 tool, binaries and service names, so a plugin cannot take over PHP's shim or MariaDB's
 service.
 
@@ -191,13 +196,20 @@ plugin authors and is unsigned: the daemon checks the folder (`plugin::lint`), c
 fits with the other modules using the settings already saved for it, copies only the
 package files into `<data>/tmp/install-plugin-*`, checks the copy again, then swaps it in
 by rename. A new plugin is switched on; an update stops the plugin's running services and
-starts them again afterwards. `plugins.remove` stops its services, switches it off and
-deletes the folder; `purge` also deletes its services' state folders and saved settings.
-`modules.set_settings` checks every value against its definition, checks the manifest
-still loads, saves, and restarts the module's running services. Signed plugin sources
+starts them again afterwards (same names, plus services the new copy adds; failures come
+back as `warnings`). `plugins.inspect_local` runs the same checks and returns what an
+install would do (ports, commands, setup steps) without installing. `plugins.remove` only accepts installed plugin ids, stops its services
+(read from its manifest without the full checks, so a plugin that no longer loads is
+still stopped), switches it off and deletes the folder; `purge` also deletes its
+services' state folders and saved settings. `modules.set_settings` checks every value
+against its definition, checks the manifest still loads, saves only the values the user
+chose (defaults stay defaults, so a newer plugin's defaults apply), and restarts the
+module's running services; one that fails is reported in `problems`. Signed plugin sources
 follow in 5b.
 
-CLI: `jve plugin list|install|remove|lint|settings|set`.
+CLI: `jve plugin list|install|remove|lint|settings|set`. MCP: `list_plugins`,
+`module_settings` (read), `set_module_settings`, `inspect_plugin_folder` (change),
+`install_plugin_folder`, `remove_plugin` (full). The app gets its plugin pages in 5c.
 
 ## Services
 

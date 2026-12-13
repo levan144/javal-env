@@ -304,9 +304,23 @@ pub fn is_valid_state_path(p: &str) -> bool {
     })
 }
 
-/// Arguments that would make a service listen on every interface.
+/// Arguments that would make a service listen on every interface:
+/// `0.0.0.0`, `[::]`, `::`, `*`, or an address with no host such as
+/// `:8025`, `*:8025` or `--listen=:8025`.
 pub fn binds_everywhere(arg: &str) -> bool {
-    arg.contains("0.0.0.0") || arg.contains("[::]") || arg == "::" || arg.ends_with("=::")
+    if arg.contains("0.0.0.0") || arg.contains("[::]") {
+        return true;
+    }
+    std::iter::once(arg)
+        .chain(arg.split_once('=').map(|(_, v)| v))
+        .any(|v| {
+            let port_only =
+                |rest: &str| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+            matches!(v, "::" | "*")
+                || [":", "*:", "0:"]
+                    .iter()
+                    .any(|p| v.strip_prefix(p).is_some_and(port_only))
+        })
 }
 
 fn check_placeholders(arg: &str) -> bool {
@@ -351,6 +365,10 @@ impl Manifest {
             None => BTreeMap::new(),
         };
         let values = plugin::resolve_settings(&defs, chosen).map_err(bad)?;
+        let port_uses = table
+            .get("services")
+            .map(|s| plugin::port_settings_used(s, &defs))
+            .unwrap_or_default();
         if let Some(services) = table.get_mut("services") {
             plugin::fill_settings(services, &values).map_err(bad)?;
         }
@@ -359,6 +377,19 @@ impl Manifest {
             .map_err(|e: toml::de::Error| bad(e.to_string()))?;
         m.origin = origin;
         m.values = values;
+        for (s, keys) in m.services.iter().zip(&port_uses) {
+            for k in keys {
+                if let Some(SettingValue::Int(p)) = m.values.get(k)
+                    && !s.ports.iter().any(|x| i64::from(*x) == *p)
+                {
+                    return Err(bad(format!(
+                        "service `{}` uses port setting `{k}`, so `ports` must list \
+                         \"{{settings.{k}}}\"",
+                        s.name
+                    )));
+                }
+            }
+        }
         if !is_valid_id(&m.id) {
             return Err(bad(format!("invalid id `{}`", m.id)));
         }

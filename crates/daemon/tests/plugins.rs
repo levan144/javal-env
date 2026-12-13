@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use javal_env_core::paths::Paths;
 use javal_env_core::rpc::{
-    ModuleSettings, PluginInfo, PluginsResult, Request, Response, ServiceInfo, method,
+    ModuleSettings, PluginInfo, PluginsResult, Request, Response, ServiceInfo, code, method,
 };
 use javal_env_daemon::{State, dispatch};
 use serde_json::{Value, json};
@@ -66,6 +66,10 @@ type = "port"
 default = {port}
 label = {{ en = "Port" }}
 
+[settings.greeting]
+type = "string"
+default = "hello"
+
 [[services]]
 name = "fakesvc"
 binary = "fakesvc"
@@ -89,7 +93,7 @@ fn write_source(dir: &Path, text: &str) {
     std::fs::write(dir.join("plugin.toml"), text).expect("manifest");
     std::fs::write(
         dir.join("templates").join("app.conf"),
-        "port = {settings.port}\nstate = {state}\n",
+        "port = {settings.port}\nstate = {state}\ngreeting = {settings.greeting}\n",
     )
     .expect("template");
 }
@@ -168,7 +172,12 @@ async fn plugin_lifecycle() {
     )
     .await);
     assert_eq!(st.restarted, vec!["fakesvc".to_owned()]);
-    assert_eq!(st.settings[0].value, json!(new_port));
+    let port_setting = st.settings.iter().find(|s| s.key == "port").expect("port");
+    assert_eq!(port_setting.value, json!(new_port));
+    // Only the changed value is saved; defaults stay defaults.
+    let config = std::fs::read_to_string(paths.config_file()).expect("config");
+    assert!(config.contains(&format!("port = {new_port}")), "{config}");
+    assert!(!config.contains("greeting"), "{config}");
     wait_for_port(new_port).await;
     let conf = std::fs::read_to_string(svc_state.join("conf").join("app.conf")).expect("conf");
     assert!(conf.contains(&format!("port = {new_port}")), "{conf}");
@@ -210,7 +219,26 @@ async fn plugin_lifecycle() {
     assert!(list.plugins[1].error.is_none(), "{:?}", list.plugins[1]);
     std::fs::remove_dir_all(&broken).expect("rm");
 
-    // Remove with purge: stopped, gone, data and settings deleted.
+    // Removing a built-in module as a plugin is refused before anything stops.
+    let r = call(
+        &state,
+        method::PLUGINS_REMOVE,
+        json!({ "id": "ge.javal.env.nginx" }),
+    )
+    .await;
+    assert_eq!(
+        r.error.as_ref().map(|e| e.code),
+        Some(code::NOT_FOUND),
+        "{r:?}"
+    );
+
+    // The installed copy stops loading (a newer plugin format) while its
+    // service runs: remove with purge still stops it and deletes its data.
+    let installed = paths.plugins_dir().join(ID).join("plugin.toml");
+    let text = std::fs::read_to_string(&installed).expect("read");
+    std::fs::write(&installed, text.replace("api = 1", "api = 2")).expect("break");
+    let list: PluginsResult = ok(call(&state, method::PLUGINS_LIST, Value::Null).await);
+    assert!(list.plugins[0].error.is_some(), "{:?}", list.plugins[0]);
     let p: PluginInfo = ok(call(
         &state,
         method::PLUGINS_REMOVE,
@@ -218,6 +246,10 @@ async fn plugin_lifecycle() {
     )
     .await);
     assert!(!p.enabled);
+    assert!(
+        std::net::TcpStream::connect(("127.0.0.1", new_port)).is_err(),
+        "the service still runs"
+    );
     assert!(!paths.plugins_dir().join(ID).exists());
     assert!(!svc_state.exists());
     let config = std::fs::read_to_string(paths.config_file()).expect("config");

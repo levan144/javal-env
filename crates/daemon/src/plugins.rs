@@ -78,6 +78,7 @@ fn info_of(m: &Manifest, meta: &Meta, enabled: bool) -> PluginInfo {
         enabled,
         error: None,
         permissions: permissions(m),
+        warnings: Vec::new(),
     }
 }
 
@@ -110,6 +111,7 @@ pub fn list(paths: &Paths) -> Result<Vec<PluginInfo>> {
             enabled: enabled.contains(&p.id),
             error: Some(p.message),
             permissions: PluginPermissions::default(),
+            warnings: Vec::new(),
         });
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -253,9 +255,50 @@ pub fn install_local(paths: &Paths, shim_exe: Option<&Path>, src: &Path) -> Resu
     Ok(info_of(&m, &meta, enabled))
 }
 
-/// Services of an installed plugin (empty when it does not load).
-pub fn services_of(paths: &Paths, id: &str) -> Vec<String> {
-    crate::services::of_module(paths, id)
+/// What installing the folder would do, without installing it.
+pub fn inspect_local(paths: &Paths, src: &Path) -> Result<PluginInfo> {
+    let (m, _) = check_local(paths, src)?;
+    let meta = Meta {
+        source: "local".to_owned(),
+        path: Some(src.display().to_string()),
+        installed_at: 0,
+    };
+    let enabled = load_config(paths)?.enabled_modules().contains(&m.id);
+    Ok(info_of(&m, &meta, enabled))
+}
+
+/// Service names of an installed plugin, read from its manifest without the
+/// full checks, so a plugin that no longer loads can still be stopped and
+/// removed. Names that belong to another loaded module are left out.
+/// `NotFound` when `id` is not an installed plugin.
+pub fn service_names(paths: &Paths, id: &str) -> Result<Vec<String>> {
+    if !javal_env_core::module::is_valid_id(id)
+        || id.starts_with(javal_env_core::module::BUILTIN_PREFIX)
+    {
+        return Err(InstallError::NotFound(format!(
+            "plugin {id} is not installed"
+        )));
+    }
+    let dir = plugin::plugin_dir(paths, id);
+    if !dir.is_dir() {
+        return Err(InstallError::NotFound(format!(
+            "plugin {id} is not installed"
+        )));
+    }
+    let names: Vec<String> = fs::read_to_string(dir.join(plugin::PLUGIN_FILE))
+        .ok()
+        .and_then(|t| toml::from_str::<toml::Table>(&t).ok())
+        .and_then(|t| t.get("services").and_then(|s| s.as_array()).cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|s| s.get("name").and_then(|n| n.as_str()).map(str::to_owned))
+        .filter(|n| javal_env_core::registry::is_valid_name(n) && !n.contains('.'))
+        .collect();
+    let catalog = crate::modules::catalog(paths)?;
+    Ok(names
+        .into_iter()
+        .filter(|n| catalog.service(n).is_none_or(|(m, _)| m.id == id))
+        .collect())
 }
 
 /// Delete a plugin (the caller stopped its services). With `purge` its
@@ -375,6 +418,7 @@ fn settings_of(m: &Manifest) -> ModuleSettings {
         module: m.id.clone(),
         settings,
         restarted: Vec::new(),
+        problems: Vec::new(),
     }
 }
 
@@ -401,7 +445,13 @@ pub fn set_settings(
     if values.is_empty() {
         return Err(InstallError::Invalid("no settings to change".to_owned()));
     }
-    let mut chosen: BTreeMap<String, SettingValue> = m.values.clone();
+    // Only the user's own choices are saved, so a later version's new
+    // defaults still apply to everything else.
+    let mut chosen: BTreeMap<String, SettingValue> = load_config(paths)?
+        .module_settings
+        .get(&m.id)
+        .cloned()
+        .unwrap_or_default();
     for (key, raw) in values {
         let def = m.settings.get(key).ok_or_else(|| {
             InstallError::Invalid(format!(

@@ -90,6 +90,9 @@ pub mod method {
     /// for plugin authors). Params: [`super::PluginInstallLocalParams`].
     /// Result: [`super::PluginInfo`].
     pub const PLUGINS_INSTALL_LOCAL: &str = "plugins.install_local";
+    /// Check a plugin folder and show what it would do, without installing.
+    /// Params: [`super::PluginInstallLocalParams`]. Result: [`super::PluginInfo`].
+    pub const PLUGINS_INSPECT_LOCAL: &str = "plugins.inspect_local";
     /// Stop a plugin's services and delete it. Params:
     /// [`super::PluginRemoveParams`]. Result: [`super::PluginInfo`] (as it was).
     pub const PLUGINS_REMOVE: &str = "plugins.remove";
@@ -372,6 +375,10 @@ pub struct PluginInfo {
     /// Why it does not load, when it does not.
     pub error: Option<String>,
     pub permissions: PluginPermissions,
+    /// Problems after an install that did not stop it, such as a service
+    /// that did not start again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -415,6 +422,9 @@ pub struct ModuleSettings {
     /// Services restarted to apply a change.
     #[serde(default)]
     pub restarted: Vec<String>,
+    /// Services that did not restart, with the reason (the change is saved).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

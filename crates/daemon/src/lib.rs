@@ -577,17 +577,32 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
         method::PLUGINS_REMOVE => match params::<PluginRemoveParams>(req.params) {
             Ok(p) => {
                 let _guard = state.changes.lock().await;
-                let services = services::of_module(&state.paths, &p.id);
-                for s in &services {
-                    state.supervisor.stop(s).await;
-                }
                 let paths = state.paths.clone();
-                let shim = state.shim_exe.clone();
-                blocking(move || {
-                    plugins::remove(&paths, shim.as_deref(), &p.id, p.purge, &services)
-                })
-                .await
-                .and_then(to_value)
+                let id = p.id.clone();
+                match blocking(move || plugins::service_names(&paths, &id)).await {
+                    Ok(services) => {
+                        for s in &services {
+                            state.supervisor.stop(s).await;
+                        }
+                        let paths = state.paths.clone();
+                        let shim = state.shim_exe.clone();
+                        blocking(move || {
+                            plugins::remove(&paths, shim.as_deref(), &p.id, p.purge, &services)
+                        })
+                        .await
+                        .and_then(to_value)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        },
+        method::PLUGINS_INSPECT_LOCAL => match params::<PluginInstallLocalParams>(req.params) {
+            Ok(p) => {
+                let paths = state.paths.clone();
+                blocking(move || plugins::inspect_local(&paths, &PathBuf::from(p.path)))
+                    .await
+                    .and_then(to_value)
             }
             Err(e) => Err(e),
         },
@@ -671,8 +686,16 @@ async fn install_plugin(
     let guard = state.changes.lock().await;
     let paths = state.paths.clone();
     let check_src = src.clone();
-    let (m, _) = blocking(move || plugins::check_local(&paths, &check_src)).await?;
-    let old = services::of_module(&state.paths, &m.id);
+    let (old, m) = blocking(move || {
+        let (m, _) = plugins::check_local(&paths, &check_src)?;
+        let old = match plugins::service_names(&paths, &m.id) {
+            Ok(names) => names,
+            Err(installer::InstallError::NotFound(_)) => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        Ok((old, m))
+    })
+    .await?;
     let was_running = running_of(state, &old).await;
     for s in &old {
         state.supervisor.stop(s).await;
@@ -681,14 +704,30 @@ async fn install_plugin(
     let shim = state.shim_exe.clone();
     let result = blocking(move || plugins::install_local(&paths, shim.as_deref(), &src)).await;
     drop(guard);
-    // Start again what ran before, with the new copy (or the old one when
-    // the install failed and it was put back).
-    for s in &was_running {
+    if was_running.is_empty() {
+        return result;
+    }
+    // Start again what ran before: on success the new copy's services with
+    // the same names, plus services it added; on failure the old copy,
+    // which was put back.
+    let to_start: Vec<String> = match &result {
+        Ok(_) => services::of_module(&state.paths, &m.id)
+            .into_iter()
+            .filter(|n| was_running.contains(n) || !old.contains(n))
+            .collect(),
+        Err(_) => was_running.clone(),
+    };
+    let mut warnings = Vec::new();
+    for s in &to_start {
         if let Err(e) = service_action(state, method::SERVICES_START, s).await {
             warn!(service = %s, error = %e.message, "could not start again after a plugin update");
+            warnings.push(format!("{s} did not start: {}", e.message));
         }
     }
-    result
+    result.map(|mut info| {
+        info.warnings = warnings;
+        info
+    })
 }
 
 /// Save module settings and restart the module's running services.
@@ -705,12 +744,9 @@ async fn set_module_settings(
     for s in running {
         match service_action(state, method::SERVICES_RESTART, &s).await {
             Ok(_) => out.restarted.push(s),
-            Err(e) => {
-                return Err(RpcError::new(
-                    e.code,
-                    format!("settings saved, but {s} did not restart: {}", e.message),
-                ));
-            }
+            Err(e) => out
+                .problems
+                .push(format!("{s} did not restart: {}", e.message)),
         }
     }
     Ok(out)

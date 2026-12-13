@@ -27,8 +27,8 @@
 //! [[services]]
 //! name = "mailpit"
 //! binary = "mailpit"
-//! args = ["--smtp", "127.0.0.1:{settings.smtp_port}"]
-//! ports = ["{settings.smtp_port}"]
+//! args = ["--smtp", "127.0.0.1:{settings.smtp_port}"]  # text everywhere
+//! ports = ["{settings.smtp_port}"]   # a number here; required for a port used above
 //! ```
 //!
 //! No plugin code runs inside Javal Env: the daemon reads the manifest,
@@ -70,7 +70,8 @@ const MAX_DEPTH: usize = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SettingKind {
-    /// A TCP port on 127.0.0.1 (1024-65535); counts as a port of the service.
+    /// A TCP port on 127.0.0.1 (1024-65535). A service that names it must
+    /// also list it in `ports`.
     Port,
     Int,
     Bool,
@@ -219,29 +220,34 @@ pub fn resolve_settings(
     Ok(out)
 }
 
-/// Replace `{settings.<key>}` in every string under `value`. A string that
-/// is only a placeholder for a number or flag becomes that number or flag,
-/// so `ports = ["{settings.port}"]` reads as a port. Text is replaced as
-/// values, never re-parsed as TOML.
+/// Replace `{settings.<key>}` in every string under `value`. Inside a
+/// `ports` list a string that is only a placeholder becomes the number, so
+/// `ports = ["{settings.port}"]` reads as a port; everywhere else the value
+/// is put in as text. Text is replaced as values, never re-parsed as TOML.
 pub fn fill_settings(
     value: &mut toml::Value,
     values: &BTreeMap<String, SettingValue>,
+) -> Result<(), String> {
+    fill(value, values, false)
+}
+
+fn fill(
+    value: &mut toml::Value,
+    values: &BTreeMap<String, SettingValue>,
+    in_ports: bool,
 ) -> Result<(), String> {
     match value {
         toml::Value::String(s) => {
             if !s.contains("{settings.") {
                 return Ok(());
             }
-            if let Some(key) = s
-                .strip_prefix("{settings.")
-                .and_then(|r| r.strip_suffix('}'))
-                && let Some(v) = values.get(key)
+            if in_ports
+                && let Some(key) = s
+                    .strip_prefix("{settings.")
+                    .and_then(|r| r.strip_suffix('}'))
+                && let Some(SettingValue::Int(i)) = values.get(key)
             {
-                *value = match v {
-                    SettingValue::Int(i) => toml::Value::Integer(*i),
-                    SettingValue::Bool(b) => toml::Value::Boolean(*b),
-                    SettingValue::Str(t) => toml::Value::String(t.clone()),
-                };
+                *value = toml::Value::Integer(*i);
                 return Ok(());
             }
             let mut out = s.clone();
@@ -255,10 +261,43 @@ pub fn fill_settings(
             *s = out;
             Ok(())
         }
-        toml::Value::Array(items) => items.iter_mut().try_for_each(|v| fill_settings(v, values)),
-        toml::Value::Table(t) => t.iter_mut().try_for_each(|(_, v)| fill_settings(v, values)),
+        toml::Value::Array(items) => items.iter_mut().try_for_each(|v| fill(v, values, in_ports)),
+        toml::Value::Table(t) => t
+            .iter_mut()
+            .try_for_each(|(k, v)| fill(v, values, k == "ports")),
         _ => Ok(()),
     }
+}
+
+/// Port settings named anywhere in each service, by service index, so a
+/// port used in arguments must also be listed in `ports` (checked for being
+/// free and shown before install).
+pub fn port_settings_used(
+    services: &toml::Value,
+    defs: &BTreeMap<String, SettingDef>,
+) -> Vec<Vec<String>> {
+    let Some(list) = services.as_array() else {
+        return Vec::new();
+    };
+    list.iter()
+        .map(|s| {
+            let text = s.to_string();
+            defs.iter()
+                .filter(|(k, d)| {
+                    d.kind == SettingKind::Port && text.contains(&format!("{{settings.{k}}}"))
+                })
+                .map(|(k, _)| k.clone())
+                .collect()
+        })
+        .collect()
+}
+
+/// Text in a config template that would make a program listen on every
+/// network interface.
+pub fn template_binds_everywhere(text: &str) -> Option<&'static str> {
+    ["0.0.0.0", "[::]", "*:"]
+        .into_iter()
+        .find(|needle| text.contains(needle))
 }
 
 /// Fill `{settings.<key>}` in a template's text.
@@ -398,6 +437,9 @@ fn walk(
     for entry in entries {
         let entry = entry.map_err(|e| format!("reading {}: {e}", dir.display()))?;
         let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
         let path = format!("{rel}/{name}");
         if !is_valid_package_path(&path) {
             return Err(format!(
@@ -479,8 +521,15 @@ pub fn lint(dir: &Path) -> Result<Manifest, String> {
             }
             let text = fs::read(dir.join(&f.template))
                 .map_err(|e| format!("reading {}: {e}", f.template))?;
-            if String::from_utf8(text).is_err() {
+            let Ok(text) = String::from_utf8(text) else {
                 return Err(format!("template `{}` is not UTF-8 text", f.template));
+            };
+            if let Some(found) = template_binds_everywhere(&fill_text(&text, &m.values)) {
+                return Err(format!(
+                    "template `{}` contains `{found}`, which would listen on every network \
+                     interface; services must use 127.0.0.1",
+                    f.template
+                ));
             }
         }
     }
@@ -620,6 +669,51 @@ creates = "{state}/data"
     }
 
     #[test]
+    fn port_settings_are_text_in_args_and_must_be_listed() {
+        let bare = MAILPIT.replace(
+            "\"--mode={settings.mode}\"",
+            "\"--port\", \"{settings.smtp_port}\", \"--verbose\", \"{settings.verbose}\"",
+        );
+        let m = plugin(&bare).expect("bare placeholders load");
+        assert!(m.services[0].args.contains(&"1025".to_owned()));
+        assert!(m.services[0].args.contains(&"false".to_owned()));
+        let unlisted =
+            MAILPIT.replace("ports = [\"{settings.smtp_port}\", 8025]", "ports = [8025]");
+        assert!(plugin(&unlisted).is_err());
+    }
+
+    #[test]
+    fn wildcard_binds_are_found() {
+        use crate::module::binds_everywhere;
+        for bad in [
+            "0.0.0.0:80",
+            "[::]:80",
+            "::",
+            "*",
+            ":8025",
+            "*:8025",
+            "0:8025",
+            "--listen=:8025",
+            "--host=*",
+            "--bind=0.0.0.0",
+        ] {
+            assert!(binds_everywhere(bad), "{bad}");
+        }
+        for fine in [
+            "127.0.0.1:8025",
+            "0",
+            ":memory:",
+            "--threads=0",
+            "localhost",
+            "10:30",
+        ] {
+            assert!(!binds_everywhere(fine), "{fine}");
+        }
+        assert_eq!(template_binds_everywhere("bind 0.0.0.0\n"), Some("0.0.0.0"));
+        assert_eq!(template_binds_everywhere("bind 127.0.0.1\n"), None);
+    }
+
+    #[test]
     fn setting_checks() {
         let def = |kind, default| SettingDef {
             kind,
@@ -720,6 +814,7 @@ creates = "{state}/data"
         let dir = tmp.path().join("src");
         write_plugin(&dir, MAILPIT);
         fs::create_dir_all(dir.join(".git")).expect("git");
+        fs::write(dir.join("templates/.DS_Store"), "x").expect("hidden");
         assert_eq!(
             package_files(&dir).expect("files"),
             vec!["plugin.toml".to_owned(), "templates/extra.conf".to_owned()]
@@ -729,6 +824,9 @@ creates = "{state}/data"
         fs::write(dir.join("run.sh"), "x").expect("write");
         assert!(lint(&dir).is_err());
         fs::remove_file(dir.join("run.sh")).expect("rm");
+
+        fs::write(dir.join("templates/extra.conf"), "bind 0.0.0.0\n").expect("bind all");
+        assert!(lint(&dir).is_err());
 
         fs::remove_file(dir.join("templates/extra.conf")).expect("rm");
         assert!(lint(&dir).is_err());
