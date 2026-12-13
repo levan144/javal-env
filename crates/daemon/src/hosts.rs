@@ -29,8 +29,9 @@ impl HelperError {
     }
 }
 
-/// Every site domain, sorted. Fails when any site file does not load: a
-/// partial list would remove the other names from the hosts file.
+/// Every site domain (built-in sites included), sorted. Fails when any
+/// site file does not load: a partial list would remove the other names
+/// from the hosts file.
 pub fn wanted(paths: &Paths) -> Result<Vec<String>, String> {
     let mut names: Vec<String> = crate::sites::load_sites(paths)
         .map_err(|e| e.to_string())?

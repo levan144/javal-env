@@ -72,7 +72,7 @@ fn user_sites(paths: &Paths) -> Result<Vec<Site>> {
 /// domain no user site takes. Sorted by name.
 pub fn load_sites(paths: &Paths) -> Result<Vec<Site>> {
     let mut all = user_sites(paths)?;
-    if let Some(b) = phpmyadmin::site(paths)?
+    if let Some(b) = phpmyadmin::site(paths)
         && !all
             .iter()
             .any(|s| s.name == b.name || s.domain() == b.domain())
@@ -326,7 +326,10 @@ pub fn remove(paths: &Paths, name: &str) -> Result<()> {
     match fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if name == phpmyadmin::NAME && phpmyadmin::site(paths)?.is_some() {
+            if load_sites(paths)?
+                .iter()
+                .any(|s| phpmyadmin::is_builtin(paths, s) && s.name == name)
+            {
                 return Err(InstallError::Invalid(format!(
                     "`{name}` is built in; turn it off with `jve disable {name}`"
                 )));
@@ -414,10 +417,17 @@ pub fn render_sites(
             warnings.push(format!("phpMyAdmin config not written: {}", e));
         }
         let pool = pool.as_ref().map(|p| p.name.as_str());
-        let text = match server {
+        let mut text = match server {
             "apache" => apache_vhost(s, pool, cert.as_ref()),
             _ => nginx_server(s, pool, &fastcgi_params, cert.as_ref()),
         };
+        if phpmyadmin::is_builtin(paths, s) {
+            text = text.replacen(
+                &format!("from sites/{}.toml", s.name),
+                &format!("for module {}", phpmyadmin::MODULE),
+                1,
+            );
+        }
         let path = dir.join(format!("{SITE_FILE_PREFIX}{}.conf", s.name));
         fs::write(&path, text).map_err(io(&path))?;
     }

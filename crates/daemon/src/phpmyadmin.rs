@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use javal_env_core::config::Config;
 use javal_env_core::module::Catalog;
 use javal_env_core::paths::Paths;
-use javal_env_core::site::{Site, slashes};
+use javal_env_core::site::{self, Site, slashes};
 use javal_env_core::version::{Version, VersionRequest, best_match, installed_versions};
 
 use crate::installer::InstallError;
@@ -41,25 +41,47 @@ const DEFAULT_DB_PORT: u16 = 3307;
 const SECRET_BYTES: usize = 32;
 
 /// The built-in site, when the module is on and a version is installed.
-pub fn site(paths: &Paths) -> Result<Option<Site>> {
+/// A problem finding it (unreadable config or versions folder, a data
+/// folder path that cannot go into server config) is logged and leaves
+/// it out, so it never takes the user's sites or the hosts file down.
+pub fn site(paths: &Paths) -> Option<Site> {
+    match find(paths) {
+        Ok(found) => found,
+        Err(e) => {
+            tracing::warn!(problem = %e, "phpMyAdmin site left out");
+            None
+        }
+    }
+}
+
+fn find(paths: &Paths) -> Result<Option<Site>> {
     let enabled = Config::load(&paths.config_file())
         .map_err(|e| InstallError::Invalid(e.to_string()))?
         .enabled_modules();
     if !enabled.iter().any(|m| m == MODULE) {
         return Ok(None);
     }
-    Ok(newest(paths)?.map(|root| Site {
+    let Some(root) = newest(paths)? else {
+        return Ok(None);
+    };
+    let s = Site {
         name: NAME.to_owned(),
         domain: None,
         root,
         php: Some("latest".to_owned()),
         server: None,
-    }))
+    };
+    s.validate()
+        .map_err(|e| InstallError::Invalid(e.to_string()))?;
+    Ok(Some(s))
 }
 
-/// Whether `site` is the built-in one (and not a user site of that name).
+/// Whether `site` is the built-in one: no user file by that name, and
+/// served from the installed versions.
 pub fn is_builtin(paths: &Paths, site: &Site) -> bool {
-    site.name == NAME && site.root.starts_with(paths.versions_dir().join(NAME))
+    site.name == NAME
+        && site.root.starts_with(paths.versions_dir().join(NAME))
+        && !site::site_file(&site::sites_dir(paths), NAME).exists()
 }
 
 /// Folder of the newest installed version.
@@ -102,16 +124,34 @@ pub fn write_config(paths: &Paths, root: &Path) -> Result<()> {
     if fs::read_to_string(&path).is_ok_and(|old| old == text) {
         return Ok(());
     }
-    write_atomic(&path, text.as_bytes(), true)
+    // Staged in the service folder, never in the served folder: a leftover
+    // temp file there would be served as plain text, secret and all.
+    let staged = state.join("config.inc.php");
+    write_atomic(&staged, text.as_bytes(), true)?;
+    fs::rename(&staged, &path).map_err(|e| {
+        let _ = fs::remove_file(&staged);
+        InstallError::Failed(format!("writing {}: {e}", path.display()))
+    })
 }
 
 /// The kept cookie secret, made on first use.
 fn secret(state: &Path) -> Result<String> {
     let path = state.join(SECRET_FILE);
-    if let Ok(text) = fs::read_to_string(&path) {
-        let text = text.trim();
-        if text.len() == SECRET_BYTES * 2 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Ok(text.to_ascii_lowercase());
+    // Only a missing or broken secret is replaced: a new one signs every
+    // user out, so a file that cannot be read right now is an error.
+    match fs::read_to_string(&path) {
+        Ok(text) => {
+            let text = text.trim();
+            if text.len() == SECRET_BYTES * 2 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Ok(text.to_ascii_lowercase());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(InstallError::Failed(format!(
+                "reading {}: {e}",
+                path.display()
+            )));
         }
     }
     let mut bytes = [0u8; SECRET_BYTES];
@@ -168,13 +208,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("tmp");
         let paths = Paths::under(dir.path());
         enable(&paths, &["ge.javal.env.nginx", "ge.javal.env.php"]);
-        assert_eq!(site(&paths).expect("site"), None);
+        assert_eq!(site(&paths), None);
         enable(&paths, &["ge.javal.env.nginx", "ge.javal.env.php", MODULE]);
-        assert_eq!(site(&paths).expect("site"), None);
+        assert_eq!(site(&paths), None);
         for v in ["5.2.1", "5.2.10", "5.1.4"] {
             fs::create_dir_all(paths.versions_dir().join(NAME).join(v)).expect("mkdir");
         }
-        let s = site(&paths).expect("site").expect("built in");
+        let s = site(&paths).expect("built in");
         assert_eq!(s.domain(), "phpmyadmin.test");
         assert_eq!(s.root, paths.versions_dir().join(NAME).join("5.2.10"));
         assert!(s.php_request().is_some());
@@ -183,6 +223,16 @@ mod tests {
         let mut own = s.clone();
         own.root = dir.path().join("www");
         assert!(!is_builtin(&paths, &own));
+        // A user site of that name is never the built-in one, wherever it points.
+        let sites = site::sites_dir(&paths);
+        fs::create_dir_all(&sites).expect("mkdir");
+        fs::write(site::site_file(&sites, NAME), "").expect("user file");
+        assert!(!is_builtin(&paths, &s));
+        fs::remove_file(site::site_file(&sites, NAME)).expect("rm");
+
+        // A broken config leaves it out instead of failing.
+        fs::write(paths.config_file(), "[modules\n").expect("break");
+        assert_eq!(site(&paths), None);
     }
 
     #[test]
@@ -213,6 +263,12 @@ mod tests {
                 assert_eq!(mode & 0o077, 0, "{} is private", p.display());
             }
         }
+        // Nothing is staged in the served folder.
+        let names: Vec<_> = fs::read_dir(&root)
+            .expect("ls")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(names, ["config.inc.php"]);
         // A new version gets the same secret.
         let next = paths.versions_dir().join(NAME).join("5.2.3");
         fs::create_dir_all(&next).expect("mkdir");
@@ -221,6 +277,12 @@ mod tests {
             fs::read_to_string(next.join("config.inc.php")).expect("read"),
             text
         );
+        // A secret that cannot be read is an error, not a new secret.
+        fs::remove_file(state.join(SECRET_FILE)).expect("rm");
+        fs::create_dir(state.join(SECRET_FILE)).expect("dir in the way");
+        assert!(write_config(&paths, &next).is_err());
+        fs::remove_dir(state.join(SECRET_FILE)).expect("rmdir");
+        fs::write(state.join(SECRET_FILE), &secret).expect("restore");
         // A broken secret file is replaced.
         fs::write(state.join(SECRET_FILE), "short").expect("break");
         write_config(&paths, &next).expect("write");

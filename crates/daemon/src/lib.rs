@@ -239,7 +239,7 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
                 })
                 .await;
                 if r.is_ok() {
-                    builtin_sites_changed(state, &tool).await;
+                    sites_after_tool_change(state, &tool).await;
                 }
                 r.and_then(to_value)
             }
@@ -274,7 +274,7 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
                 })
                 .await;
                 if r.is_ok() {
-                    builtin_sites_changed(state, &tool).await;
+                    sites_after_tool_change(state, &tool).await;
                 }
                 r.map(|()| Value::Null)
             }
@@ -312,7 +312,7 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
                         }
                     }
                     if let Ok(m) = &r {
-                        builtin_sites_changed(state, &m.tool).await;
+                        sites_after_tool_change(state, &m.tool).await;
                     }
                     r.and_then(to_value)
                 }
@@ -675,19 +675,23 @@ async fn sync_pools(state: &State, starting: Option<&str>) -> Vec<String> {
     problems
 }
 
-/// After `tool` was installed, removed, turned on or off: if it brings a
-/// built-in site (phpMyAdmin), write the sites again and update the hosts
-/// file. Problems are logged; the change itself already happened.
-async fn builtin_sites_changed(state: &State, tool: &str) {
-    if tool != phpmyadmin::NAME {
+/// After `tool` was installed, removed, turned on or off: if sites depend
+/// on it (phpMyAdmin brings a built-in site that runs on the newest PHP;
+/// PHP sites answer 503 until their PHP is installed), write the sites
+/// again and update the hosts file. Problems are logged; the change itself
+/// already happened.
+async fn sites_after_tool_change(state: &State, tool: &str) {
+    if tool != phpmyadmin::NAME && tool != "php" {
         return;
     }
     for p in apply_sites(state).await {
-        warn!(problem = %p, "sites after a phpMyAdmin change");
+        warn!(problem = %p, tool, "sites after a tool change");
     }
-    let st = hosts::sync(&state.paths, &state.helper()).await;
-    for w in st.warnings {
-        warn!(problem = %w, "hosts after a phpMyAdmin change");
+    if tool == phpmyadmin::NAME {
+        let st = hosts::sync(&state.paths, &state.helper()).await;
+        for w in st.warnings {
+            warn!(problem = %w, "hosts after a phpMyAdmin change");
+        }
     }
 }
 
