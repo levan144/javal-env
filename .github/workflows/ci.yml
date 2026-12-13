@@ -53,6 +53,23 @@ jobs:
         shell: bash
         run: ls -la target/release | grep -E 'javal-env|jve' || true
 
+  windows-e2e:
+    name: Windows end-to-end (hosts helper)
+    # Runners are elevated, so this installs the real service and edits the
+    # real hosts file of a throwaway machine.
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Release build
+        run: cargo build --workspace --release --locked
+      - name: Hosts helper end-to-end
+        timeout-minutes: 10
+        shell: pwsh
+        run: ./scripts/windows-e2e.ps1 -Bin target/release
+
   msrv:
     name: MSRV (1.89)
     runs-on: ubuntu-latest

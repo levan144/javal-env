@@ -103,6 +103,7 @@ async fn setup() -> (tempfile::TempDir, std::sync::Arc<State>, Paths, String) {
     let www = tmp.path().join("www");
     std::fs::create_dir_all(&www).expect("www");
     let state = State::new("test".into(), paths.clone(), None);
+    state.disable_hosts_helper();
     (tmp, state, paths, www.display().to_string())
 }
 

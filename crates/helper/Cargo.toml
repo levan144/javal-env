@@ -1,0 +1,36 @@
+[package]
+name = "javal-env-helper"
+description = "Javal Env helper service: maps .test and .localhost site names to 127.0.0.1 in the hosts file."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "javal-env-helper"
+path = "src/main.rs"
+
+[dependencies]
+javal-env-core = { workspace = true, features = ["ipc"] }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-service.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_System_Com",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Shell",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

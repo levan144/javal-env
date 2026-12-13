@@ -91,9 +91,22 @@ jve site rm docs
 ```
 
 Each site is a file in `%APPDATA%\Javal\Env\sites\`. While Nginx runs, changes apply at
-once: the daemon rewrites the site config, starts or stops PHP and reloads Nginx. `.test`
-names resolve once the hosts helper lands (Phase 2d); until then use
-`<name>.localhost` with `--domain`, or `curl -H "Host: shop.test" http://127.0.0.1/`.
+once: the daemon rewrites the site config, starts or stops PHP and reloads Nginx.
+
+### `.test` names
+
+Windows only lets administrators edit the hosts file, so `.test` names need the small
+Javal Env helper service. Install it once:
+
+```sh
+jve helper install   # Windows asks for admin approval
+jve helper status    # which site names are mapped
+jve helper uninstall # removes the service and its hosts entries
+```
+
+The helper can only add `.test` and `.localhost` names pointing at your own computer
+(127.0.0.1 and ::1), and each Windows user gets a separate block. `.localhost` names
+(`--domain shop.localhost`) work in most browsers without the helper.
 
 ### HTTPS
 

@@ -1,9 +1,10 @@
 //! The `javal-env` command line (also installed as `jve`).
 
-#![forbid(unsafe_code)]
+// Unsafe only in `detached` (Windows process creation).
+#![deny(unsafe_code)]
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
@@ -14,8 +15,8 @@ use javal_env_core::paths::Paths;
 use javal_env_core::registry::{SignatureFile, key_id, sign};
 use javal_env_core::resolve::resolve_binary;
 use javal_env_core::rpc::{
-    AvailableResult, InstallParams, InstallResult, InstalledResult, LogsParams, LogsResult,
-    ModuleInfo, ModuleParams, ModulesResult, RemoveParams, ServiceInfo, ServiceParams,
+    AvailableResult, HostsStatus, InstallParams, InstallResult, InstalledResult, LogsParams,
+    LogsResult, ModuleInfo, ModuleParams, ModulesResult, RemoveParams, ServiceInfo, ServiceParams,
     ServicesResult, SiteAddParams, SiteInfo, SiteParams, SiteRemoved, SitesResult, StatusResult,
     TlsStatus, ToolFilter, method,
 };
@@ -110,6 +111,11 @@ enum Cmd {
         #[command(subcommand)]
         action: SiteCmd,
     },
+    /// Site names in the hosts file, through the Windows helper service.
+    Helper {
+        #[command(subcommand)]
+        action: HelperCmd,
+    },
     /// HTTPS: the local certificate authority that signs site certificates.
     Tls {
         #[command(subcommand)]
@@ -120,6 +126,18 @@ enum Cmd {
         #[command(subcommand)]
         action: RegistryCmd,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Subcommand)]
+enum HelperCmd {
+    /// Show whether the helper runs and which names it maps.
+    Status,
+    /// Install the helper service (Windows asks for admin approval once).
+    Install,
+    /// Remove the helper service and every Javal Env hosts entry.
+    Uninstall,
+    /// Send every site name to the helper again.
+    Sync,
 }
 
 #[derive(Debug, Clone, Copy, Subcommand)]
@@ -497,6 +515,31 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Helper { action } => {
+            let m = match action {
+                HelperCmd::Status => method::HOSTS_STATUS,
+                HelperCmd::Install => method::HELPER_INSTALL,
+                HelperCmd::Uninstall => method::HELPER_UNINSTALL,
+                HelperCmd::Sync => method::HOSTS_SYNC,
+            };
+            let mut c = client(&endpoint).await?;
+            if cfg!(windows)
+                && matches!(action, HelperCmd::Install | HelperCmd::Uninstall)
+                && !cli.json
+            {
+                println!(
+                    "approve the Windows admin prompt to continue (if it does not appear, check \
+                     the taskbar)..."
+                );
+            }
+            let st: HostsStatus = c.call_as(m, Value::Null).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&st)?);
+            } else {
+                print_hosts(&st);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::Tls { action } => {
             let m = match action {
                 TlsCmd::Status => method::TLS_STATUS,
@@ -519,6 +562,35 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             registry(action)?;
             Ok(ExitCode::SUCCESS)
         }
+    }
+}
+
+fn print_hosts(st: &HostsStatus) {
+    let helper = match (st.supported, st.helper) {
+        (false, _) => "not available on this platform",
+        (true, true) => "running",
+        (true, false) => "not running (`jve helper install`)",
+    };
+    println!("helper      {helper}");
+    let missing: Vec<&str> = st
+        .wanted
+        .iter()
+        .filter(|w| !st.mapped.contains(w))
+        .map(String::as_str)
+        .collect();
+    println!(
+        "mapped      {}",
+        if st.mapped.is_empty() {
+            "-".to_owned()
+        } else {
+            st.mapped.join(", ")
+        }
+    );
+    if !missing.is_empty() {
+        println!("not mapped  {}", missing.join(", "));
+    }
+    for w in &st.warnings {
+        println!("  warning: {w}");
     }
 }
 
@@ -752,28 +824,124 @@ fn print_status(s: &StatusResult, json: bool) {
 /// from this console.
 fn spawn_daemon(endpoint: &Endpoint) -> anyhow::Result<()> {
     let exe = daemon_path()?;
-    let mut cmd = Command::new(&exe);
-    cmd.arg("--endpoint")
-        .arg(endpoint.as_str())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        detached::spawn(&exe, &["--endpoint", endpoint.as_str()])
+            .with_context(|| format!("starting {}", exe.display()))
     }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("--endpoint")
+            .arg(endpoint.as_str())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0);
+        cmd.spawn()
+            .with_context(|| format!("starting {}", exe.display()))?;
+        Ok(())
     }
-    cmd.spawn()
-        .with_context(|| format!("starting {}", exe.display()))?;
-    Ok(())
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod detached {
+    //! Start the daemon without inheriting any handle. `std::process`
+    //! passes every inheritable handle to the child, including the pipe a
+    //! caller reads our output from (`jve ... | findstr`, a script, an IDE
+    //! task); the long-lived daemon would hold it open and the caller would
+    //! wait forever.
+
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CreateProcessW, DETACHED_PROCESS,
+        PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    /// Quote one argument the way `CommandLineToArgvW` reads it back.
+    pub(crate) fn quote(arg: &str, out: &mut String) {
+        out.push('"');
+        let mut backslashes = 0;
+        for c in arg.chars() {
+            match c {
+                '\\' => backslashes += 1,
+                '"' => {
+                    out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                    out.push('"');
+                    backslashes = 0;
+                    continue;
+                }
+                _ => {}
+            }
+            if c != '\\' {
+                out.extend(std::iter::repeat_n('\\', backslashes));
+                backslashes = 0;
+                out.push(c);
+            }
+        }
+        out.extend(std::iter::repeat_n('\\', backslashes * 2));
+        out.push('"');
+    }
+
+    pub fn spawn(exe: &Path, args: &[&str]) -> std::io::Result<()> {
+        let app: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut line = String::new();
+        quote(&exe.to_string_lossy(), &mut line);
+        for a in args {
+            line.push(' ');
+            quote(a, &mut line);
+        }
+        let mut line: Vec<u16> = line.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: plain-data structs (all-zero is valid); `app` and `line`
+        // are NUL-terminated and outlive the call (`line` must be mutable);
+        // both returned handles are closed.
+        unsafe {
+            let mut si: STARTUPINFOW = std::mem::zeroed();
+            si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+            let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+            let ok = CreateProcessW(
+                app.as_ptr(),
+                line.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0, // inherit no handles
+                DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+                std::ptr::null(),
+                std::ptr::null(),
+                &si,
+                &mut pi,
+            );
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        fn q(s: &str) -> String {
+            let mut out = String::new();
+            super::quote(s, &mut out);
+            out
+        }
+
+        #[test]
+        fn quoting_round_trips_backslashes_and_quotes() {
+            assert_eq!(q(r"C:\Program Files\x.exe"), r#""C:\Program Files\x.exe""#);
+            assert_eq!(q(r"\\.\pipe\a"), r#""\\.\pipe\a""#);
+            assert_eq!(q(r"dir\"), r#""dir\\""#);
+            assert_eq!(q(r#"a"b"#), r#""a\"b""#);
+            assert_eq!(q(r#"a\"b"#), r#""a\\\"b""#);
+        }
+    }
 }
 
 fn daemon_path() -> anyhow::Result<PathBuf> {
@@ -827,6 +995,22 @@ mod tests {
                 .command,
             Cmd::Sites
         ));
+    }
+
+    #[test]
+    fn helper_commands_parse() {
+        for (arg, want) in [
+            ("status", HelperCmd::Status),
+            ("install", HelperCmd::Install),
+            ("uninstall", HelperCmd::Uninstall),
+            ("sync", HelperCmd::Sync),
+        ] {
+            let c = Cli::try_parse_from(["jve", "helper", arg]).expect("helper");
+            assert!(
+                matches!(c.command, Cmd::Helper { action } if action == want),
+                "{arg}"
+            );
+        }
     }
 
     #[test]
