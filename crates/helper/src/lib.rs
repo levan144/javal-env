@@ -83,7 +83,13 @@ fn write(path: &Path, old: &str, text: &str) -> Result<(), HelperError> {
     let backup = path.with_extension("javal-env.bak");
     let read_only = match fs::metadata(path) {
         Ok(m) => {
+            // `fs::copy` copies attributes too: a backup taken while the
+            // hosts file was read-only would refuse the next copy.
+            if backup.exists() {
+                let _ = set_read_only(&backup, false);
+            }
             fs::copy(path, &backup).map_err(HelperError::io("backing up", path))?;
+            let _ = set_read_only(&backup, false);
             m.permissions().readonly()
         }
         Err(_) => false,
@@ -258,5 +264,30 @@ mod tests {
         let dir = tempfile::tempdir().expect("tmp");
         let r = call(&dir.path().join("hosts"), ME, "nope", json!(null));
         assert_eq!(r.error.expect("err").code, code::METHOD_NOT_FOUND);
+    }
+
+    #[test]
+    fn read_only_hosts_file_is_updated_twice_and_stays_read_only() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("hosts");
+        fs::write(&path, "127.0.0.1 localhost\r\n").expect("hosts");
+        set_read_only(&path, true).expect("read-only");
+        set_names(&path, ME, &["a.test".to_owned()]).expect("first write");
+        assert!(fs::metadata(&path).expect("meta").permissions().readonly());
+        // The backup must not inherit the flag, or this second write fails.
+        set_read_only(&path, false).expect("writable");
+        set_names(&path, ME, &["b.test".to_owned()]).expect("second write");
+        let text = fs::read_to_string(&path).expect("read");
+        assert!(
+            text.contains("b.test") && !text.contains("a.test"),
+            "{text}"
+        );
+        let backup = path.with_extension("javal-env.bak");
+        assert!(
+            !fs::metadata(&backup)
+                .expect("backup")
+                .permissions()
+                .readonly()
+        );
     }
 }
