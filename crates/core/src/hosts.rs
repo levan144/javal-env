@@ -79,18 +79,55 @@ fn markers(owner: &str) -> (String, String) {
     (format!("{BEGIN} {owner}"), format!("{END} {owner}"))
 }
 
+/// Which lines of `lines` belong to managed blocks (markers included).
+/// `is_begin` / `is_end` pick the markers. A BEGIN without a later END
+/// covers only its own line, so a damaged block never swallows the rest
+/// of the file.
+fn block_lines(
+    lines: &[&str],
+    is_begin: impl Fn(&str) -> bool,
+    is_end: impl Fn(&str) -> bool,
+) -> Vec<bool> {
+    let mut managed = vec![false; lines.len()];
+    let mut i = 0;
+    while i < lines.len() {
+        if is_begin(lines[i].trim()) {
+            match (i + 1..lines.len()).find(|&j| is_end(lines[j].trim())) {
+                Some(j) => {
+                    managed[i..=j].iter_mut().for_each(|m| *m = true);
+                    i = j + 1;
+                    continue;
+                }
+                None => managed[i] = true,
+            }
+        }
+        i += 1;
+    }
+    managed
+}
+
+/// `hosts` without the lines `managed` marks, line endings kept.
+fn keep_unmanaged(lines: &[&str], managed: &[bool]) -> String {
+    lines
+        .iter()
+        .zip(managed)
+        .filter(|(_, m)| !**m)
+        .map(|(l, _)| *l)
+        .collect()
+}
+
 /// The names in `owner`'s block of `hosts`.
 pub fn names_of(hosts: &str, owner: &str) -> Vec<String> {
     let (begin, end) = markers(owner);
-    let mut inside = false;
+    let lines: Vec<&str> = hosts.split_inclusive('\n').collect();
+    let managed = block_lines(&lines, |t| t == begin, |t| t == end);
     let mut out = BTreeSet::new();
-    for line in hosts.lines() {
+    for (line, m) in lines.iter().zip(&managed) {
         let t = line.trim();
-        if t == begin {
-            inside = true;
-        } else if t == end {
-            inside = false;
-        } else if inside && let Some(name) = t.split_whitespace().nth(1) {
+        if *m
+            && !t.starts_with('#')
+            && let Some(name) = t.split_whitespace().nth(1)
+        {
             out.insert(name.to_owned());
         }
     }
@@ -106,22 +143,9 @@ pub fn with_block(hosts: &str, owner: &str, names: &[String]) -> Result<String, 
     }
     let (begin, end) = markers(owner);
     let nl = if hosts.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut out = String::with_capacity(hosts.len());
-    let mut inside = false;
-    for line in hosts.split_inclusive('\n') {
-        let t = line.trim();
-        if t == begin {
-            inside = true;
-            continue;
-        }
-        if inside {
-            if t == end {
-                inside = false;
-            }
-            continue;
-        }
-        out.push_str(line);
-    }
+    let lines: Vec<&str> = hosts.split_inclusive('\n').collect();
+    let managed = block_lines(&lines, |t| t == begin, |t| t == end);
+    let mut out = keep_unmanaged(&lines, &managed);
     if names.is_empty() {
         return Ok(out);
     }
@@ -140,23 +164,9 @@ pub fn with_block(hosts: &str, owner: &str, names: &[String]) -> Result<String, 
 
 /// `hosts` with every Javal Env block removed (used on uninstall).
 pub fn without_any_block(hosts: &str) -> String {
-    let mut out = String::with_capacity(hosts.len());
-    let mut inside = false;
-    for line in hosts.split_inclusive('\n') {
-        let t = line.trim();
-        if t.starts_with(BEGIN) {
-            inside = true;
-            continue;
-        }
-        if inside {
-            if t.starts_with(END) {
-                inside = false;
-            }
-            continue;
-        }
-        out.push_str(line);
-    }
-    out
+    let lines: Vec<&str> = hosts.split_inclusive('\n').collect();
+    let managed = block_lines(&lines, |t| t.starts_with(BEGIN), |t| t.starts_with(END));
+    keep_unmanaged(&lines, &managed)
 }
 
 #[cfg(test)]
@@ -240,6 +250,18 @@ mod tests {
                 .expect("empty")
                 .starts_with("# BEGIN")
         );
+    }
+
+    #[test]
+    fn a_block_without_end_never_swallows_the_file() {
+        let damaged = format!("{BEGIN} {ME}\n127.0.0.1 a.test\n10.0.0.5 intranet\n");
+        let out = with_block(&damaged, ME, &v(&["b.test"])).expect("ok");
+        assert!(out.contains("10.0.0.5 intranet"), "{out}");
+        assert!(out.contains("127.0.0.1 a.test"), "unmarked lines are kept");
+        assert_eq!(names_of(&out, ME), v(&["b.test"]));
+        let cleaned = without_any_block(&damaged);
+        assert_eq!(cleaned, "127.0.0.1 a.test\n10.0.0.5 intranet\n");
+        assert!(names_of(&damaged, ME).is_empty());
     }
 
     #[test]

@@ -26,14 +26,9 @@ pub const SERVICE_DESCRIPTION: &str =
 /// One writer at a time across all connections.
 static WRITE: Mutex<()> = Mutex::new(());
 
-/// The system hosts file.
-pub fn hosts_path() -> PathBuf {
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-    PathBuf::from(root)
-        .join("System32")
-        .join("drivers")
-        .join("etc")
-        .join("hosts")
+/// The hosts file under a system folder (`C:\Windows\System32`).
+pub fn hosts_path(system_dir: &Path) -> PathBuf {
+    system_dir.join("drivers").join("etc").join("hosts")
 }
 
 fn read(path: &Path) -> Result<String, String> {
@@ -45,25 +40,31 @@ fn read(path: &Path) -> Result<String, String> {
     }
 }
 
-/// Write `text` over `path` in place, keeping the file's ACL and
-/// attributes. A copy of the original is kept once as `hosts.javal-env.bak`.
+/// Replace `path` with `text` without ever leaving it half written: the
+/// new text goes to a temporary file in the same folder (so it inherits the
+/// folder's permissions, like the stock hosts file) and is renamed over the
+/// original. The previous content is kept as `hosts.javal-env.bak`.
 fn write(path: &Path, old: &str, text: &str) -> Result<(), String> {
     if old == text {
         return Ok(());
     }
     let backup = path.with_extension("javal-env.bak");
-    if !backup.exists() && path.exists() {
+    if path.exists() {
         fs::copy(path, &backup).map_err(|e| format!("backing up {}: {e}", path.display()))?;
     }
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)
-        .map_err(|e| format!("opening {}: {e}", path.display()))?;
-    f.write_all(text.as_bytes())
-        .and_then(|()| f.sync_all())
-        .map_err(|e| format!("writing {}: {e}", path.display()))
+    let tmp = path.with_extension("javal-env.tmp");
+    let written = fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    });
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("writing {}: {e}", tmp.display()));
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("replacing {}: {e}", path.display())
+    })
 }
 
 /// Replace `owner`'s block with `names`. Returns the names now mapped.
@@ -154,11 +155,10 @@ mod tests {
         let text = fs::read_to_string(&path).expect("read");
         assert!(text.starts_with("127.0.0.1 localhost\r\n"));
         assert!(text.contains("127.0.0.1 blog.test"));
-        assert!(
-            fs::read_to_string(path.with_extension("javal-env.bak"))
-                .expect("backup")
-                .eq("127.0.0.1 localhost\r\n")
-        );
+        // The backup holds the content before the last change.
+        let backup = fs::read_to_string(path.with_extension("javal-env.bak")).expect("backup");
+        assert!(backup.contains("shop.test") && !backup.contains("blog.test"));
+        assert!(!path.with_extension("javal-env.tmp").exists());
 
         // Real websites and injected lines are refused; the file is unchanged.
         for bad in ["google.com", "a.test\n127.0.0.1 google.com"] {

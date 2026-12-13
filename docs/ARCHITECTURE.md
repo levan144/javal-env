@@ -223,20 +223,30 @@ Only administrators may write the hosts file, so a small Windows service does it
   swap the program that runs as SYSTEM), registers an auto-start service and starts it.
   `helper.uninstall` stops and deletes it and removes every Javal Env hosts block.
 - **Protocol:** JSON-RPC on `\\.\pipe\javal-env-helper`. The pipe DACL allows SYSTEM and
-  administrators full access and interactive users read/write; remote clients are
-  rejected. Methods: `helper.ping`, `helper.get_hosts`, `helper.set_hosts {names}`.
+  administrators full access; interactive users may read and write data but not create
+  pipe instances (`0x12018b`, no `FILE_CREATE_PIPE_INSTANCE`), so no user can serve the
+  name. Remote clients are rejected. Methods: `helper.ping`, `helper.get_hosts`, `helper.set_hosts {names}`.
 - **Scope:** the helper only ever writes `127.0.0.1 <name>` and `::1 <name>` lines, for
   lowercase names under `.test` or `.localhost` (checked by `javal_env_core::hosts`), at
   most 1000 per user. It cannot point any name at another address or touch other lines.
 - **Per user:** each caller gets its own block, `# BEGIN javal-env <SID>` ...
   `# END javal-env <SID>`. The SID comes from the client process token
   (`GetNamedPipeClientProcessId`), never from the request, so one user cannot change
-  another's names.
-- **Writes:** read, replace the block, write in place (keeps the file's ACL), only when
-  something changed; the original is copied once to `hosts.javal-env.bak`. A hosts file
-  that is not UTF-8 is left alone with an error.
+  another's names. The SID is read from the pipe's client token
+  (`ImpersonateNamedPipeClient` at identification level, reverted at once), not from a
+  process id that could be reused.
+- **Writes:** only when something changed: the previous file is copied to
+  `hosts.javal-env.bak`, the new text is written to a temporary file in `etc` and renamed
+  over `hosts`, so a crash never leaves it half written. A BEGIN marker without its END
+  covers only its own line, so a damaged block never swallows the rest of the file. A
+  hosts file that is not UTF-8 is left alone with an error.
+- **Paths** come from Windows (`SHGetKnownFolderPath`, `GetSystemDirectoryW`), never from
+  `%ProgramFiles%` or `%SystemRoot%`, which the elevated installer inherits from the user.
 - **Daemon side:** syncs all site domains on start and after `sites.add` / `sites.remove`
-  (no polling), with a 5 s timeout. If the helper is missing, adding a `.test` site
+  (no polling), with a 5 s timeout, under the daemon's change lock so an older list never
+  lands after a newer one. If any site file fails to load, the hosts file is left as it
+  is (a partial list would drop names). A helper that answers with an error still counts
+  as running. A declined admin prompt is reported as cancelled. If the helper is missing, adding a `.test` site
   returns a warning; `.localhost` names need no helper in most browsers.
 - macOS and Linux: no helper yet; `hosts.*` explain how to add the lines by hand.
 

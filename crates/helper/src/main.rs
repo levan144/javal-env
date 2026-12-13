@@ -66,9 +66,64 @@ mod windows {
 
     /// Where the service binary lives: a folder only administrators can
     /// write, so a normal process cannot swap the program that runs as SYSTEM.
-    fn install_dir() -> PathBuf {
-        let root = std::env::var_os("ProgramFiles").unwrap_or_else(|| "C:\\Program Files".into());
-        PathBuf::from(root).join("Javal").join("Env").join("helper")
+    /// Asked from Windows, not from `%ProgramFiles%`, which a user can override.
+    fn install_dir() -> anyhow::Result<PathBuf> {
+        Ok(folders::program_files()?
+            .join("Javal")
+            .join("Env")
+            .join("helper"))
+    }
+
+    fn hosts() -> anyhow::Result<PathBuf> {
+        Ok(hosts_path(&folders::system()?))
+    }
+
+    #[allow(unsafe_code)]
+    mod folders {
+        //! System folders from Windows itself, never from environment
+        //! variables (the elevated installer inherits the user's).
+
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        use std::path::PathBuf;
+
+        use anyhow::bail;
+        use windows_sys::Win32::System::Com::CoTaskMemFree;
+        use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+        use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath};
+
+        pub fn program_files() -> anyhow::Result<PathBuf> {
+            let mut raw: *mut u16 = std::ptr::null_mut();
+            // SAFETY: on success Windows returns a NUL-terminated string that
+            // we copy and free with CoTaskMemFree, as documented; on failure
+            // the pointer must still be freed and may be null.
+            unsafe {
+                let hr =
+                    SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, std::ptr::null_mut(), &mut raw);
+                if hr < 0 || raw.is_null() {
+                    CoTaskMemFree(raw.cast());
+                    bail!("Windows did not return the Program Files folder ({hr:#x})");
+                }
+                let mut n = 0;
+                while *raw.add(n) != 0 {
+                    n += 1;
+                }
+                let path = OsString::from_wide(std::slice::from_raw_parts(raw, n));
+                CoTaskMemFree(raw.cast());
+                Ok(PathBuf::from(path))
+            }
+        }
+
+        pub fn system() -> anyhow::Result<PathBuf> {
+            let mut buf = [0u16; 512];
+            // SAFETY: the buffer and its length match; the return value is the
+            // number of characters written (0 on failure, larger if too small).
+            let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+            if n == 0 || n >= buf.len() {
+                bail!("Windows did not return the system folder");
+            }
+            Ok(PathBuf::from(OsString::from_wide(&buf[..n])))
+        }
     }
 
     fn manager() -> anyhow::Result<ServiceManager> {
@@ -114,7 +169,7 @@ mod windows {
     fn install() -> anyhow::Result<()> {
         let manager = manager()?;
         remove_service(&manager)?;
-        let dir = install_dir();
+        let dir = install_dir()?;
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let target = dir.join("javal-env-helper.exe");
         let me = std::env::current_exe().context("finding this program")?;
@@ -151,8 +206,8 @@ mod windows {
     fn uninstall() -> anyhow::Result<()> {
         let manager = manager()?;
         remove_service(&manager)?;
-        remove_all(&hosts_path()).map_err(anyhow::Error::msg)?;
-        let dir = install_dir();
+        remove_all(&hosts()?).map_err(anyhow::Error::msg)?;
+        let dir = install_dir()?;
         let _ = std::fs::remove_file(dir.join("javal-env-helper.exe"));
         let _ = std::fs::remove_dir(&dir);
         println!("removed {SERVICE_DISPLAY_NAME} and its hosts entries");
@@ -210,7 +265,7 @@ mod windows {
         let mut listener = Listener::bind_for_interactive_users(&endpoint)
             .await
             .context("creating the helper pipe")?;
-        let hosts = Arc::new(hosts_path());
+        let hosts = Arc::new(hosts()?);
         loop {
             tokio::select! {
                 accepted = listener.accept() => {

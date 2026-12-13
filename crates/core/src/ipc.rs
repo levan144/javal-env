@@ -298,12 +298,15 @@ mod platform {
         }
 
         /// The helper service's pipe: SYSTEM and administrators get full
-        /// access, signed-in (interactive) users may read and write. The
+        /// access; signed-in (interactive) users may read and write data
+        /// but not create pipe instances (0x12018b = FILE_GENERIC_READ |
+        /// FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES, without
+        /// FILE_CREATE_PIPE_INSTANCE), so no user can serve the name. The
         /// helper checks who is calling with [`client_sid`].
         pub async fn bind_for_interactive_users(endpoint: &Endpoint) -> Result<Self, IpcError> {
             Self::bind_secured(
                 endpoint,
-                security::PipeSecurity::from_sddl("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)")?,
+                security::PipeSecurity::from_sddl("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12018b;;;IU)")?,
             )
         }
 
@@ -437,48 +440,67 @@ mod platform {
             unsafe { process_user_sid(GetCurrentProcess()) }
         }
 
+        /// The caller's identity from the pipe itself (its token at
+        /// identification level), not from a process id that could be reused.
         pub fn client_sid(pipe: &NamedPipeServer) -> std::io::Result<String> {
             use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
-            use windows_sys::Win32::System::Threading::{
-                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-            };
-            let mut pid = 0u32;
-            // SAFETY: `pipe` is a connected pipe handle owned by `pipe`; the
-            // process handle is checked and closed before returning.
+            use windows_sys::Win32::Security::RevertToSelf;
+            use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+            // SAFETY: `pipe` is a connected pipe handle. Impersonation covers
+            // only the token lookup on this thread and is reverted before any
+            // other work; the token handle is closed by `token_user_sid`.
             unsafe {
-                if GetNamedPipeClientProcessId(pipe.as_raw_handle() as HANDLE, &mut pid) == 0 {
+                if ImpersonateNamedPipeClient(pipe.as_raw_handle() as HANDLE) == 0 {
                     return Err(std::io::Error::last_os_error());
                 }
-                let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-                if process.is_null() {
-                    return Err(std::io::Error::last_os_error());
+                let mut token: HANDLE = ptr::null_mut();
+                // OpenAsSelf: check access as the service, not the client.
+                let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token);
+                let open_error = std::io::Error::last_os_error();
+                if RevertToSelf() == 0 {
+                    // Never keep running as someone else.
+                    std::process::abort();
                 }
-                let sid = process_user_sid(process);
-                CloseHandle(process);
-                sid
+                if opened == 0 {
+                    return Err(open_error);
+                }
+                token_user_sid(token)
             }
         }
 
         /// # Safety
         /// `process` must be a valid process handle with query access.
         unsafe fn process_user_sid(process: HANDLE) -> std::io::Result<String> {
-            // SAFETY: standard token query sequence; every handle and buffer
-            // is checked and released before returning.
+            let mut token: HANDLE = ptr::null_mut();
+            // SAFETY: the caller guarantees `process`; `token` is closed by
+            // `token_user_sid`.
             unsafe {
-                let mut token: HANDLE = ptr::null_mut();
                 if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
                     return Err(std::io::Error::last_os_error());
                 }
+                token_user_sid(token)
+            }
+        }
+
+        /// SID string of a token's user. Closes `token`.
+        ///
+        /// # Safety
+        /// `token` must be a valid token handle with TOKEN_QUERY access.
+        unsafe fn token_user_sid(token: HANDLE) -> std::io::Result<String> {
+            // SAFETY: standard token query sequence; every handle and buffer
+            // is checked and released before returning.
+            unsafe {
                 let mut len = 0u32;
                 GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut len);
                 // u64 storage keeps the buffer aligned for TOKEN_USER.
                 let mut buf = vec![0u64; (len as usize).div_ceil(8)];
                 let ok =
                     GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len);
+                let error = std::io::Error::last_os_error();
                 CloseHandle(token);
                 if ok == 0 {
-                    return Err(std::io::Error::last_os_error());
+                    return Err(error);
                 }
                 let user = &*(buf.as_ptr().cast::<TOKEN_USER>());
                 let mut wide: *mut u16 = ptr::null_mut();

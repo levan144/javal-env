@@ -46,6 +46,8 @@ pub struct State {
     /// clients cannot race on the same folders.
     changes: Mutex<()>,
     supervisor: Supervisor,
+    /// Where the hosts helper listens (tests turn it off).
+    helper: std::sync::Mutex<hosts::Helper>,
 }
 
 impl State {
@@ -59,7 +61,21 @@ impl State {
             shutdown,
             changes: Mutex::new(()),
             supervisor: Supervisor::default(),
+            helper: std::sync::Mutex::new(hosts::Helper::system()),
         })
+    }
+
+    /// Never talk to the machine's hosts helper (tests, so they cannot touch
+    /// a developer's real hosts entries).
+    pub fn disable_hosts_helper(&self) {
+        *self.helper.lock().unwrap_or_else(|e| e.into_inner()) = hosts::Helper::none();
+    }
+
+    fn helper(&self) -> hosts::Helper {
+        self.helper
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// The service supervisor (tests start services through it directly).
@@ -88,8 +104,10 @@ pub async fn serve(mut listener: Listener, state: Arc<State>) -> Result<(), IpcE
     info!(endpoint = %state.endpoint, "daemon listening");
     // Line up the hosts file once; later syncs follow site changes.
     let paths = state.paths.clone();
+    let startup = state.clone();
     tokio::spawn(async move {
-        let st = hosts::sync(&paths).await;
+        let _guard = startup.changes.lock().await;
+        let st = hosts::sync(&paths, &startup.helper()).await;
         if st.supported && !st.helper {
             info!(reason = ?st.warnings, "site names not synced to the hosts file");
         }
@@ -318,7 +336,7 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
                 match blocking(move || sites::add(&paths, p)).await {
                     Ok(mut info) => {
                         info.warnings.extend(apply_sites(state).await);
-                        let st = hosts::sync(&state.paths).await;
+                        let st = hosts::sync(&state.paths, &state.helper()).await;
                         info.warnings.extend(hosts::site_warning(&st, &info.domain));
                         to_value(info)
                     }
@@ -336,7 +354,7 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
                     Ok(()) => {
                         let warnings = apply_sites(state).await;
                         // Drops the name; nothing to say if the helper is absent.
-                        hosts::sync(&state.paths).await;
+                        hosts::sync(&state.paths, &state.helper()).await;
                         to_value(SiteRemoved { warnings })
                     }
                     Err(e) => Err(e),
@@ -344,10 +362,10 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
             }
             Err(e) => Err(e),
         },
-        method::HOSTS_STATUS => to_value(hosts::current(&state.paths).await),
+        method::HOSTS_STATUS => to_value(hosts::current(&state.paths, &state.helper()).await),
         method::HOSTS_SYNC => {
             let _guard = state.changes.lock().await;
-            to_value(hosts::sync(&state.paths).await)
+            to_value(hosts::sync(&state.paths, &state.helper()).await)
         }
         method::HELPER_INSTALL | method::HELPER_UNINSTALL => {
             let install = req.method == method::HELPER_INSTALL;
@@ -355,17 +373,19 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
             match blocking(move || hosts::run_installer(install)).await {
                 Ok(()) if install => {
                     // The service needs a moment to open its pipe.
-                    let mut st = hosts::sync(&state.paths).await;
+                    let _guard = state.changes.lock().await;
+                    let helper = state.helper();
+                    let mut st = hosts::sync(&state.paths, &helper).await;
                     for _ in 0..20 {
                         if st.helper {
                             break;
                         }
                         tokio::time::sleep(Duration::from_millis(250)).await;
-                        st = hosts::sync(&state.paths).await;
+                        st = hosts::sync(&state.paths, &helper).await;
                     }
                     to_value(st)
                 }
-                Ok(()) => to_value(hosts::current(&state.paths).await),
+                Ok(()) => to_value(hosts::current(&state.paths, &state.helper()).await),
                 Err(e) => Err(e),
             }
         }
