@@ -6,8 +6,10 @@
 
 pub mod dbadmin;
 pub mod dbauth;
+pub mod events;
 pub mod hosts;
 pub mod installer;
+pub mod metrics;
 pub mod modules;
 pub mod phpmyadmin;
 pub mod process;
@@ -22,10 +24,11 @@ use std::time::{Duration, Instant};
 use javal_env_core::ipc::{IpcError, Listener, ServerStream, read_message, write_message};
 use javal_env_core::paths::Paths;
 use javal_env_core::rpc::{
-    DbCreateParams, DbPasswordParams, Id, InstallParams, InstalledResult, LogsParams, LogsResult,
-    ModuleParams, ModulesResult, PingResult, RemoveParams, Request, Response, RpcError,
+    DbCreateParams, DbPasswordParams, Event, Id, InstallParams, InstalledResult, LogsParams,
+    LogsResult, METRICS_INTERVAL_MS, MetricsHistoryParams, MetricsHistoryResult, ModuleParams,
+    ModulesResult, Notification, PingResult, RemoveParams, Request, Response, RpcError,
     ServiceParams, ServicesResult, SiteAddParams, SiteParams, SiteRemoved, SitesResult,
-    StatusResult, ToolFilter, code, method,
+    StatusResult, ToolFilter, TopicsParams, TopicsResult, code, method,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -49,7 +52,9 @@ pub struct State {
     /// Installs, removals and module switches run one at a time so two
     /// clients cannot race on the same folders.
     changes: Mutex<()>,
-    supervisor: Supervisor,
+    supervisor: Arc<Supervisor>,
+    /// CPU and memory sampling (runs only while followed).
+    metrics: Arc<metrics::Metrics>,
     /// Where the hosts helper listens (tests turn it off).
     helper: std::sync::Mutex<hosts::Helper>,
 }
@@ -64,7 +69,8 @@ impl State {
             shim_exe,
             shutdown,
             changes: Mutex::new(()),
-            supervisor: Supervisor::default(),
+            supervisor: Arc::new(Supervisor::default()),
+            metrics: Arc::new(metrics::Metrics::default()),
             helper: std::sync::Mutex::new(hosts::Helper::system()),
         })
     }
@@ -159,12 +165,26 @@ where
 {
     let mut stream = BufReader::new(stream);
     let mut stop = state.shutdown_signal();
+    // Events for this connection; written between replies.
+    let (tx, mut events) = tokio::sync::mpsc::channel::<Event>(EVENT_QUEUE);
+    let mut subs = events::Subscriptions::new(tx);
     loop {
         // Replies are written before this point, so a client that asked for
         // shutdown still gets its answer before the connection closes.
         let next = tokio::select! {
-            next = read_message(&mut stream) => next,
+            next = read_message(&mut stream) => Incoming::Message(next),
+            Some(ev) = events.recv() => Incoming::Event(ev),
             _ = stop.wait_for(|s| *s) => return Ok(()),
+        };
+        let next = match next {
+            Incoming::Message(m) => m,
+            Incoming::Event(ev) => {
+                match Notification::event(&ev) {
+                    Ok(n) => write_message(stream.get_mut(), &n).await?,
+                    Err(e) => warn!(error = %e, "could not encode event"),
+                }
+                continue;
+            }
         };
         let raw: Value = match next {
             Ok(Some(v)) => v,
@@ -177,10 +197,60 @@ where
             Err(e) => return Err(e),
         };
         let resp = match serde_json::from_value::<Request>(raw) {
+            Ok(req) if req.method == method::EVENTS_SUBSCRIBE => {
+                subscribe(req, &state, &mut subs, true).await
+            }
+            Ok(req) if req.method == method::EVENTS_UNSUBSCRIBE => {
+                subscribe(req, &state, &mut subs, false).await
+            }
             Ok(req) => dispatch(req, &state).await,
             Err(e) => Response::err(None, RpcError::new(code::INVALID_REQUEST, e.to_string())),
         };
         write_message(stream.get_mut(), &resp).await?;
+    }
+}
+
+/// What woke a connection up.
+enum Incoming {
+    Message(Result<Option<Value>, IpcError>),
+    Event(Event),
+}
+
+/// Events a connection may have waiting before the daemon stops reading
+/// sources for it (status changes then arrive as `lagged`).
+const EVENT_QUEUE: usize = 256;
+
+/// `events.subscribe` / `events.unsubscribe`, which belong to one
+/// connection and so are not in [`dispatch`].
+async fn subscribe(
+    req: Request,
+    state: &Arc<State>,
+    subs: &mut events::Subscriptions,
+    on: bool,
+) -> Response {
+    if req.jsonrpc != "2.0" {
+        return Response::err(
+            Some(req.id),
+            RpcError::new(code::INVALID_REQUEST, "jsonrpc must be \"2.0\""),
+        );
+    }
+    let p = match params::<TopicsParams>(req.params) {
+        Ok(p) => p,
+        Err(e) => return Response::err(Some(req.id), e),
+    };
+    let done = if on {
+        subs.subscribe(state, &p.topics).await
+    } else {
+        subs.unsubscribe(&p.topics);
+        Ok(())
+    };
+    match done.and_then(|()| {
+        to_value(TopicsResult {
+            topics: subs.topics(),
+        })
+    }) {
+        Ok(v) => Response::ok(req.id, v),
+        Err(e) => Response::err(Some(req.id), e),
     }
 }
 
@@ -338,6 +408,13 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
                     .await
                     .and_then(|lines| to_value(LogsResult { lines }))
             }
+            Err(e) => Err(e),
+        },
+        method::METRICS_HISTORY => match params::<MetricsHistoryParams>(req.params) {
+            Ok(p) => to_value(MetricsHistoryResult {
+                interval_ms: METRICS_INTERVAL_MS,
+                samples: state.metrics.history(p.service.as_deref()),
+            }),
             Err(e) => Err(e),
         },
         method::SITES_LIST => {

@@ -66,6 +66,8 @@ jve disable apache       # removes shims; installed versions stay
 jve services            # state, version, ports, pid
 jve start nginx         # http://127.0.0.1/ shows the welcome page
 jve logs nginx -n 50
+jve logs nginx -f       # keep printing new lines
+jve top                 # live CPU and memory per service
 jve restart nginx
 jve stop nginx
 ```

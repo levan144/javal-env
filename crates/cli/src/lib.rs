@@ -15,10 +15,11 @@ use javal_env_core::paths::Paths;
 use javal_env_core::registry::{SignatureFile, key_id, sign};
 use javal_env_core::resolve::resolve_binary;
 use javal_env_core::rpc::{
-    AvailableResult, DbCreateParams, DbCredentials, DbPasswordParams, HostsStatus, InstallParams,
-    InstallResult, InstalledResult, LogsParams, LogsResult, ModuleInfo, ModuleParams,
-    ModulesResult, RemoveParams, ServiceInfo, ServiceParams, ServicesResult, SiteAddParams,
-    SiteInfo, SiteParams, SiteRemoved, SitesResult, StatusResult, TlsStatus, ToolFilter, method,
+    AvailableResult, DbCreateParams, DbCredentials, DbPasswordParams, Event, HostsStatus,
+    InstallParams, InstallResult, InstalledResult, LogsParams, LogsResult, ModuleInfo,
+    ModuleParams, ModulesResult, RemoveParams, ServiceInfo, ServiceParams, ServicesResult,
+    SiteAddParams, SiteInfo, SiteParams, SiteRemoved, SitesResult, StatusResult, TlsStatus,
+    ToolFilter, TopicsParams, method, topic,
 };
 use serde_json::Value;
 
@@ -111,7 +112,12 @@ enum Cmd {
         /// Number of lines.
         #[arg(long, short = 'n', default_value_t = 50)]
         lines: usize,
+        /// Keep printing new lines as they are written (Ctrl+C to stop).
+        #[arg(long, short = 'f')]
+        follow: bool,
     },
+    /// Live CPU and memory of running services (Ctrl+C to stop).
+    Top,
     /// List sites.
     Sites,
     /// Add or remove a site.
@@ -512,8 +518,22 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Logs { service, lines } => {
+        Cmd::Logs {
+            service,
+            lines,
+            follow,
+        } => {
             let mut c = client(&endpoint).await?;
+            if follow {
+                // Subscribe first so no line is missed between the two calls.
+                c.call(
+                    method::EVENTS_SUBSCRIBE,
+                    serde_json::to_value(TopicsParams {
+                        topics: vec![format!("{}{service}", topic::LOGS_PREFIX)],
+                    })?,
+                )
+                .await?;
+            }
             let r: LogsResult = c
                 .call_as(
                     method::SERVICES_LOGS,
@@ -530,7 +550,58 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     println!("{l}");
                 }
             }
+            if follow {
+                loop {
+                    match c.next_event().await? {
+                        Event::Log { lines, .. } if cli.json => {
+                            println!("{}", serde_json::to_string(&LogsResult { lines })?);
+                        }
+                        Event::Log { lines, .. } => {
+                            for l in &lines {
+                                println!("{l}");
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Top => {
+            let mut c = client(&endpoint).await?;
+            c.call(
+                method::EVENTS_SUBSCRIBE,
+                serde_json::to_value(TopicsParams {
+                    topics: vec![topic::METRICS.into()],
+                })?,
+            )
+            .await?;
+            loop {
+                let Event::Metrics { samples } = c.next_event().await? else {
+                    continue;
+                };
+                if cli.json {
+                    println!("{}", serde_json::to_string(&samples)?);
+                    continue;
+                }
+                println!(
+                    "{:<20} {:>6} {:>10} {:>5}",
+                    "SERVICE", "CPU", "MEMORY", "PROCS"
+                );
+                if samples.is_empty() {
+                    println!("(no services running)");
+                }
+                for s in &samples {
+                    println!(
+                        "{:<20} {:>5.1}% {:>10} {:>5}",
+                        s.service,
+                        s.cpu_percent,
+                        human_bytes(s.memory_bytes),
+                        s.processes
+                    );
+                }
+                println!();
+            }
         }
         Cmd::Sites => {
             let mut c = client(&endpoint).await?;
@@ -733,6 +804,22 @@ fn print_service(s: &ServiceInfo) {
         s.version.as_deref().unwrap_or("-"),
         ports.join(","),
     );
+}
+
+/// `1536` -> `1.5 KiB`.
+fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    let mut v = n as f64;
+    let mut unit = 0;
+    while v >= 1024.0 && unit < UNITS.len() - 1 {
+        v /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.1} {}", UNITS[unit])
+    }
 }
 
 /// Connect to the daemon, starting it first if it is not running.
@@ -1058,7 +1145,21 @@ mod tests {
     #[test]
     fn service_commands_parse() {
         let c = Cli::try_parse_from(["jve", "logs", "nginx", "-n", "20"]).expect("logs");
-        assert!(matches!(c.command, Cmd::Logs { lines: 20, .. }));
+        assert!(matches!(
+            c.command,
+            Cmd::Logs {
+                lines: 20,
+                follow: false,
+                ..
+            }
+        ));
+        let c = Cli::try_parse_from(["jve", "logs", "nginx", "-f"]).expect("follow");
+        assert!(matches!(c.command, Cmd::Logs { follow: true, .. }));
+        let c = Cli::try_parse_from(["jve", "top"]).expect("top");
+        assert!(matches!(c.command, Cmd::Top));
+        assert_eq!(human_bytes(512), "512 B");
+        assert_eq!(human_bytes(1536), "1.5 KiB");
+        assert_eq!(human_bytes(3 * 1024 * 1024 * 1024), "3.0 GiB");
         let c = Cli::try_parse_from(["jve", "db", "mariadb"]).expect("db");
         assert!(matches!(c.command, Cmd::Db { service, action: None } if service == "mariadb"));
         let c = Cli::try_parse_from(["jve", "db", "postgresql", "password", "--user", "app"])

@@ -15,11 +15,11 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::process::Command;
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, broadcast, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use crate::process::{Group, prepare, prepare_service, set_named_event};
+use crate::process::{Group, Usage, prepare, prepare_service, set_named_event};
 
 /// Crashes allowed within [`CRASH_WINDOW`] before giving up.
 pub const MAX_CRASHES: u32 = 5;
@@ -80,10 +80,37 @@ impl Status {
     }
 }
 
+/// State of one service shared between the supervisor and its task.
+#[derive(Debug)]
+struct Shared {
+    name: String,
+    status: StdMutex<Status>,
+    /// Processes of the current run, for metrics.
+    group: StdMutex<Option<Arc<Group>>>,
+    events: broadcast::Sender<String>,
+}
+
+impl Shared {
+    fn get(&self) -> Status {
+        lock(&self.status).clone()
+    }
+
+    /// Change the status and tell subscribers (by service name).
+    fn set(&self, status: Status) {
+        *lock(&self.status) = status;
+        // No receivers is fine: nobody follows `services`.
+        let _ = self.events.send(self.name.clone());
+    }
+
+    fn set_group(&self, group: Option<Arc<Group>>) {
+        *lock(&self.group) = group;
+    }
+}
+
 #[derive(Debug)]
 struct Entry {
     spec: ServiceSpec,
-    status: Arc<StdMutex<Status>>,
+    shared: Arc<Shared>,
     stop: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
 }
@@ -108,6 +135,8 @@ pub struct Supervisor {
     entries: Mutex<HashMap<String, Entry>>,
     backoff_base: Duration,
     stop_timeout: Duration,
+    /// Names of services whose status changed.
+    events: broadcast::Sender<String>,
 }
 
 impl Default for Supervisor {
@@ -135,7 +164,33 @@ impl Supervisor {
             entries: Mutex::new(HashMap::new()),
             backoff_base,
             stop_timeout,
+            events: broadcast::channel(256).0,
         }
+    }
+
+    /// Names of services as their status changes (each change once).
+    pub fn subscribe(&self) -> broadcast::Receiver<String> {
+        self.events.subscribe()
+    }
+
+    /// CPU and memory of every service with live processes.
+    pub async fn usage(&self) -> Vec<(String, Usage)> {
+        let groups: Vec<(String, Arc<Group>)> = {
+            let entries = self.entries.lock().await;
+            entries
+                .iter()
+                .filter_map(|(n, e)| lock(&e.shared.group).clone().map(|g| (n.clone(), g)))
+                .collect()
+        };
+        // Reading /proc or the job takes a moment; not under the lock.
+        tokio::task::spawn_blocking(move || {
+            groups
+                .into_iter()
+                .filter_map(|(n, g)| g.usage().ok().map(|u| (n, u)))
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
     }
 
     /// Current status of `name`.
@@ -143,7 +198,7 @@ impl Supervisor {
         let entries = self.entries.lock().await;
         entries
             .get(name)
-            .map(|e| lock(&e.status).clone())
+            .map(|e| e.shared.get())
             .unwrap_or(Status::Stopped)
     }
 
@@ -152,7 +207,7 @@ impl Supervisor {
     pub async fn start(&self, spec: ServiceSpec) -> Result<Status, SuperviseError> {
         let mut entries = self.entries.lock().await;
         if let Some(e) = entries.get(&spec.name) {
-            let current = lock(&e.status).clone();
+            let current = e.shared.get();
             if matches!(
                 current,
                 Status::Running { .. } | Status::Restarting { .. } | Status::Stopping
@@ -180,20 +235,26 @@ impl Supervisor {
             service: spec.name.clone(),
             message,
         })?;
-        let status = Arc::new(StdMutex::new(Status::Running {
+        let shared = Arc::new(Shared {
+            name: spec.name.clone(),
+            status: StdMutex::new(Status::Stopped),
+            group: StdMutex::new(Some(first.group.clone())),
+            events: self.events.clone(),
+        });
+        shared.set(Status::Running {
             pid: first.pid,
             since: now_secs(),
-        }));
+        });
         let (stop_tx, stop_rx) = watch::channel(false);
         let name = spec.name.clone();
         let timings = (self.backoff_base, self.stop_timeout);
-        let task = tokio::spawn(run(spec.clone(), first, status.clone(), stop_rx, timings));
-        let now = lock(&status).clone();
+        let task = tokio::spawn(run(spec.clone(), first, shared.clone(), stop_rx, timings));
+        let now = shared.get();
         entries.insert(
             name,
             Entry {
                 spec,
-                status,
+                shared,
                 stop: stop_tx,
                 task: Some(task),
             },
@@ -213,8 +274,8 @@ impl Supervisor {
             if let Some(t) = e.spec.stop_timeout {
                 backstop = backstop.max(t * 3);
             }
-            if !matches!(*lock(&e.status), Status::Failed { .. } | Status::Stopped) {
-                *lock(&e.status) = Status::Stopping;
+            if !matches!(e.shared.get(), Status::Failed { .. } | Status::Stopped) {
+                e.shared.set(Status::Stopping);
             }
             let _ = e.stop.send(true);
             e.task.take()
@@ -235,7 +296,7 @@ impl Supervisor {
     pub async fn active_spec(&self, name: &str) -> Option<ServiceSpec> {
         let entries = self.entries.lock().await;
         let e = entries.get(name)?;
-        let live = !matches!(*lock(&e.status), Status::Stopped | Status::Failed { .. });
+        let live = !matches!(e.shared.get(), Status::Stopped | Status::Failed { .. });
         live.then(|| e.spec.clone())
     }
 
@@ -244,7 +305,7 @@ impl Supervisor {
         let entries = self.entries.lock().await;
         entries
             .iter()
-            .filter(|(_, e)| !matches!(*lock(&e.status), Status::Stopped | Status::Failed { .. }))
+            .filter(|(_, e)| !matches!(e.shared.get(), Status::Stopped | Status::Failed { .. }))
             .filter(|(_, e)| {
                 e.spec.version_dir.as_deref() == Some(dir) || e.spec.program.starts_with(dir)
             })
@@ -270,7 +331,7 @@ impl Supervisor {
 #[derive(Debug)]
 struct Spawned {
     child: tokio::process::Child,
-    group: Group,
+    group: Arc<Group>,
     pid: u32,
 }
 
@@ -307,14 +368,18 @@ fn spawn_once(spec: &ServiceSpec) -> Result<Spawned, String> {
     let pid = child.id().unwrap_or_default();
     let group = Group::adopt(&child).map_err(|e| format!("controlling process {pid}: {e}"))?;
     info!(service = %spec.name, pid, "service started");
-    Ok(Spawned { child, group, pid })
+    Ok(Spawned {
+        child,
+        group: Arc::new(group),
+        pid,
+    })
 }
 
 /// Supervise one service until asked to stop.
 async fn run(
     spec: ServiceSpec,
     mut current: Spawned,
-    status: Arc<StdMutex<Status>>,
+    status: Arc<Shared>,
     mut stop: watch::Receiver<bool>,
     (backoff_base, stop_timeout): (Duration, Duration),
 ) {
@@ -334,47 +399,50 @@ async fn run(
                 spec.stop_timeout.unwrap_or(stop_timeout),
             )
             .await;
-            *lock(&status) = Status::Stopped;
+            status.set_group(None);
+            status.set(Status::Stopped);
             info!(service = %spec.name, "service stopped");
             return;
         };
         // Make sure no orphaned children keep ports open.
         current.group.kill();
+        status.set_group(None);
         let now = Instant::now();
         crashes.retain(|t| now.duration_since(*t) < CRASH_WINDOW);
         crashes.push(now);
         let count = u32::try_from(crashes.len()).unwrap_or(u32::MAX);
         warn!(service = %spec.name, %detail, crashes = count, "service exited");
         if count >= MAX_CRASHES {
-            *lock(&status) = Status::Failed {
+            status.set(Status::Failed {
                 message: format!(
                     "exited {count} times in {} s (last: {detail}); see {}",
                     CRASH_WINDOW.as_secs(),
                     spec.log.display()
                 ),
-            };
+            });
             return;
         }
-        *lock(&status) = Status::Restarting { crashes: count };
+        status.set(Status::Restarting { crashes: count });
         let delay = (backoff_base * 2u32.saturating_pow(count - 1)).min(Duration::from_secs(30));
         let stopped = tokio::select! {
             _ = tokio::time::sleep(delay) => false,
             _ = stop.wait_for(|s| *s) => true,
         };
         if stopped {
-            *lock(&status) = Status::Stopped;
+            status.set(Status::Stopped);
             return;
         }
         match spawn_once(&spec) {
             Ok(next) => {
-                *lock(&status) = Status::Running {
+                status.set_group(Some(next.group.clone()));
+                status.set(Status::Running {
                     pid: next.pid,
                     since: now_secs(),
-                };
+                });
                 current = next;
             }
             Err(message) => {
-                *lock(&status) = Status::Failed { message };
+                status.set(Status::Failed { message });
                 return;
             }
         }
