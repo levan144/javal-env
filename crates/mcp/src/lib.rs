@@ -292,84 +292,102 @@ impl JavalEnvMcp {
     /// on purpose (a password the agent asked for), which is kept.
     async fn run<F, Fut>(&self, tool: &str, args: Value, job: F) -> Result<CallToolResult, McpError>
     where
-        F: FnOnce(DaemonClient) -> Fut,
-        Fut: Future<Output = Result<(Value, Vec<String>), IpcError>>,
+        F: FnOnce(DaemonClient) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(Value, Vec<String>), IpcError>> + Send + 'static,
     {
         let started = Instant::now();
         let changes = needs(tool) > Level::Read;
-        // Secrets are fetched first, so a failed job is still redacted.
-        let (client, secrets) = match self.connect().await {
+        // Secrets are fetched first, so a failed job is still redacted;
+        // secrets in the arguments (a chosen password) are hidden too.
+        let (client, mut secrets) = match self.connect().await {
             Ok(mut c) => {
                 let secrets = self.known_secrets(&mut c).await;
                 (Ok(c), secrets)
             }
             Err(e) => (Err(e), Vec::new()),
         };
-        let redactor = Redactor::new(secrets.clone());
-        let logged_args = redactor.json(&args);
-        let write = |status, error: Option<&str>, millis| {
-            self.audit.write(&Record {
+        let arg_secrets = redact::secrets_in(&args);
+        let logged_args = Redactor::new(secrets.clone()).json(&args);
+        let audit = self.audit.clone();
+        let level = self.opts.level.as_str();
+        let tool = tool.to_owned();
+        let write = move |status, error: Option<&str>, millis| {
+            audit.write(&Record {
                 at: audit::now_millis(),
-                tool,
-                level: self.opts.level.as_str(),
+                tool: &tool,
+                level,
                 arguments: &logged_args,
                 status,
                 error,
                 millis,
             })
         };
-        let audit_error = |e: std::io::Error| {
-            format!(
-                "cannot write the audit log {}: {e}",
-                self.audit.path().display()
-            )
+        let audit_path = self.audit.path().to_path_buf();
+        let audit_error = move |e: std::io::Error| {
+            format!("cannot write the audit log {}: {e}", audit_path.display())
         };
         // A change is logged before it runs: if that fails, it does not run.
         if changes && client.is_ok() {
             write(Status::Started, None, None)
-                .map_err(|e| McpError::internal_error(audit_error(e), None))?;
+                .map_err(|e| McpError::internal_error(audit_error.clone()(e), None))?;
         }
-        let outcome = match client {
-            Ok(c) => job(c).await,
-            Err(e) => Err(e),
-        };
-        let (result, error) = match outcome {
-            Ok((value, keep)) => {
-                let hide: Vec<String> = secrets
-                    .iter()
-                    .filter(|s| !keep.contains(s))
-                    .cloned()
-                    .collect();
-                let r = Redactor::new(hide);
-                let mut shown = r.json(&value);
-                // Restore what the agent asked to see (masked by key above).
-                restore(&mut shown, &value, &keep);
-                (reply(&shown), None)
+        let me = self.clone();
+        // In its own task, so a call the client cancels still finishes and
+        // gets its closing audit line.
+        let task = tokio::spawn(async move {
+            let outcome = match client {
+                Ok(c) => job(c).await,
+                Err(e) => Err(e),
+            };
+            let (result, error) = match outcome {
+                Ok((value, keep)) => {
+                    let hide: Vec<String> = secrets
+                        .iter()
+                        .filter(|s| !keep.contains(s))
+                        .cloned()
+                        .collect();
+                    let mut shown = Redactor::new(hide).json(&value);
+                    // Restore what the agent asked to see (masked above); a
+                    // URL holds it percent-encoded.
+                    let keep: Vec<String> = keep
+                        .iter()
+                        .flat_map(|k| [k.clone(), redact::url_encoded(k)])
+                        .collect();
+                    restore(&mut shown, &value, &keep);
+                    (reply(&shown), None)
+                }
+                Err(e) => {
+                    // A failed change may have set a password the daemon
+                    // then names in its error: read the secrets again.
+                    if changes && let Ok(mut c) = me.connect().await {
+                        secrets.extend(me.known_secrets(&mut c).await);
+                    }
+                    secrets.extend(arg_secrets);
+                    let msg = Redactor::new(secrets).text(&e.to_string());
+                    (
+                        CallToolResult::error(vec![ContentBlock::text(msg.clone())]),
+                        Some(msg),
+                    )
+                }
+            };
+            let status = if error.is_some() {
+                Status::Failed
+            } else {
+                Status::Ok
+            };
+            let millis = Some(started.elapsed().as_millis());
+            if let Err(e) = write(status, error.as_deref(), millis) {
+                if !changes {
+                    return Err(McpError::internal_error(audit_error(e), None));
+                }
+                // The change already ran and its `started` line is in the
+                // log: report the real outcome so the agent does not repeat it.
+                eprintln!("javal-env mcp: {}", audit_error(e));
             }
-            Err(e) => {
-                // The agent sees the daemon's reason; its secrets stay hidden.
-                let msg = redactor.text(&e.to_string());
-                (
-                    CallToolResult::error(vec![ContentBlock::text(msg.clone())]),
-                    Some(msg),
-                )
-            }
-        };
-        let status = if error.is_some() {
-            Status::Failed
-        } else {
-            Status::Ok
-        };
-        let millis = Some(started.elapsed().as_millis());
-        if let Err(e) = write(status, error.as_deref(), millis) {
-            if !changes {
-                return Err(McpError::internal_error(audit_error(e), None));
-            }
-            // The change already ran and its `started` line is in the log:
-            // report the real outcome so the agent does not repeat it.
-            eprintln!("javal-env mcp: {}", audit_error(e));
-        }
-        Ok(result)
+            Ok(result)
+        });
+        task.await
+            .map_err(|e| McpError::internal_error(format!("tool call failed: {e}"), None))?
     }
 
     async fn simple(
@@ -455,7 +473,7 @@ impl JavalEnvMcp {
     }
 
     #[tool(
-        description = "CPU and memory of each running service right now. Takes about 2 seconds: the daemon samples only while someone asks.",
+        description = "CPU and memory of each running service right now. Takes 2 to 4 seconds: the daemon samples only while someone asks.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn metrics(&self) -> Result<CallToolResult, McpError> {
@@ -473,7 +491,7 @@ impl JavalEnvMcp {
             let wait = Duration::from_millis(METRICS_INTERVAL_MS * 3 + 1000);
             let mut latest = Vec::new();
             let mut seen = 0;
-            let _ = tokio::time::timeout(wait, async {
+            tokio::time::timeout(wait, async {
                 while seen < 2 {
                     if let Event::Metrics { samples } = c.next_event().await? {
                         latest = samples;
@@ -482,7 +500,13 @@ impl JavalEnvMcp {
                 }
                 Ok::<_, IpcError>(())
             })
-            .await;
+            .await
+            .map_err(|_| {
+                IpcError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("no CPU sample from the daemon within {} s", wait.as_secs()),
+                ))
+            })??;
             let by_service: serde_json::Map<String, Value> = latest
                 .into_iter()
                 .map(|s| Ok((s.service.clone(), serde_json::to_value(s)?)))
@@ -637,10 +661,10 @@ impl JavalEnvMcp {
     }
 
     #[tool(
-        description = "Serve a folder as a local site at <name>.test (HTTP and HTTPS), optionally with PHP. Returns its URLs.",
+        description = "Serve a folder as a local site at <name>.test (HTTP and HTTPS), optionally with PHP. Returns its URLs. A site with the same name is replaced (check list_sites first).",
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             idempotent_hint = false,
             open_world_hint = false
         )
@@ -741,7 +765,7 @@ impl JavalEnvMcp {
     }
 
     #[tool(
-        description = "Create a database, best with its own user limited to it. The reply has the user's password and a connection URL, for the app's settings (.env).",
+        description = "Create a database, best with its own new user limited to it. The reply has the user's password and a connection URL, for the app's settings (.env). An existing user is refused below the `full` level (its password would change).",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -754,8 +778,15 @@ impl JavalEnvMcp {
         Parameters(a): Parameters<CreateDbArg>,
     ) -> Result<CallToolResult, McpError> {
         let with_user = a.user.is_some();
-        let params =
-            strip_nulls(json!({ "service": a.service, "database": a.database, "user": a.user }));
+        // Changing an existing user's password needs `full`, as in
+        // set_database_password.
+        let new_only = self.opts.level < Level::Full;
+        let params = strip_nulls(json!({
+            "service": a.service,
+            "database": a.database,
+            "user": a.user,
+            "require_new_user": new_only.then_some(true),
+        }));
         self.run("create_database", params.clone(), move |mut c| async move {
             let v = c.call(method::DB_CREATE, params).await?;
             // A new user's password is the point of the call; without a user

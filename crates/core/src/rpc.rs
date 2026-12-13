@@ -401,6 +401,10 @@ pub struct DbCreateParams {
     /// Password for `user`; random when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
+    /// Refuse when `user` already exists instead of resetting its password
+    /// (the MCP server below its `full` level).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_new_user: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

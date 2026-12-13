@@ -45,15 +45,19 @@ struct Setup {
 
 /// A daemon with a MariaDB superuser password and a log that mentions it.
 async fn daemon() -> Setup {
+    daemon_with(ROOT_PASSWORD).await
+}
+
+async fn daemon_with(root_password: &str) -> Setup {
     let dir = tempfile::tempdir().expect("tempdir");
     let paths = Paths::under(dir.path());
     let state_dir = paths.data_dir().join("services").join("mariadb");
     std::fs::create_dir_all(state_dir.join("data")).expect("mariadb data");
-    std::fs::write(state_dir.join("password"), ROOT_PASSWORD).expect("password");
+    std::fs::write(state_dir.join("password"), root_password).expect("password");
     std::fs::create_dir_all(paths.logs_dir()).expect("logs");
     std::fs::write(
         paths.logs_dir().join("mariadb.log"),
-        format!("ready\nconnect mysql://root:{ROOT_PASSWORD}@127.0.0.1:3307/\nlogin with {ROOT_PASSWORD}\n"),
+        format!("ready\nconnect mysql://root:{root_password}@127.0.0.1:3307/\nlogin with {root_password}\n"),
     )
     .expect("log");
 
@@ -234,6 +238,18 @@ async fn secrets_are_masked_below_full() {
     .await;
     let audit = std::fs::read_to_string(audit_path(&s)).expect("audit");
     assert!(!audit.contains(ROOT_PASSWORD), "{audit}");
+}
+
+#[tokio::test]
+async fn a_common_word_password_does_not_hide_names() {
+    // A dev setup with the password `mariadb`.
+    let s = daemon_with("mariadb").await;
+    let c = client(&s, Level::Change).await;
+    let st = text(&call(&c, "list_services", json!({})).await);
+    assert!(st.contains("\"mariadb\""), "service name intact: {st}");
+    let logs = text(&call(&c, "service_logs", json!({"service": "mariadb"})).await);
+    assert!(logs.contains("login with [redacted]"), "{logs}");
+    assert!(!logs.contains("root:mariadb@"), "{logs}");
 }
 
 #[tokio::test]

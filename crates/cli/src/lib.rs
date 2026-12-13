@@ -512,6 +512,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         database,
                         user,
                         password,
+                        require_new_user: false,
                     })?,
                 ),
             };

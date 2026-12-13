@@ -175,6 +175,17 @@ async fn admin_on_a_running_server(state: &State, bin: &Path, svc: &Path) {
     assert!(script.contains("GRANT ALL PRIVILEGES ON `shop`.* TO 'shop'@'::1';"));
     assert_eq!(script.matches("ALTER USER").count(), 1, "{script}");
 
+    // Asked for a new user only, an existing one is refused.
+    let e = admin(
+        state,
+        method::DB_CREATE,
+        json!({"database": "blog", "user": "olduser", "require_new_user": true}),
+    )
+    .await
+    .error
+    .expect("existing user refused");
+    assert!(e.message.contains("already exists"), "{}", e.message);
+
     // An existing user gets the given password, and a warning.
     let r = admin(
         state,

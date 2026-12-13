@@ -27,8 +27,9 @@ pub struct Redactor {
 }
 
 impl Redactor {
-    /// Every known secret is masked by value whatever its length: a short
-    /// password may also mask an ordinary word, which is the safe side.
+    /// Every known secret is masked by value whatever its length, but only
+    /// as a whole token: a password `postgres` hides `:postgres@`, not the
+    /// service name `postgresql`.
     pub fn new(secrets: impl IntoIterator<Item = String>) -> Self {
         let mut secrets: Vec<String> = secrets.into_iter().filter(|s| !s.is_empty()).collect();
         // Longest first, so a secret that contains another is masked whole.
@@ -42,7 +43,7 @@ impl Redactor {
         let mut out = text.to_string();
         for s in &self.secrets {
             if out.contains(s.as_str()) {
-                out = out.replace(s.as_str(), MASK);
+                out = replace_tokens(&out, s);
             }
         }
         mask_url_passwords(&mask_pairs(&out))
@@ -59,6 +60,10 @@ impl Redactor {
                     .map(|(k, x)| {
                         let x = if is_secret_key(k) && !x.is_null() {
                             Value::String(MASK.into())
+                        } else if IDENT_KEYS.contains(&k.as_str()) && x.is_string() {
+                            // Names the agent passes back to tools; a user
+                            // called like its password stays usable.
+                            x.clone()
                         } else {
                             self.json(x)
                         };
@@ -69,6 +74,67 @@ impl Redactor {
             other => other.clone(),
         }
     }
+}
+
+/// Keys whose string values are names, never secrets.
+const IDENT_KEYS: [&str; 8] = [
+    "name", "service", "user", "module", "tool", "database", "domain", "id",
+];
+
+/// Replace `secret` in `text` where it stands as a whole token: not right
+/// after or before a letter, digit or `_`.
+fn replace_tokens(text: &str, secret: &str) -> String {
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut prev: Option<char> = None;
+    while let Some(i) = rest.find(secret) {
+        let before = rest[..i].chars().next_back().or(prev);
+        let after = rest[i + secret.len()..].chars().next();
+        out.push_str(&rest[..i]);
+        if word(before) || word(after) {
+            out.push_str(secret);
+        } else {
+            out.push_str(MASK);
+        }
+        prev = secret.chars().next_back();
+        rest = &rest[i + secret.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// String values under secret-looking keys in `v` (a password the agent
+/// passed in, for example).
+pub fn secrets_in(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    match v {
+        Value::Array(a) => a.iter().for_each(|x| out.extend(secrets_in(x))),
+        Value::Object(o) => {
+            for (k, x) in o {
+                match x {
+                    Value::String(s) if is_secret_key(k) => out.push(s.clone()),
+                    _ => out.extend(secrets_in(x)),
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// `secret` as it appears in a connection URL (percent-encoded like the
+/// daemon's `dbauth::url`).
+pub fn url_encoded(secret: &str) -> String {
+    let mut out = String::new();
+    for b in secret.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn is_secret_key(k: &str) -> bool {
@@ -187,6 +253,15 @@ mod tests {
             r.text("plain text"),
             "plain text",
             "an empty secret masks nothing"
+        );
+    }
+
+    #[test]
+    fn helpers() {
+        assert_eq!(url_encoded("p@ss!"), "p%40ss%21");
+        assert_eq!(
+            secrets_in(&json!({"service": "x", "password": "pw1", "a": [{"token": "t"}]})),
+            ["t", "pw1"]
         );
     }
 

@@ -84,7 +84,14 @@ impl Audit {
         if fs::metadata(&self.path).is_ok_and(|m| m.len() >= MAX_BYTES) {
             let mut old = self.path.clone().into_os_string();
             old.push(".1");
-            fs::rename(&self.path, old)?;
+            // On Windows a viewer holding the log blocks the rename; keep
+            // appending rather than failing every call.
+            if let Err(e) = fs::rename(&self.path, &old) {
+                eprintln!(
+                    "javal-env mcp: cannot rotate {}: {e}; still appending",
+                    self.path.display()
+                );
+            }
         }
         let mut line = serde_json::to_vec(record).map_err(io::Error::other)?;
         line.push(b'\n');
