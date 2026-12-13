@@ -20,6 +20,7 @@
 //! stop_args = ["-p", "{state}/", "-s", "quit"]   # optional graceful stop
 //! reload_args = ["-p", "{state}/", "-s", "reload"] # optional config reload
 //! stop_event = "MySQLShutdown{pid}"   # Windows: named event that asks for a clean stop
+//! reload_event = "ap{pid}_restart"    # Windows: named event that reloads (instead of reload_args)
 //! ports = [80, 443]            # checked before start
 //! config = "nginx"             # built-in config the daemon renders first
 //! ```
@@ -147,6 +148,10 @@ pub struct ServiceTemplate {
     /// Run `binary` with these arguments to reload config without a restart.
     #[serde(default)]
     pub reload_args: Option<Vec<String>>,
+    /// Windows only: name of an event that reloads the config; `{pid}` is
+    /// replaced with the process id. Used instead of `reload_args` there.
+    #[serde(default)]
+    pub reload_event: Option<String>,
     #[serde(default)]
     pub ports: Vec<u16>,
     /// Name of a built-in config the daemon writes before each start.
@@ -221,6 +226,14 @@ impl Manifest {
             {
                 return Err(bad(format!(
                     "service `{}` stop_event `{e}` must contain {{pid}} and only letters, digits and `_`",
+                    s.name
+                )));
+            }
+            if let Some(e) = &s.reload_event
+                && !is_valid_stop_event(e)
+            {
+                return Err(bad(format!(
+                    "service `{}` reload_event `{e}` must contain {{pid}} and only letters, digits and `_`",
                     s.name
                 )));
             }
@@ -483,6 +496,15 @@ ports = [8080]
         let ctl = text.replace("ports = [8080]", "stop_binary = \"webctl\"\nports = [8080]");
         let m2 = Manifest::parse("web.toml", &ctl).expect("stop_binary");
         assert_eq!(m2.services[0].stop_binary.as_deref(), Some("webctl"));
+        let ev = text.replace(
+            "ports = [8080]",
+            "reload_event = \"web{pid}_reload\"\nports = [8080]",
+        );
+        let m3 = Manifest::parse("web.toml", &ev).expect("reload_event");
+        assert_eq!(
+            m3.services[0].reload_event.as_deref(),
+            Some("web{pid}_reload")
+        );
         let got = expand_arg(
             &s.args[1],
             Path::new("/v/web/1.0"),
@@ -499,6 +521,14 @@ ports = [8080]
             text.replace(
                 "ports = [8080]",
                 "stop_binary = \"../evil\"\nports = [8080]",
+            ),
+            text.replace(
+                "ports = [8080]",
+                "reload_event = \"Global\\\\x{pid}\"\nports = [8080]",
+            ),
+            text.replace(
+                "ports = [8080]",
+                "reload_event = \"reload\"\nports = [8080]",
             ),
         ] {
             assert!(Manifest::parse("bad.toml", &bad).is_err(), "{bad}");

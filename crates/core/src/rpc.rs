@@ -334,6 +334,10 @@ pub struct LogsResult {
     pub lines: Vec<String>,
 }
 
+fn default_server() -> String {
+    "nginx".to_owned()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SiteInfo {
     pub name: String,
@@ -348,8 +352,12 @@ pub struct SiteInfo {
     /// PHP pool service (`php-8.3`) that serves it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool: Option<String>,
+    /// Web server that serves it (`nginx` or `apache`).
+    #[serde(default = "default_server")]
+    pub server: String,
+    /// `http://<domain>/`, with the port for Apache sites (`:8080`).
     pub url: String,
-    /// `https://<domain>/`, served with a certificate from the local CA.
+    /// `https://<domain>/` (Apache: `:8443`), with a certificate from the local CA.
     #[serde(default)]
     pub https_url: String,
     /// Problems that keep the site from working (missing root, PHP not installed).
@@ -373,6 +381,9 @@ pub struct SiteAddParams {
     /// PHP version request; none serves static files only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub php: Option<String>,
+    /// `nginx` (default) or `apache`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

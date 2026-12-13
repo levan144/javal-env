@@ -4,8 +4,8 @@
 //! This file has its own `main` (no libtest harness) so the same binary can
 //! be copied in as a fake `php-cgi` and a fake `nginx`:
 //! - `-b 127.0.0.1:<port> ...` listens on that port until killed (php-cgi);
-//! - `... -s reload` exits 0 at once (nginx reload);
-//! - `--fake-nginx` sleeps until killed (nginx itself).
+//! - `... -s reload` / `... -k graceful` exits 0 at once (reloads);
+//! - `--fake-server` sleeps until killed (nginx or Apache itself).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -20,18 +20,19 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args
         .iter()
-        .any(|a| a == "-b" || a == "reload" || a == "--fake-nginx")
+        .any(|a| a == "-b" || a == "reload" || a == "graceful" || a == "--fake-server")
     {
         fake(&args);
     }
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     rt.block_on(pools_follow_sites());
     rt.block_on(failed_pool_does_not_block_reload());
-    println!("pools: 2 tests passed");
+    rt.block_on(pools_follow_each_server());
+    println!("pools: 3 tests passed");
 }
 
 fn fake(args: &[String]) -> ! {
-    if args.iter().any(|a| a == "reload") {
+    if args.iter().any(|a| a == "reload" || a == "graceful") {
         std::process::exit(0);
     }
     if let Some(i) = args.iter().position(|a| a == "-b") {
@@ -59,22 +60,27 @@ async fn call(state: &State, m: &str, params: Value) -> Response {
 
 /// Start a fake nginx straight through the supervisor (no port 80 needed).
 async fn start_fake_nginx(state: &State, paths: &Paths) {
-    let version_dir = paths.versions_dir().join("nginx").join("1.0.0");
-    let program = exe(&version_dir, "nginx");
+    start_fake_server(state, paths, "nginx", "nginx").await;
+}
+
+/// Start a fake web server `name` (binary `binary`) through the supervisor.
+async fn start_fake_server(state: &State, paths: &Paths, name: &str, binary: &str) {
+    let version_dir = paths.versions_dir().join(name).join("1.0.0");
+    let program = exe(&version_dir, binary);
     std::fs::create_dir_all(version_dir.join("conf")).expect("conf");
-    let state_dir = paths.data_dir().join("services").join("nginx");
+    let state_dir = paths.data_dir().join("services").join(name);
     std::fs::create_dir_all(&state_dir).expect("state");
     state
         .supervisor()
         .start(ServiceSpec {
-            name: "nginx".into(),
+            name: name.into(),
             program,
-            args: vec!["--fake-nginx".into()],
+            args: vec!["--fake-server".into()],
             env: vec![],
             cwd: state_dir,
             stop: None,
             ports: vec![],
-            log: paths.logs_dir().join("nginx.log"),
+            log: paths.logs_dir().join(format!("{name}.log")),
             version_dir: Some(version_dir),
             stop_event: None,
             stop_timeout: None,
@@ -237,5 +243,63 @@ async fn failed_pool_does_not_block_reload() {
     );
     // The healthy pool still runs.
     assert_eq!(workers(&state).await, ["php-8.3-w1", "php-8.3-w2"]);
+    state.supervisor().stop_all().await;
+}
+
+/// A pool runs while a server that has one of its sites runs: an Apache
+/// site needs no pool while only Nginx runs, and stopping Nginx keeps the
+/// pool that Apache still uses.
+async fn pools_follow_each_server() {
+    let (_tmp, state, paths, www) = setup().await;
+    exe(&paths.versions_dir().join("php").join("8.3.9"), "php-cgi");
+    let r = call(&state, method::MODULES_ENABLE, json!({"module": "apache"})).await;
+    assert!(r.error.is_none(), "{r:?}");
+    start_fake_nginx(&state, &paths).await;
+
+    let r = call(
+        &state,
+        method::SITES_ADD,
+        json!({"name": "shop", "root": www, "php": "8.3", "server": "apache"}),
+    )
+    .await;
+    let info: javal_env_core::rpc::SiteInfo =
+        serde_json::from_value(r.result.expect("added")).expect("info");
+    assert_eq!(info.server, "apache");
+    assert_eq!(info.url, "http://shop.test:8080/");
+    assert!(workers(&state).await.is_empty(), "Apache is not running");
+    assert!(
+        !paths
+            .data_dir()
+            .join("services/nginx/sites/site-shop.conf")
+            .exists(),
+        "Nginx does not serve an Apache site"
+    );
+
+    start_fake_server(&state, &paths, "apache", "httpd").await;
+    let r = call(
+        &state,
+        method::SITES_ADD,
+        json!({"name": "docs", "root": www}),
+    )
+    .await;
+    assert!(r.error.is_none(), "{r:?}");
+    assert_eq!(workers(&state).await, ["php-8.3-w1", "php-8.3-w2"]);
+    let conf = std::fs::read_to_string(
+        paths
+            .data_dir()
+            .join("services/apache/sites/site-shop.conf"),
+    )
+    .expect("apache site");
+    assert!(conf.contains("balancer://javal_env_php_8_3"), "{conf}");
+    assert!(conf.contains("127.0.0.1:8080"), "{conf}");
+
+    // Nginx stops: Apache still needs the pool.
+    let r = call(&state, method::SERVICES_STOP, json!({"service": "nginx"})).await;
+    assert!(r.error.is_none(), "{r:?}");
+    assert_eq!(workers(&state).await.len(), 2);
+    // Apache stops: nothing needs it any more.
+    let r = call(&state, method::SERVICES_STOP, json!({"service": "apache"})).await;
+    assert!(r.error.is_none(), "{r:?}");
+    assert!(workers(&state).await.is_empty());
     state.supervisor().stop_all().await;
 }

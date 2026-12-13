@@ -30,7 +30,8 @@ async fn status_creates_nothing_and_render_creates_the_ca() {
 
     // Rendering the web server config creates the CA.
     let nginx_state = tmp.path().join("nginx");
-    javal_env_daemon::sites::render_nginx(&paths, &nginx_state, tmp.path(), true).expect("render");
+    javal_env_daemon::sites::render_sites(&paths, "nginx", &nginx_state, tmp.path(), true)
+        .expect("render");
     let st = status_of(call(&state, method::TLS_STATUS).await);
     assert!(st.exists);
     assert_eq!(st.fingerprint.as_deref().map(str::len), Some(64));

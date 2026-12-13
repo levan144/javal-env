@@ -43,10 +43,10 @@ pub fn prepare_service(cmd: &mut Command) {
     cmd.kill_on_drop(true);
 }
 
-/// Ask a process to stop by setting the named event it waits on. Only
+/// Set a named event a process waits on (to stop or reload). Only
 /// Windows has these; elsewhere this returns `Unsupported` so the caller
-/// falls back to a signal.
-pub fn request_stop_event(name: &str) -> io::Result<()> {
+/// falls back to a signal or command.
+pub fn set_named_event(name: &str) -> io::Result<()> {
     #[cfg(windows)]
     {
         windows::set_event(name)

@@ -293,8 +293,10 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
                             state.supervisor.stop(&s).await;
                         }
                         // PHP pools need both PHP and a web server.
-                        if m.tool == "php" || m.tool == "nginx" {
-                            stop_all_pools(state).await;
+                        if m.tool == "php" || SITE_SERVERS.contains(&m.tool.as_str()) {
+                            for p in sync_pools(state, None).await {
+                                warn!(problem = %p, "PHP pools after turning a module off");
+                            }
                         }
                     }
                     r.and_then(to_value)
@@ -434,7 +436,7 @@ fn rpc_err(e: installer::InstallError) -> RpcError {
 }
 
 /// Web servers that serve sites (and so need the PHP pools).
-const SITE_SERVERS: &[&str] = &["nginx"];
+const SITE_SERVERS: &[&str] = javal_env_core::site::SERVERS;
 
 async fn service_action(
     state: &State,
@@ -464,8 +466,11 @@ async fn service_action(
         let serves_sites = SITE_SERVERS.contains(&name);
         if action != method::SERVICES_START {
             state.supervisor.stop(name).await;
-            if serves_sites {
-                stop_all_pools(state).await;
+            // A restart lines the pools up when it starts again.
+            if serves_sites && action == method::SERVICES_STOP {
+                for p in sync_pools(state, None).await {
+                    warn!(problem = %p, "PHP pools after stopping {name}");
+                }
             }
         }
         // Starting a running service changes nothing (and must not rewrite
@@ -479,7 +484,7 @@ async fn service_action(
             // PHP first, so the first request already finds it. A broken
             // pool must not keep the web server (and static sites) down.
             if serves_sites {
-                problems.extend(sync_pools(state).await);
+                problems.extend(sync_pools(state, Some(name)).await);
             }
             let targets: Vec<(String, u16)> =
                 spec.ports.iter().map(|p| (spec.name.clone(), *p)).collect();
@@ -559,26 +564,27 @@ async fn stop_pool(state: &State, pool: &str) {
     }
 }
 
-async fn stop_all_pools(state: &State) {
-    for name in state.supervisor.names().await {
-        if sites::pool_of_worker(&name).is_some() {
-            state.supervisor.stop(&name).await;
-        }
-    }
-}
-
 /// Make the running pools match what the sites need: start missing ones,
 /// restart ones whose version or worker count changed, stop the rest.
 /// Returns problems instead of failing, so one bad pool does not take the
 /// web server or other pools down with it.
-async fn sync_pools(state: &State) -> Vec<String> {
+///
+/// Only sites whose web server runs need a pool; `starting` counts as
+/// running.
+async fn sync_pools(state: &State, starting: Option<&str>) -> Vec<String> {
+    let mut servers = Vec::new();
+    for server in SITE_SERVERS {
+        if Some(*server) == starting || state.supervisor.active_spec(server).await.is_some() {
+            servers.push((*server).to_owned());
+        }
+    }
     let paths = state.paths.clone();
     let wanted = blocking(move || {
         // With the PHP module off no pool runs.
-        if modules::require_enabled(&paths, "php").is_err() {
+        if servers.is_empty() || modules::require_enabled(&paths, "php").is_err() {
             return Ok(Vec::new());
         }
-        sites::needed_pools(&paths)
+        sites::needed_pools(&paths, &servers)
     })
     .await;
     let mut problems = Vec::new();
@@ -618,6 +624,7 @@ async fn sync_pools(state: &State) -> Vec<String> {
 /// line up the PHP pools and reload it. Returns what went wrong.
 async fn apply_sites(state: &State) -> Vec<String> {
     let mut problems = Vec::new();
+    let mut reload = Vec::new();
     for server in SITE_SERVERS {
         let Some(spec) = state.supervisor.active_spec(server).await else {
             continue;
@@ -626,10 +633,17 @@ async fn apply_sites(state: &State) -> Vec<String> {
             continue;
         };
         let paths = state.paths.clone();
-        let nginx_state = services::state_dir(&paths, server);
-        // Keep what the running server listens on: HTTPS only if it has 443.
-        let https = spec.ports.contains(&services::HTTPS_PORT);
-        match blocking(move || sites::render_nginx(&paths, &nginx_state, &version_dir, https)).await
+        let server_state = services::state_dir(&paths, server);
+        // Keep what the running server listens on: HTTPS only if it has
+        // its HTTPS port.
+        let https = spec
+            .ports
+            .contains(&javal_env_core::site::server_ports(server).1);
+        let owned = (*server).to_owned();
+        match blocking(move || {
+            sites::render_sites(&paths, &owned, &server_state, &version_dir, https)
+        })
+        .await
         {
             Ok(notes) => problems.extend(notes),
             Err(e) => {
@@ -637,8 +651,16 @@ async fn apply_sites(state: &State) -> Vec<String> {
                 continue;
             }
         }
-        problems.extend(sync_pools(state).await);
-        if let Err(e) = services::reload(&spec, &state.paths).await {
+        reload.push(spec);
+    }
+    // PHP first, so the reloaded servers find their pools.
+    problems.extend(sync_pools(state, None).await);
+    for spec in reload {
+        let pid = match state.supervisor.status(&spec.name).await {
+            Status::Running { pid, .. } => Some(pid),
+            _ => None,
+        };
+        if let Err(e) = services::reload(&spec, &state.paths, pid).await {
             problems.push(e.to_string());
         }
     }
