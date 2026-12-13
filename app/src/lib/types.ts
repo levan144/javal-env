@@ -127,6 +127,11 @@ export interface TlsStatus {
   warnings?: string[];
 }
 
+/** Global settings (`settings.get` / `settings.set`). */
+export interface Settings {
+  keep_databases_running: boolean;
+}
+
 export interface HostsStatus {
   supported: boolean;
   helper: boolean;

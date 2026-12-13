@@ -124,33 +124,8 @@ pub fn set_enabled(
 /// Rewrite only `[modules] enabled` in `config.toml`, keeping the rest of
 /// the file (comments included) as it is.
 fn write_enabled(path: &Path, enabled: &[String]) -> Result<()> {
-    let text = match fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(io_err(format!("reading {}", path.display()))(e)),
-    };
-    let mut doc: toml_edit::DocumentMut = text
-        .parse()
-        .map_err(|e| InstallError::Invalid(format!("invalid {}: {e}", path.display())))?;
-    let modules = doc
-        .entry("modules")
-        .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
-    let Some(table) = modules.as_table_like_mut() else {
-        return Err(InstallError::Invalid(format!(
-            "`modules` in {} must be a table",
-            path.display()
-        )));
-    };
     let array: toml_edit::Array = enabled.iter().map(String::as_str).collect();
-    table.insert("enabled", toml_edit::value(array));
-    let out = doc.to_string();
-    // Never save something that the loader would reject.
-    toml::from_str::<Config>(&out)
-        .map_err(|e| InstallError::Failed(format!("updated config would not load: {e}")))?;
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(io_err(format!("creating {}", dir.display())))?;
-    }
-    crate::installer::write_atomic(path, out.as_bytes())
+    crate::settings::write_value(path, "modules", "enabled", toml_edit::value(array))
 }
 
 /// Shim names (with the platform suffix) for the current state.

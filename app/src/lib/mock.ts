@@ -141,6 +141,7 @@ export function mockTransport(): Transport {
     permitted: [".test", ".localhost"],
   };
   let helper = false;
+  const settings = { keep_databases_running: false };
   const hostsStatus = (): HostsStatus => {
     const wanted = sites.map((x) => x.domain);
     return { supported: true, helper, wanted, mapped: helper ? wanted : [] };
@@ -266,6 +267,11 @@ export function mockTransport(): Transport {
       }
       if (p.user) passwords[p.user] = p.password ?? "Gen3ratedPassw0rd";
       return { ...creds(p.service, p.user), database: p.database };
+    },
+    "settings.get": () => structuredClone(settings),
+    "settings.set": (p) => {
+      if (typeof p.keep_databases_running === "boolean") settings.keep_databases_running = p.keep_databases_running;
+      return structuredClone(settings);
     },
     "tls.status": () => structuredClone(tls),
     "tls.trust": () => ((tls.trusted = true), (tls.exists = true), structuredClone(tls)),

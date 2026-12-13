@@ -14,6 +14,7 @@ pub mod modules;
 pub mod phpmyadmin;
 pub mod process;
 pub mod services;
+pub mod settings;
 pub mod sites;
 pub mod supervisor;
 pub mod tls;
@@ -27,8 +28,8 @@ use javal_env_core::rpc::{
     DbCreateParams, DbPasswordParams, Event, Id, InstallParams, InstalledResult, LogsParams,
     LogsResult, METRICS_INTERVAL_MS, MetricsHistoryParams, MetricsHistoryResult, ModuleParams,
     ModulesResult, Notification, PingResult, RemoveParams, Request, Response, RpcError,
-    ServiceParams, ServicesResult, SiteAddParams, SiteParams, SiteRemoved, SitesResult,
-    StatusResult, ToolFilter, TopicsParams, TopicsResult, code, method,
+    ServiceParams, ServicesResult, SettingsPatch, SiteAddParams, SiteParams, SiteRemoved,
+    SitesResult, StatusResult, ToolFilter, TopicsParams, TopicsResult, code, method,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -111,6 +112,11 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 pub async fn serve(mut listener: Listener, state: Arc<State>) -> Result<(), IpcError> {
     let mut stop = state.shutdown_signal();
     let mut connections = JoinSet::new();
+    // Before any request: a start must see databases already running.
+    let adopted = services::adopt_running(&state.paths, &state.supervisor).await;
+    if !adopted.is_empty() {
+        info!(services = ?adopted, "took over services left running");
+    }
     info!(endpoint = %state.endpoint, "daemon listening");
     // Line up the hosts file once; later syncs follow site changes.
     let paths = state.paths.clone();
@@ -148,7 +154,8 @@ pub async fn serve(mut listener: Listener, state: Arc<State>) -> Result<(), IpcE
     if drained.is_err() {
         connections.shutdown().await;
     }
-    state.supervisor.stop_all().await;
+    let keep = settings::keep_databases_running(&state.paths);
+    state.supervisor.stop_all(keep).await;
     Ok(())
 }
 
@@ -535,6 +542,22 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
                 dbadmin::create(&state.paths, &state.supervisor, p)
                     .await
                     .map_err(rpc_err)
+                    .and_then(to_value)
+            }
+            Err(e) => Err(e),
+        },
+        method::SETTINGS_GET => {
+            let paths = state.paths.clone();
+            blocking(move || settings::get(&paths))
+                .await
+                .and_then(to_value)
+        }
+        method::SETTINGS_SET => match params::<SettingsPatch>(req.params) {
+            Ok(p) => {
+                let _guard = state.changes.lock().await;
+                let paths = state.paths.clone();
+                blocking(move || settings::set(&paths, &p))
+                    .await
                     .and_then(to_value)
             }
             Err(e) => Err(e),

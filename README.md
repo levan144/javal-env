@@ -75,6 +75,14 @@ jve restart nginx
 jve stop nginx
 ```
 
+Quitting Javal Env (tray Quit or `jve daemon stop`) stops every service. To keep MariaDB and
+PostgreSQL running between restarts, turn on "Keep databases running after exit" in
+Settings, or:
+
+```sh
+jve settings --keep-databases-running on
+```
+
 ### MariaDB
 
 ```sh

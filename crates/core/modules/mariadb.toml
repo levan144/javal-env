@@ -16,4 +16,6 @@ stop_event = "MySQLShutdown{pid}"
 # InnoDB may need a while to flush on a clean shutdown.
 stop_timeout_secs = 60
 ports = [3307]
+# Databases keep running when the daemon exits; the next daemon takes over.
+outlive = true
 config = "mariadb"

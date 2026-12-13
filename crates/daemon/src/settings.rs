@@ -1,0 +1,128 @@
+//! Global settings (`settings.get` / `settings.set`), kept in `config.toml`.
+
+use std::fs;
+use std::io;
+use std::path::Path;
+
+use javal_env_core::config::Config;
+use javal_env_core::paths::Paths;
+use javal_env_core::rpc::{Settings, SettingsPatch};
+use tracing::info;
+
+use crate::installer::InstallError;
+
+type Result<T> = std::result::Result<T, InstallError>;
+
+fn load(paths: &Paths) -> Result<Config> {
+    Config::load(&paths.config_file()).map_err(|e| InstallError::Invalid(e.to_string()))
+}
+
+/// Current settings.
+pub fn get(paths: &Paths) -> Result<Settings> {
+    let c = load(paths)?;
+    Ok(Settings {
+        keep_databases_running: c.keep_databases_running(),
+    })
+}
+
+/// Apply `patch`, save it and return the new settings.
+pub fn set(paths: &Paths, patch: &SettingsPatch) -> Result<Settings> {
+    if let Some(keep) = patch.keep_databases_running {
+        write_value(
+            &paths.config_file(),
+            "services",
+            "keep_databases_running",
+            toml_edit::value(keep),
+        )?;
+        info!(keep, "keep databases running after exit");
+    }
+    get(paths)
+}
+
+/// Whether databases stay up when the daemon exits; off if the config
+/// cannot be read, so exiting stops everything.
+pub fn keep_databases_running(paths: &Paths) -> bool {
+    load(paths).is_ok_and(|c| c.keep_databases_running())
+}
+
+/// Set `[table] key = value` in the config file, keeping the rest of the
+/// file (comments included) as it is.
+pub(crate) fn write_value(
+    path: &Path,
+    table: &str,
+    key: &str,
+    value: toml_edit::Item,
+) -> Result<()> {
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(InstallError::Failed(format!(
+                "reading {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e| InstallError::Invalid(format!("invalid {}: {e}", path.display())))?;
+    let entry = doc
+        .entry(table)
+        .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
+    let Some(t) = entry.as_table_like_mut() else {
+        return Err(InstallError::Invalid(format!(
+            "`{table}` in {} must be a table",
+            path.display()
+        )));
+    };
+    t.insert(key, value);
+    let out = doc.to_string();
+    // Never save something that the loader would reject.
+    toml::from_str::<Config>(&out)
+        .map_err(|e| InstallError::Failed(format!("updated config would not load: {e}")))?;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)
+            .map_err(|e| InstallError::Failed(format!("creating {}: {e}", dir.display())))?;
+    }
+    crate::installer::write_atomic(path, out.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_keeps_other_config_and_comments() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let paths = Paths::under(dir.path());
+        let file = paths.config_file();
+        fs::create_dir_all(file.parent().expect("dir")).expect("mkdir");
+        fs::write(&file, "# mine\n[php]\nworkers = 2\n").expect("write");
+
+        assert!(
+            !get(&paths).expect("get").keep_databases_running,
+            "off by default"
+        );
+        let s = set(
+            &paths,
+            &SettingsPatch {
+                keep_databases_running: Some(true),
+            },
+        )
+        .expect("set");
+        assert!(s.keep_databases_running);
+        assert!(keep_databases_running(&paths));
+        let text = fs::read_to_string(&file).expect("read");
+        assert!(
+            text.contains("# mine") && text.contains("workers = 2"),
+            "{text}"
+        );
+
+        // An empty patch changes nothing.
+        assert!(
+            set(&paths, &SettingsPatch::default())
+                .expect("noop")
+                .keep_databases_running
+        );
+    }
+}

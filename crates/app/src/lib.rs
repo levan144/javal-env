@@ -435,7 +435,7 @@ fn on_tray_action(app: &AppHandle, action: tray::Action) {
     use tray::Action;
     let (method, params, what) = match action {
         Action::Open => return show_window(app),
-        Action::Quit => return app.exit(0),
+        Action::Quit => return quit(app),
         Action::StartDaemon => {
             let bridge = app.state::<Arc<Bridge>>().inner().clone();
             bridge.target().allow_start();
@@ -471,6 +471,23 @@ fn on_tray_action(app: &AppHandle, action: tray::Action) {
                 },
             );
         }
+    });
+}
+
+/// Quit: the daemon shuts down too, stopping its services (databases stay
+/// up only with the "keep databases running" setting), then the app exits.
+fn quit(app: &AppHandle) {
+    let app = app.clone();
+    let bridge = app.state::<Arc<Bridge>>().inner().clone();
+    tauri::async_runtime::spawn(async move {
+        // The daemon answers before it stops its services; do not hang on
+        // one that is not there.
+        let asked =
+            tokio::time::timeout(std::time::Duration::from_secs(3), bridge.shutdown_daemon()).await;
+        if !matches!(asked, Ok(Ok(_))) {
+            warn!("could not ask the service to stop; quitting anyway");
+        }
+        app.exit(0);
     });
 }
 
@@ -553,11 +570,14 @@ pub fn run() {
         .manage(MetricsFeed::default())
         .on_window_event(move |window, event| {
             // With a tray, closing only hides the window; quit from the tray.
-            if let WindowEvent::CloseRequested { api, .. } = event
-                && tray_flag.load(Ordering::Relaxed)
-            {
+            // Without one, closing is quitting, so the daemon stops too.
+            if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                hide_window(window);
+                if tray_flag.load(Ordering::Relaxed) {
+                    hide_window(window);
+                } else {
+                    quit(window.app_handle());
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![

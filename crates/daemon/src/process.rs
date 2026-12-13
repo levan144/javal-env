@@ -7,6 +7,10 @@
 //!   is in the job, so no child can escape. No console window is shown.
 //! - Unix: every service leads its own process group; stopping sends
 //!   SIGTERM to the group, then SIGKILL if it does not exit in time.
+//! - Services that outlive the daemon (databases) use a *named* job
+//!   without `KILL_ON_JOB_CLOSE` on Windows, so a new daemon can open it
+//!   again with [`Group::reattach`] and watch the process with
+//!   [`watch_exit`].
 
 #![allow(unsafe_code)]
 
@@ -85,12 +89,18 @@ pub struct Group {
 impl Group {
     /// Take control of a child spawned with [`prepare_service`]. On
     /// Windows the child is resumed here, after it joined the job; on
-    /// failure it is resumed anyway so it can be killed normally.
-    pub fn adopt(child: &Child) -> io::Result<Self> {
+    /// failure it is resumed anyway so it can be killed normally. With
+    /// `outlive`, the tree keeps running when the daemon exits.
+    pub fn adopt(child: &Child, outlive: bool) -> io::Result<Self> {
         #[cfg(windows)]
         {
             let pid = child.id().unwrap_or_default();
-            let joined = windows::Job::new().and_then(|job| {
+            let job = if outlive {
+                windows::Job::create(Some(&job_name(pid)), false)
+            } else {
+                windows::Job::new()
+            };
+            let joined = job.and_then(|job| {
                 if let Some(handle) = child.raw_handle() {
                     job.assign(handle)?;
                 }
@@ -103,9 +113,26 @@ impl Group {
         }
         #[cfg(unix)]
         {
+            let _ = outlive;
             Ok(Self {
                 pgid: child.id().and_then(|p| i32::try_from(p).ok()),
             })
+        }
+    }
+
+    /// Take control again of a tree started with `outlive` by an earlier
+    /// daemon, whose first process is `pid`.
+    pub fn reattach(pid: u32) -> io::Result<Self> {
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                job: windows::Job::open(&job_name(pid))?,
+            })
+        }
+        #[cfg(unix)]
+        {
+            let pgid = i32::try_from(pid).map_err(io::Error::other)?;
+            Ok(Self { pgid: Some(pgid) })
         }
     }
 
@@ -146,6 +173,122 @@ impl Group {
         #[cfg(all(unix, not(target_os = "linux")))]
         {
             Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+    }
+}
+
+/// Name of the job that holds a tree that outlives the daemon.
+#[cfg(windows)]
+fn job_name(pid: u32) -> String {
+    format!("Local\\javal-env-service-{pid}")
+}
+
+/// A token that tells this run of process `pid` apart from a later
+/// process that reuses the id: its start time. `None` when no process
+/// `pid` runs `program`.
+pub fn identity(pid: u32, program: &std::path::Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        windows::identity(pid, program)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        let want = std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf());
+        if exe != want {
+            return None;
+        }
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        proc_start_time(&stat)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let _ = program;
+        let pid = i32::try_from(pid).ok()?;
+        // SAFETY: kill(2) with signal 0 only checks that the process exists.
+        (unsafe { libc::kill(pid, 0) } == 0).then_some(0)
+    }
+}
+
+/// Field 22 of `/proc/<pid>/stat`: start time in clock ticks after boot.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn proc_start_time(stat: &str) -> Option<u64> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// Waits for a process that is not (or no longer) our child to exit,
+/// without polling where the OS can tell us (Windows, Linux).
+#[derive(Debug)]
+pub struct ExitWatch {
+    #[cfg(windows)]
+    inner: windows::ExitWait,
+    #[cfg(target_os = "linux")]
+    pidfd: tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
+    #[cfg(all(unix, not(target_os = "linux")))]
+    pid: i32,
+}
+
+/// Start watching `pid` for its exit.
+pub fn watch_exit(pid: u32) -> io::Result<ExitWatch> {
+    #[cfg(windows)]
+    {
+        Ok(ExitWatch {
+            inner: windows::ExitWait::new(pid)?,
+        })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let pid = libc::pid_t::try_from(pid).map_err(io::Error::other)?;
+        // SAFETY: pidfd_open(2) takes a pid and flags and returns a new
+        // file descriptor or -1; nothing else is touched.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = i32::try_from(fd).map_err(io::Error::other)?;
+        // SAFETY: `fd` was just returned by pidfd_open and is owned only here.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: `owned` is an open descriptor that the AsyncFd owns, so it
+        // stays open and the same file until the AsyncFd is dropped.
+        let pidfd = unsafe {
+            tokio::io::unix::AsyncFd::register_with_interest(owned, tokio::io::Interest::READABLE)?
+        };
+        Ok(ExitWatch { pidfd })
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        Ok(ExitWatch {
+            pid: i32::try_from(pid).map_err(io::Error::other)?,
+        })
+    }
+}
+
+impl ExitWatch {
+    /// Resolves once the process has exited.
+    pub async fn wait(&mut self) {
+        #[cfg(windows)]
+        {
+            self.inner.wait().await;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // A pidfd turns readable when the process ends; it stays so.
+            if let Ok(mut guard) = self.pidfd.readable().await {
+                guard.retain_ready();
+            }
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            // No pidfd here (macOS is not supported yet): check now and then.
+            loop {
+                // SAFETY: kill(2) with signal 0 only checks existence.
+                if unsafe { libc::kill(self.pid, 0) } != 0 {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
         }
     }
 }
@@ -326,15 +469,32 @@ mod windows {
     // kernel calls.
     unsafe impl Sync for Job {}
 
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
     impl Job {
+        /// An anonymous job that ends its tree when the daemon lets go.
         pub fn new() -> io::Result<Self> {
-            // SAFETY: null attributes and name create an anonymous job with
-            // default security; the handle is checked before use.
-            let handle = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+            Self::create(None, true)
+        }
+
+        /// A job, named so a later daemon can open it, and ending its tree
+        /// on close only with `kill_on_close`.
+        pub fn create(name: Option<&str>, kill_on_close: bool) -> io::Result<Self> {
+            let name = name.map(wide);
+            let name_ptr = name.as_ref().map_or(ptr::null(), |n| n.as_ptr());
+            // SAFETY: null attributes give default security (current user);
+            // the name is NUL-terminated and outlives the call; the handle
+            // is checked before use.
+            let handle = unsafe { CreateJobObjectW(ptr::null(), name_ptr) };
             if handle.is_null() {
                 return Err(io::Error::last_os_error());
             }
             let job = Self(handle);
+            if !kill_on_close {
+                return Ok(job);
+            }
             // SAFETY: zeroed is a valid bit pattern for this plain C struct.
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -351,6 +511,22 @@ mod windows {
                 return Err(io::Error::last_os_error());
             }
             Ok(job)
+        }
+
+        /// Open a named job made by [`Job::create`], for reading usage and
+        /// ending the tree.
+        pub fn open(name: &str) -> io::Result<Self> {
+            use windows_sys::Win32::System::JobObjects::OpenJobObjectW;
+            // JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE (SystemServices).
+            const ACCESS: u32 = 0x0004 | 0x0008;
+            let name = wide(name);
+            // SAFETY: the name is NUL-terminated and outlives the call; the
+            // handle is checked before use.
+            let handle = unsafe { OpenJobObjectW(ACCESS, 0, name.as_ptr()) };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(handle))
         }
 
         pub fn assign(&self, process: RawHandle) -> io::Result<()> {
@@ -472,6 +648,169 @@ mod windows {
         }
     }
 
+    /// Whether an open process has not exited yet.
+    ///
+    /// # Safety
+    /// `process` must be an open handle with query access.
+    unsafe fn still_active(process: HANDLE) -> bool {
+        use windows_sys::Win32::Foundation::STILL_ACTIVE;
+        use windows_sys::Win32::System::Threading::GetExitCodeProcess;
+        let mut code = 0u32;
+        // SAFETY: the caller passes an open handle; `code` is writable.
+        unsafe { GetExitCodeProcess(process, &raw mut code) != 0 && code == STILL_ACTIVE as u32 }
+    }
+
+    /// Creation time of process `pid` (100 ns units) if it runs `program`.
+    pub fn identity(pid: u32, program: &std::path::Path) -> Option<u64> {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{
+            GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
+        };
+        // SAFETY: plain values; a null handle is handled and the handle is
+        // closed below.
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 32768];
+        let mut len = u32::try_from(buf.len()).unwrap_or(0);
+        // SAFETY: four writable FILETIMEs (all-zero is valid) and a buffer of
+        // `len` u16s for the name; `process` is open and closed once.
+        let (named, timed, created) = unsafe {
+            let named = QueryFullProcessImageNameW(
+                process,
+                PROCESS_NAME_WIN32,
+                buf.as_mut_ptr(),
+                &raw mut len,
+            ) != 0;
+            let mut t: [FILETIME; 4] = std::mem::zeroed();
+            let [c, e, k, u] = &mut t;
+            let timed = GetProcessTimes(process, c, e, k, u) != 0;
+            // An exited process can still be opened while handles remain.
+            let alive = still_active(process);
+            CloseHandle(process);
+            (named && alive, timed, t[0])
+        };
+        if !named || !timed {
+            return None;
+        }
+        let image = String::from_utf16_lossy(&buf[..usize::try_from(len).unwrap_or(0)]);
+        let same = |a: &std::path::Path, b: &std::path::Path| {
+            let canon = |p: &std::path::Path| {
+                std::fs::canonicalize(p)
+                    .unwrap_or_else(|_| p.to_path_buf())
+                    .to_string_lossy()
+                    .to_lowercase()
+            };
+            canon(a) == canon(b)
+        };
+        if !same(std::path::Path::new(&image), program) {
+            return None;
+        }
+        Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+    }
+
+    /// Context of a registered wait: the callback takes the sender once.
+    type WaitContext = std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>;
+
+    /// Tells, through the thread pool (no thread of ours blocks), when a
+    /// process exits.
+    #[derive(Debug)]
+    pub struct ExitWait {
+        process: HANDLE,
+        wait: HANDLE,
+        context: *mut WaitContext,
+        exited: tokio::sync::oneshot::Receiver<()>,
+        done: bool,
+    }
+
+    // SAFETY: the handles are kernel object references usable from any
+    // thread, and the context is a Mutex only touched through it.
+    unsafe impl Send for ExitWait {}
+    // SAFETY: as above; `&self` methods do not touch the raw pointers.
+    unsafe impl Sync for ExitWait {}
+
+    unsafe extern "system" fn on_exit(context: *mut core::ffi::c_void, _timed_out: bool) {
+        // SAFETY: `context` is the WaitContext Box that ExitWait keeps alive
+        // until UnregisterWaitEx has waited for this callback to finish.
+        let ctx = unsafe { &*context.cast::<WaitContext>() };
+        if let Some(tx) = ctx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = tx.send(());
+        }
+    }
+
+    impl ExitWait {
+        pub fn new(pid: u32) -> io::Result<Self> {
+            use windows_sys::Win32::System::Threading::{
+                INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, RegisterWaitForSingleObject,
+                WT_EXECUTEONLYONCE,
+            };
+            // SAFETY: plain values; the handle is checked below.
+            let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+            if process.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let context = Box::into_raw(Box::new(std::sync::Mutex::new(Some(tx))));
+            let mut wait: HANDLE = ptr::null_mut();
+            // SAFETY: `process` is open with SYNCHRONIZE, `context` stays
+            // valid until Drop unregisters the wait, `on_exit` matches
+            // WAITORTIMERCALLBACK.
+            let ok = unsafe {
+                RegisterWaitForSingleObject(
+                    &raw mut wait,
+                    process,
+                    Some(on_exit),
+                    context.cast_const().cast(),
+                    INFINITE,
+                    WT_EXECUTEONLYONCE,
+                )
+            };
+            if ok == 0 {
+                let e = io::Error::last_os_error();
+                // SAFETY: nothing else holds these; each is released once.
+                unsafe {
+                    drop(Box::from_raw(context));
+                    CloseHandle(process);
+                }
+                return Err(e);
+            }
+            Ok(Self {
+                process,
+                wait,
+                context,
+                exited: rx,
+                done: false,
+            })
+        }
+
+        pub async fn wait(&mut self) {
+            if !self.done {
+                let _ = (&mut self.exited).await;
+                self.done = true;
+            }
+        }
+    }
+
+    impl Drop for ExitWait {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Threading::UnregisterWaitEx;
+            // SAFETY: INVALID_HANDLE_VALUE makes UnregisterWaitEx wait until
+            // a running callback has finished, so the context can be freed
+            // after it; each handle and the Box are released exactly once.
+            unsafe {
+                UnregisterWaitEx(self.wait, INVALID_HANDLE_VALUE);
+                drop(Box::from_raw(self.context));
+                CloseHandle(self.process);
+            }
+        }
+    }
+
     impl Drop for Job {
         fn drop(&mut self) {
             // SAFETY: the handle was returned by CreateJobObjectW and is
@@ -497,6 +836,42 @@ mod tests {
         assert_eq!(parse_proc_stat("1 (x) S 1"), None);
     }
 
+    #[test]
+    fn proc_start_time_field() {
+        let line = "4242 (php cgi) x) S 1 4240 4240 0 -1 4194560 100 0 0 0 \
+                    250 50 0 0 20 0 1 0 12345 104857600 3000 18446744073709551615";
+        assert_eq!(proc_start_time(line), Some(12345));
+        assert_eq!(proc_start_time("1 (x) S"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn identity_and_exit_watch_of_a_process() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        prepare_service(&mut cmd);
+        let mut child = cmd.spawn().expect("spawn sleep");
+        let pid = child.id().expect("pid");
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).expect("exe");
+        let id = identity(pid, &exe).expect("identity of a live process");
+        assert_eq!(identity(pid, &exe), Some(id), "stable");
+        assert_eq!(
+            identity(pid, std::path::Path::new("/bin/false")),
+            None,
+            "other program"
+        );
+
+        let mut watch = watch_exit(pid).expect("watch");
+        let waiting = tokio::time::timeout(std::time::Duration::from_millis(200), watch.wait());
+        assert!(waiting.await.is_err(), "still running");
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), watch.wait())
+            .await
+            .expect("exit seen");
+        assert_eq!(identity(pid, &exe), None, "gone");
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn linux_group_usage_counts_the_group() {
@@ -504,7 +879,7 @@ mod tests {
         cmd.arg("5");
         prepare_service(&mut cmd);
         let child = cmd.spawn().expect("spawn sleep");
-        let group = Group::adopt(&child).expect("adopt");
+        let group = Group::adopt(&child, false).expect("adopt");
         let u = group.usage().expect("usage");
         assert_eq!(u.processes, 1);
         assert_eq!(u.per_process.len(), 1);

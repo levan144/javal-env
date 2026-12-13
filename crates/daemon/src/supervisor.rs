@@ -5,6 +5,11 @@
 //! own is restarted with growing delays (1 s, 2 s, 4 s ... 30 s); after
 //! [`MAX_CRASHES`] crashes within [`CRASH_WINDOW`] it is marked failed and
 //! left alone until someone starts it again.
+//!
+//! Services with [`ServiceSpec::outlive`] (databases) keep running when the
+//! daemon exits: a run record (pid, start time, spec) is kept next to their
+//! data, and the next daemon takes them over with [`Supervisor::adopt`]
+//! instead of starting a second copy.
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -14,12 +19,15 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tokio::sync::{Mutex, broadcast, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use crate::process::{Group, Usage, prepare, prepare_service, set_named_event};
+use crate::process::{
+    ExitWatch, Group, Usage, identity, prepare, prepare_service, set_named_event, watch_exit,
+};
 
 /// Crashes allowed within [`CRASH_WINDOW`] before giving up.
 pub const MAX_CRASHES: u32 = 5;
@@ -30,7 +38,7 @@ pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const LOG_ROTATE_BYTES: u64 = 10 * 1024 * 1024;
 
 /// Everything needed to run one service.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceSpec {
     pub name: String,
     pub program: PathBuf,
@@ -48,6 +56,78 @@ pub struct ServiceSpec {
     pub stop_event: Option<String>,
     /// How long a clean stop may take; the supervisor default when `None`.
     pub stop_timeout: Option<Duration>,
+    /// Keep running when the daemon exits, with the run record at this
+    /// path so the next daemon can [`Supervisor::adopt`] it.
+    #[serde(default)]
+    pub outlive: Option<PathBuf>,
+}
+
+/// What a daemon leaves behind for a service that outlives it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunRecord {
+    pub pid: u32,
+    /// Start time of the process, so a reused pid is not taken for it.
+    pub identity: u64,
+    /// Unix seconds the process started.
+    pub since: u64,
+    pub spec: ServiceSpec,
+}
+
+/// The run record at `path` if its process still runs; a stale record is
+/// deleted.
+pub fn live_record(path: &Path) -> Option<RunRecord> {
+    let text = fs::read_to_string(path).ok()?;
+    let record: Option<RunRecord> = serde_json::from_str(&text).ok();
+    let live = record.filter(|r| {
+        r.spec.outlive.as_deref() == Some(path)
+            && identity(r.pid, &r.spec.program) == Some(r.identity)
+    });
+    if live.is_none() {
+        let _ = fs::remove_file(path);
+    }
+    live
+}
+
+fn write_record(spec: &ServiceSpec, pid: u32) {
+    let Some(path) = &spec.outlive else {
+        return;
+    };
+    let record = RunRecord {
+        pid,
+        identity: identity(pid, &spec.program).unwrap_or_default(),
+        since: now_secs(),
+        spec: spec.clone(),
+    };
+    let written = serde_json::to_vec_pretty(&record)
+        .map_err(std::io::Error::other)
+        .and_then(|bytes| {
+            if let Some(dir) = path.parent() {
+                fs::create_dir_all(dir)?;
+            }
+            let tmp = path.with_extension("tmp");
+            fs::write(&tmp, bytes)?;
+            fs::rename(&tmp, path)
+        });
+    if let Err(e) = written {
+        warn!(service = %spec.name, file = %path.display(), error = %e,
+            "cannot write the run record; the service will stop with the daemon");
+    }
+}
+
+fn remove_record(spec: &ServiceSpec) {
+    if let Some(path) = &spec.outlive {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// What the supervision task should do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ctl {
+    Run,
+    /// Stop the service.
+    Stop,
+    /// Let go of it, leaving it running (daemon exit, `outlive` only).
+    Release,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,7 +191,7 @@ impl Shared {
 struct Entry {
     spec: ServiceSpec,
     shared: Arc<Shared>,
-    stop: watch::Sender<bool>,
+    ctl: watch::Sender<Ctl>,
     task: Option<JoinHandle<()>>,
 }
 
@@ -245,21 +325,65 @@ impl Supervisor {
             pid: first.pid,
             since: now_secs(),
         });
-        let (stop_tx, stop_rx) = watch::channel(false);
+        Ok(self.supervise(&mut entries, spec, first, shared))
+    }
+
+    fn supervise(
+        &self,
+        entries: &mut HashMap<String, Entry>,
+        spec: ServiceSpec,
+        first: Spawned,
+        shared: Arc<Shared>,
+    ) -> Status {
+        let (ctl_tx, ctl_rx) = watch::channel(Ctl::Run);
         let name = spec.name.clone();
         let timings = (self.backoff_base, self.stop_timeout);
-        let task = tokio::spawn(run(spec.clone(), first, shared.clone(), stop_rx, timings));
+        let task = tokio::spawn(run(spec.clone(), first, shared.clone(), ctl_rx, timings));
         let now = shared.get();
         entries.insert(
             name,
             Entry {
                 spec,
                 shared,
-                stop: stop_tx,
+                ctl: ctl_tx,
                 task: Some(task),
             },
         );
-        Ok(now)
+        now
+    }
+
+    /// Take over a service an earlier daemon left running (see
+    /// [`live_record`]). Does nothing when the service is already known.
+    pub async fn adopt(&self, record: RunRecord) -> Result<Status, SuperviseError> {
+        let mut entries = self.entries.lock().await;
+        if let Some(e) = entries.get(&record.spec.name) {
+            return Ok(e.shared.get());
+        }
+        let spec = record.spec;
+        let pid = record.pid;
+        let failed = |e: std::io::Error| SuperviseError::Spawn {
+            service: spec.name.clone(),
+            message: format!("taking over process {pid}: {e}"),
+        };
+        let group = Arc::new(Group::reattach(pid).map_err(failed)?);
+        let watch = watch_exit(pid).map_err(failed)?;
+        let shared = Arc::new(Shared {
+            name: spec.name.clone(),
+            status: StdMutex::new(Status::Stopped),
+            group: StdMutex::new(Some(group.clone())),
+            events: self.events.clone(),
+        });
+        shared.set(Status::Running {
+            pid,
+            since: record.since,
+        });
+        info!(service = %spec.name, pid, "took over a running service");
+        let first = Spawned {
+            proc: Proc::Adopted(watch),
+            group,
+            pid,
+        };
+        Ok(self.supervise(&mut entries, spec, first, shared))
     }
 
     /// Stop a service and wait until its processes are gone. While this
@@ -277,7 +401,7 @@ impl Supervisor {
             if !matches!(e.shared.get(), Status::Failed { .. } | Status::Stopped) {
                 e.shared.set(Status::Stopping);
             }
-            let _ = e.stop.send(true);
+            let _ = e.ctl.send(Ctl::Stop);
             (e.task.take(), e.shared.clone())
         };
         if let Some(mut task) = task {
@@ -319,13 +443,39 @@ impl Supervisor {
             .collect()
     }
 
-    /// Stop every service (daemon shutdown).
-    pub async fn stop_all(&self) {
-        let names: Vec<String> = self.entries.lock().await.keys().cloned().collect();
-        let stops = names.iter().map(|n| self.stop(n));
-        for s in stops {
-            s.await;
+    /// Daemon shutdown: stop every service. With `keep_outliving`,
+    /// services with `outlive` are only let go of and keep running.
+    pub async fn stop_all(&self, keep_outliving: bool) {
+        let entries: Vec<(String, bool)> = self
+            .entries
+            .lock()
+            .await
+            .iter()
+            .map(|(n, e)| (n.clone(), keep_outliving && e.spec.outlive.is_some()))
+            .collect();
+        for (name, outlive) in entries {
+            if outlive {
+                self.release(&name).await;
+            } else {
+                self.stop(&name).await;
+            }
         }
+    }
+
+    /// Stop supervising `name` but leave its processes running.
+    async fn release(&self, name: &str) {
+        let task = {
+            let mut entries = self.entries.lock().await;
+            let Some(mut e) = entries.remove(name) else {
+                return;
+            };
+            let _ = e.ctl.send(Ctl::Release);
+            e.task.take()
+        };
+        if let Some(task) = task {
+            let _ = task.await;
+        }
+        info!(service = %name, "left running for the next daemon");
     }
 
     /// Names of services this supervisor knows about.
@@ -335,10 +485,33 @@ impl Supervisor {
 }
 
 #[derive(Debug)]
+enum Proc {
+    Child(Box<tokio::process::Child>),
+    /// Started by an earlier daemon; not our child.
+    Adopted(ExitWatch),
+}
+
+#[derive(Debug)]
 struct Spawned {
-    child: tokio::process::Child,
+    proc: Proc,
     group: Arc<Group>,
     pid: u32,
+}
+
+impl Spawned {
+    /// Wait for the first process to exit; returns how it ended.
+    async fn wait(&mut self) -> String {
+        match &mut self.proc {
+            Proc::Child(c) => match c.wait().await {
+                Ok(s) => s.to_string(),
+                Err(e) => e.to_string(),
+            },
+            Proc::Adopted(w) => {
+                w.wait().await;
+                "exited".into()
+            }
+        }
+    }
 }
 
 fn open_log(path: &Path) -> std::io::Result<fs::File> {
@@ -368,14 +541,20 @@ fn spawn_once(spec: &ServiceSpec) -> Result<Spawned, String> {
         cmd.env(k, v);
     }
     prepare_service(&mut cmd);
+    let outlive = spec.outlive.is_some();
+    if outlive {
+        cmd.kill_on_drop(false);
+    }
     let child = cmd
         .spawn()
         .map_err(|e| format!("running {}: {e}", spec.program.display()))?;
     let pid = child.id().unwrap_or_default();
-    let group = Group::adopt(&child).map_err(|e| format!("controlling process {pid}: {e}"))?;
+    let group =
+        Group::adopt(&child, outlive).map_err(|e| format!("controlling process {pid}: {e}"))?;
+    write_record(spec, pid);
     info!(service = %spec.name, pid, "service started");
     Ok(Spawned {
-        child,
+        proc: Proc::Child(Box::new(child)),
         group: Arc::new(group),
         pid,
     })
@@ -386,25 +565,27 @@ async fn run(
     spec: ServiceSpec,
     mut current: Spawned,
     status: Arc<Shared>,
-    mut stop: watch::Receiver<bool>,
+    mut ctl: watch::Receiver<Ctl>,
     (backoff_base, stop_timeout): (Duration, Duration),
 ) {
     let mut crashes: Vec<Instant> = Vec::new();
     loop {
         let exited = tokio::select! {
-            exit = current.child.wait() => Some(match exit {
-                Ok(s) => s.to_string(),
-                Err(e) => e.to_string(),
-            }),
-            _ = stop.wait_for(|s| *s) => None,
+            detail = current.wait() => Some(detail),
+            _ = ctl.wait_for(|c| *c != Ctl::Run) => None,
         };
         let Some(detail) = exited else {
+            if *ctl.borrow() == Ctl::Release {
+                // The processes and the run record stay for the next daemon.
+                return;
+            }
             graceful_stop(
                 &spec,
                 &mut current,
                 spec.stop_timeout.unwrap_or(stop_timeout),
             )
             .await;
+            remove_record(&spec);
             status.set_group(None);
             status.set(Status::Stopped);
             info!(service = %spec.name, "service stopped");
@@ -419,6 +600,7 @@ async fn run(
         let count = u32::try_from(crashes.len()).unwrap_or(u32::MAX);
         warn!(service = %spec.name, %detail, crashes = count, "service exited");
         if count >= MAX_CRASHES {
+            remove_record(&spec);
             status.set(Status::Failed {
                 message: format!(
                     "exited {count} times in {} s (last: {detail}); see {}",
@@ -432,10 +614,14 @@ async fn run(
         let delay = (backoff_base * 2u32.saturating_pow(count - 1)).min(Duration::from_secs(30));
         let stopped = tokio::select! {
             _ = tokio::time::sleep(delay) => false,
-            _ = stop.wait_for(|s| *s) => true,
+            _ = ctl.wait_for(|c| *c != Ctl::Run) => true,
         };
         if stopped {
-            status.set(Status::Stopped);
+            // Nothing runs: no record to leave behind either way.
+            remove_record(&spec);
+            if *ctl.borrow() == Ctl::Stop {
+                status.set(Status::Stopped);
+            }
             return;
         }
         match spawn_once(&spec) {
@@ -448,6 +634,7 @@ async fn run(
                 current = next;
             }
             Err(message) => {
+                remove_record(&spec);
                 status.set(Status::Failed { message });
                 return;
             }
@@ -497,14 +684,11 @@ async fn graceful_stop(spec: &ServiceSpec, current: &mut Spawned, timeout: Durat
             current.group.terminate();
         }
     }
-    if tokio::time::timeout(timeout, current.child.wait())
-        .await
-        .is_err()
-    {
+    if tokio::time::timeout(timeout, current.wait()).await.is_err() {
         warn!(service = %spec.name, "service did not stop in time; ending it");
     }
     current.group.kill();
-    let _ = current.child.wait().await;
+    let _ = current.wait().await;
 }
 
 /// The last `lines` lines of a log file (reads at most the last 256 KiB).

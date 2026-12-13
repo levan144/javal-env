@@ -535,6 +535,7 @@ pub fn pool_specs(paths: &Paths, pool: &Pool) -> Result<Vec<ServiceSpec>> {
             version_dir: Some(pool.version_dir.clone()),
             stop_event: None,
             stop_timeout: None,
+            outlive: None,
         })
         .collect())
 }

@@ -162,6 +162,10 @@ pub struct ServiceTemplate {
     /// Name of a built-in config the daemon writes before each start.
     #[serde(default)]
     pub config: Option<String>,
+    /// Keep running when the daemon exits (databases); the next daemon
+    /// takes it over instead of starting it again.
+    #[serde(default)]
+    pub outlive: bool,
 }
 
 /// Placeholders allowed in service arguments.

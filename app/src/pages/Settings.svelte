@@ -1,16 +1,17 @@
 <script lang="ts">
-  import { Globe, Info, Lock, Palette, ShieldCheck, TriangleAlert } from "@lucide/svelte";
+  import { Database, Globe, Info, Lock, Palette, ShieldCheck, TriangleAlert } from "@lucide/svelte";
   import Secret from "../lib/components/Secret.svelte";
   import { daemon } from "../lib/daemon";
   import { duration } from "../lib/format";
   import { errorText, toast } from "../lib/state.svelte";
   import { savedTheme, setTheme, type Theme } from "../lib/theme";
-  import type { HostsStatus, StatusResult, TlsStatus } from "../lib/types";
+  import type { HostsStatus, Settings, StatusResult, TlsStatus } from "../lib/types";
 
   let theme = $state<Theme>(savedTheme());
   let status = $state<StatusResult | null>(null);
   let tls = $state<TlsStatus | null>(null);
   let hosts = $state<HostsStatus | null>(null);
+  let settings = $state<Settings | null>(null);
   let errors = $state<Record<string, string | null>>({});
   let busy = $state<string | null>(null);
 
@@ -30,7 +31,21 @@
     void get<StatusResult>("status", "daemon.status").then((r) => (status = r));
     void get<TlsStatus>("tls", "tls.status").then((r) => (tls = r));
     void get<HostsStatus>("hosts", "hosts.status").then((r) => (hosts = r));
+    void get<Settings>("settings", "settings.get").then((r) => (settings = r));
   });
+
+  async function setKeepDatabases(on: boolean) {
+    busy = "settings.set";
+    try {
+      const d = await daemon();
+      settings = await d.call<Settings>("settings.set", { keep_databases_running: on });
+      toast("ok", on ? "Databases keep running after exit" : "Exiting stops every service");
+    } catch (e) {
+      toast("error", `Saving the setting: ${errorText(e)}`);
+    } finally {
+      busy = null;
+    }
+  }
 
   async function act<T>(label: string, method: string, done: (r: T) => void, ok: string) {
     busy = method;
@@ -71,7 +86,7 @@
 <div class="flex max-w-3xl flex-col gap-4 p-6">
   <header>
     <h1 class="text-lg font-semibold">Settings</h1>
-    <p class="text-[13px] text-muted">HTTPS, site names and how the app looks.</p>
+    <p class="text-[13px] text-muted">HTTPS, site names, what happens on exit and how the app looks.</p>
   </header>
 
   <section class="card px-4 py-3" aria-labelledby="s-https">
@@ -149,6 +164,41 @@
     {/if}
   </section>
 
+  <section class="card px-4 py-3" aria-labelledby="s-services">
+    <h2 id="s-services" class="flex items-center gap-2 text-[13px] font-semibold"><Database class="size-4 text-muted" /> On exit</h2>
+    {#if errors.settings}<p class="selectable mt-2 text-xs text-err">{errors.settings}</p>{/if}
+    {#if settings}
+      <label class="mt-3 flex cursor-pointer items-center justify-between gap-4 text-[13px]">
+        <span>
+          Keep databases running after exit
+          <span class="block text-xs text-muted">
+            When off, quitting Javal Env stops every service. When on, MariaDB and PostgreSQL keep running
+            and are taken over the next time Javal Env starts.
+          </span>
+        </span>
+        <input
+          type="checkbox"
+          role="switch"
+          class="peer sr-only"
+          checked={settings.keep_databases_running}
+          disabled={busy !== null}
+          onchange={(e) => {
+            const on = e.currentTarget.checked;
+            // Show the saved state until the daemon has answered.
+            e.currentTarget.checked = settings!.keep_databases_running;
+            void setKeepDatabases(on);
+          }}
+        />
+        <span
+          class="relative h-5 w-9 shrink-0 rounded-full bg-line transition-colors peer-checked:bg-accent
+            peer-focus-visible:ring-2 peer-focus-visible:ring-accent peer-disabled:opacity-50
+            after:absolute after:top-0.5 after:left-0.5 after:size-4 after:rounded-full after:bg-white
+            after:shadow after:transition-transform peer-checked:after:translate-x-4"
+        ></span>
+      </label>
+    {/if}
+  </section>
+
   <section class="card px-4 py-3" aria-labelledby="s-look">
     <h2 id="s-look" class="flex items-center gap-2 text-[13px] font-semibold"><Palette class="size-4 text-muted" /> Appearance</h2>
     <div class="mt-3 flex gap-2" role="radiogroup" aria-label="Theme">
@@ -169,7 +219,7 @@
         </label>
       {/each}
     </div>
-    <p class="mt-2 text-xs text-muted">Closing the window keeps Javal Env in the tray. Quit from the tray menu.</p>
+    <p class="mt-2 text-xs text-muted">Closing the window keeps Javal Env in the tray. Quit from the tray menu to exit.</p>
   </section>
 
   <section class="card px-4 py-3" aria-labelledby="s-about">

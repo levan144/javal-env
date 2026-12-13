@@ -6,7 +6,9 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
-use javal_env_daemon::supervisor::{ServiceSpec, Status, SuperviseError, Supervisor, tail};
+use javal_env_daemon::supervisor::{
+    RunRecord, ServiceSpec, Status, SuperviseError, Supervisor, live_record, tail,
+};
 
 const FAKE_ENV: &str = "JAVAL_ENV_TEST_FAKE";
 
@@ -44,6 +46,7 @@ fn spec(dir: &Path, name: &str, mode: &str, ports: Vec<u16>) -> ServiceSpec {
         version_dir: None,
         stop_event: None,
         stop_timeout: None,
+        outlive: None,
     }
 }
 
@@ -161,7 +164,7 @@ async fn stop_all_ends_everything() {
             .await
             .expect("start");
     }
-    sup.stop_all().await;
+    sup.stop_all(false).await;
     assert!(sup.names().await.is_empty());
     assert_eq!(sup.status("a").await, Status::Stopped);
 }
@@ -227,4 +230,128 @@ async fn status_changes_are_announced() {
     assert_eq!(rx.recv().await.expect("stopped"), "ev");
     assert_eq!(sup.status("ev").await, Status::Stopped);
     assert!(sup.usage().await.is_empty());
+}
+
+fn kill_pid(pid: u32) {
+    #[cfg(unix)]
+    let status = std::process::Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .status();
+    #[cfg(windows)]
+    let status = std::process::Command::new("taskkill")
+        .args(["/F", "/PID", &pid.to_string()])
+        .status();
+    assert!(status.expect("kill").success());
+}
+
+fn running_pid(s: &Status) -> u32 {
+    match s {
+        Status::Running { pid, .. } => *pid,
+        other => panic!("not running: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn outliving_service_survives_the_supervisor_and_is_taken_over() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let record = dir.path().join("svc").join("run.json");
+    let mut db = spec(dir.path(), "db", "run", Vec::new());
+    db.outlive = Some(record.clone());
+
+    // First daemon starts it, then exits.
+    let first = Supervisor::new(Duration::from_millis(50), Duration::from_secs(2));
+    let pid = running_pid(&first.start(db.clone()).await.expect("start"));
+    assert!(record.exists(), "run record written at start");
+    first.stop_all(true).await;
+    assert!(pid_alive(pid), "an outliving service keeps running");
+    assert!(first.names().await.is_empty());
+
+    // Second daemon takes it over: same process, no second copy.
+    let found: RunRecord = live_record(&record).expect("live record");
+    assert_eq!(found.pid, pid);
+    assert_eq!(found.spec, db);
+    let second = Supervisor::new(Duration::from_millis(50), Duration::from_secs(2));
+    let status = second.adopt(found.clone()).await.expect("adopt");
+    assert_eq!(running_pid(&status), pid);
+    assert_eq!(
+        running_pid(&second.start(db.clone()).await.expect("start again")),
+        pid,
+        "starting an adopted service does nothing"
+    );
+
+    // A crash after the takeover is noticed and restarted as usual.
+    kill_pid(pid);
+    let mut restarted = 0;
+    for _ in 0..200 {
+        if let Status::Running { pid: p, .. } = second.status("db").await
+            && p != pid
+        {
+            restarted = p;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_ne!(restarted, 0, "restarted after the crash");
+    assert_eq!(live_record(&record).expect("new record").pid, restarted);
+
+    // A real stop ends it and drops the record.
+    second.stop("db").await;
+    assert_eq!(second.status("db").await, Status::Stopped);
+    for _ in 0..100 {
+        if !pid_alive(restarted) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!pid_alive(restarted));
+    assert!(!record.exists(), "no record after a stop");
+}
+
+#[tokio::test]
+async fn outliving_service_stops_with_the_daemon_unless_kept() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let record = dir.path().join("run.json");
+    let mut db = spec(dir.path(), "db", "run", Vec::new());
+    db.outlive = Some(record.clone());
+    let sup = Supervisor::new(Duration::from_millis(50), Duration::from_secs(2));
+    let pid = running_pid(&sup.start(db).await.expect("start"));
+    // The setting is off: exiting stops it like any other service.
+    sup.stop_all(false).await;
+    for _ in 0..100 {
+        if !pid_alive(pid) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!pid_alive(pid));
+    assert!(!record.exists());
+}
+
+#[tokio::test]
+async fn stale_run_record_is_dropped() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let record = dir.path().join("run.json");
+    let mut db = spec(dir.path(), "db", "run", Vec::new());
+    db.outlive = Some(record.clone());
+    // A process that has exited: its pid may even be reused by now.
+    let mut child = std::process::Command::new(&db.program)
+        .arg("--list")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn");
+    let pid = child.id();
+    child.wait().expect("wait");
+    let stale = RunRecord {
+        pid,
+        identity: 1,
+        since: 0,
+        spec: db,
+    };
+    std::fs::write(&record, serde_json::to_vec(&stale).expect("json")).expect("write");
+    assert!(live_record(&record).is_none());
+    assert!(!record.exists(), "stale record removed");
+
+    std::fs::write(&record, "not json").expect("write");
+    assert!(live_record(&record).is_none());
+    assert!(!record.exists());
 }

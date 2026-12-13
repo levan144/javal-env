@@ -161,13 +161,33 @@ waits 10 s, then kills the whole tree. A service shows `stopping` until its proc
 gone. Starting a running service changes nothing and does not rewrite its config.
 
 - Windows: each service has its own Job Object with `KILL_ON_JOB_CLOSE`, so workers and
-  children die with it, and with the daemon. The child starts suspended, is put in the job,
+  children die with it, and with the daemon (databases differ, see below). The child starts suspended, is put in the job,
   then resumed, so nothing it spawns can escape the job. No console window.
 - Unix: each service leads its own process group. The daemon stops services on Ctrl+C,
   SIGTERM and SIGHUP. Known limit: signals go to the group id, so a group whose leader
   already exited could in theory be reused by the OS; the window is a few milliseconds.
 
-Turning a module off stops its services. Daemon shutdown stops all services. A version that
+Turning a module off stops its services. Daemon shutdown stops all services, unless the
+`keep_databases_running` setting is on (see below).
+
+### Databases and daemon exit
+
+Manifests mark MariaDB and PostgreSQL `outlive = true`. Such a service runs in a *named*
+job without `KILL_ON_JOB_CLOSE` (Windows; on Unix its process group simply survives) and
+the daemon writes `services/<name>/run.json` (pid, process start time, full spec) when it
+starts it. So a daemon crash never kills a database mid-write.
+
+- **Clean exit** (`jve daemon stop`, tray Quit, `daemon.shutdown`): the global setting
+  `[services] keep_databases_running` (default **off**, like FlyEnv, which stops everything
+  on quit) decides. Off: databases are stopped like every other service and the record is
+  deleted. On: they are let go of and keep running.
+- **Start:** before serving requests the daemon reads each record, checks that the pid
+  still runs the same program with the same start time (so a reused pid is never taken),
+  and takes the process over: same status, metrics through the reopened job, exit seen
+  through a pidfd (Linux) or a registered wait (Windows), no polling. A crash after the
+  takeover restarts it as usual; a stop removes the record. Stale records are deleted.
+- Settings: RPC `settings.get` / `settings.set {keep_databases_running}`, CLI
+  `jve settings [--keep-databases-running on|off]`, Settings page "On exit". A version that
 a running service uses cannot be removed (`versions.remove` answers `-32602`), and
 `services.list` reports the version that is running. Nginx is the first service: the daemon
 writes `services/nginx/conf/nginx.conf` (listens on `127.0.0.1:80`, includes
@@ -195,8 +215,8 @@ SIGTERM. The manifest gives MariaDB 60 s (`stop_timeout_secs`, default 10 s) bef
 tree is ended. `stop_event` must contain `{pid}` and only letters, digits and `_`, so a
 manifest cannot signal another program's events. `services.start` answers once the
 service's ports accept connections (at most 15 s, sooner if it crashes), so a script can
-connect right after `jve start mariadb`. Not yet done: keeping databases running across a
-daemon restart (planned: leave them out of the kill-on-close job and re-adopt by pid).
+connect right after `jve start mariadb`. It survives a daemon crash and, with
+`keep_databases_running`, a clean exit (see [Databases and daemon exit](#databases-and-daemon-exit)).
 
 ## Apache
 
@@ -512,7 +532,8 @@ TypeScript). The app is one more daemon client: it holds no state of its own.
   and applied on top of it, and replies to older loads are dropped, so the menu never
   shows a status older than the last event. On Windows and macOS closing the window
   hides it in the tray; on Linux it quits, because some desktops show no tray. Quitting
-  leaves the daemon and services running. A second launch shows the running instance's
+  asks the daemon to shut down (`daemon.shutdown`, sent by the app itself; the page may
+  not call it), which stops its services as the "On exit" setting says. A second launch shows the running instance's
   window (single instance). A failed tray action brings the window up with the reason
   (`app://notice` `{kind, text}`).
 - **Idle cost:** CPU and memory samples come over their own connection only while the
@@ -575,8 +596,9 @@ origin check (and an audit log).
 
 - **Naming:** every identifier is scoped to `javal-env` (Javal is a parent brand).
 - **Config:** TOML files are the source of truth; any database is rebuildable state.
-- **Databases survive daemon restarts:** the daemon re-adopts them by PID instead of
-  killing them.
+- **Exit stops everything by default:** quitting stops all services. Databases survive a
+  daemon crash, and a clean exit too with `keep_databases_running`; the next daemon takes
+  them over by PID and process start time.
 - **PHP on Windows:** no PHP-FPM exists, so the daemon runs `php-cgi.exe` worker pools,
   one FastCGI port per version (`90<major><minor>`, e.g. 9083), 4 workers by default.
 - **Ports:** Nginx on 80/443 and Apache on 8080/8443 by default; each site picks its

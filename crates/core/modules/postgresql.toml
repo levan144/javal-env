@@ -25,4 +25,6 @@ stop_binary = "pg_ctl"
 stop_args = ["stop", "-D", "{state}/data", "-m", "fast", "-s"]
 stop_timeout_secs = 60
 ports = [5432]
+# Databases keep running when the daemon exits; the next daemon takes over.
+outlive = true
 config = "postgresql"

@@ -362,5 +362,5 @@ async fn first_start_inits_and_pg_ctl_stops() {
         e.message
     );
     assert!(svc.join("data/precious.txt").exists());
-    state.supervisor().stop_all().await;
+    state.supervisor().stop_all(false).await;
 }
