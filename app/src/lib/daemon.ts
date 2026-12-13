@@ -1,0 +1,113 @@
+// The one way the UI talks to the daemon: through the app's Rust side,
+// which holds the connections. Outside the app (`pnpm dev` in a browser) a
+// fake daemon answers instead, so the UI can be worked on without Windows.
+
+import type { DaemonEvent, RpcFailure } from "./types";
+
+export interface Connection {
+  connected: boolean;
+  error?: string | null;
+}
+
+export interface LogBatch {
+  service: string;
+  lines: string[];
+}
+
+export interface Transport {
+  call<T>(method: string, params?: unknown): Promise<T>;
+  onEvent(handler: (ev: DaemonEvent) => void): Promise<() => void>;
+  onConnection(handler: (c: Connection) => void): Promise<() => void>;
+  /**
+   * Last `lines` lines of a log, then new ones as written. `onError` gets
+   * the reason when the daemon refuses the log (no such service any more).
+   */
+  followLog(
+    service: string,
+    lines: number,
+    handler: (b: LogBatch) => void,
+    onError: (message: string) => void,
+  ): Promise<() => void>;
+  pickFolder(): Promise<string | null>;
+  /** Open a local site in the default browser. */
+  openUrl(url: string): Promise<void>;
+  /** Start the daemon after it was stopped. */
+  startDaemon(): Promise<void>;
+}
+
+export class DaemonError extends Error {
+  readonly code: number;
+  constructor(f: RpcFailure) {
+    super(f.message);
+    this.code = f.code;
+  }
+}
+
+function inTauri(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+async function tauriTransport(): Promise<Transport> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  const { listen } = await import("@tauri-apps/api/event");
+  const call = async <T>(method: string, params?: unknown): Promise<T> => {
+    try {
+      return await invoke<T>("rpc", { method, params: params ?? null });
+    } catch (e) {
+      const f = e as Partial<RpcFailure>;
+      throw new DaemonError({ code: f.code ?? -1, message: f.message ?? String(e) });
+    }
+  };
+  return {
+    call,
+    onEvent: (h) => listen<DaemonEvent>("daemon://event", (e) => h(e.payload)),
+    async onConnection(h) {
+      const stop = await listen<Connection>("daemon://connection", (e) => h(e.payload));
+      // The state may have been set before this page loaded.
+      const now = await invoke<Connection | null>("connection_state");
+      if (now) h(now);
+      return stop;
+    },
+    async followLog(service, lines, h, onError) {
+      const stopLines = await listen<LogBatch>("daemon://log", (e) => {
+        if (e.payload.service === service) h(e.payload);
+      });
+      const stopErrors = await listen<{ service: string; message: string }>(
+        "daemon://log-error",
+        (e) => {
+          if (e.payload.service === service) onError(e.payload.message);
+        },
+      );
+      const id = await invoke<number>("follow_log", { service, lines });
+      return () => {
+        stopLines();
+        stopErrors();
+        // Ends this follow only; a newer one of the same log keeps running.
+        void invoke("unfollow_log", { service, id });
+      };
+    },
+    async openUrl(url) {
+      await invoke("open_url", { url });
+    },
+    async startDaemon() {
+      try {
+        await invoke("start_daemon");
+      } catch (e) {
+        const f = e as Partial<RpcFailure>;
+        throw new DaemonError({ code: f.code ?? -1, message: f.message ?? String(e) });
+      }
+    },
+    async pickFolder() {
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      const picked = await open({ directory: true, multiple: false });
+      return typeof picked === "string" ? picked : null;
+    },
+  };
+}
+
+let transport: Promise<Transport> | null = null;
+
+export function daemon(): Promise<Transport> {
+  transport ??= inTauri() ? tauriTransport() : import("./mock").then((m) => m.mockTransport());
+  return transport;
+}

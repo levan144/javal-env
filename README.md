@@ -23,11 +23,13 @@ Website: [env.javal.ge](https://env.javal.ge)
 
 ## Install
 
-Not released yet. To build from source you need Rust 1.89 or newer:
+Not released yet. To build from source you need Rust 1.89 or newer, and Node 22+ with
+pnpm for the desktop app's page:
 
 ```sh
 git clone https://github.com/levan144/javal-env
 cd javal-env
+pnpm --dir app install && pnpm --dir app build
 cargo build --release
 ```
 
@@ -37,6 +39,7 @@ Binaries land in `target/release/`:
 | --- | --- |
 | `javal-env` (alias `jve`) | Command line |
 | `javal-envd` | Background daemon |
+| `javal-env-app` | Desktop app (starts the daemon when it opens) |
 | `javal-env-shim` | Launcher copied into the shims folder as `php.exe`, `mysql.exe`, ... |
 
 ## Usage
@@ -221,6 +224,18 @@ for the design.
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+```
+
+### Desktop app
+
+The app lives in `crates/app` (Tauri) and `app/` (Svelte). It needs Node 22+ and pnpm;
+on Linux also the WebKitGTK packages listed in the Tauri prerequisites.
+
+```sh
+pnpm --dir app install
+pnpm --dir app tauri dev        # app with hot reload, starts the daemon if needed
+pnpm --dir app dev              # page only, in a browser, against a fake daemon
+pnpm --dir app check && pnpm --dir app test
 ```
 
 ## License

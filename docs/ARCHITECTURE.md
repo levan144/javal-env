@@ -25,6 +25,7 @@ child processes; the desktop app, the CLI and the MCP server only send it reques
 | `javal-env-cli` | `javal-env` and `jve` binaries | Phase 0 |
 | `javal-env-shim` | Per-tool launcher that picks the project's version | Phase 0 |
 | `javal-env-helper` | Windows service that maps site names in the hosts file (only admin-level part) | Phase 2d |
+| `javal-env-app` | Desktop app (Tauri v2 shell around the Svelte 5 page in `app/`) | Phase 3b |
 
 More crates (supervisor, registry, sites, plugin host, MCP, helper) start as modules and
 are split out once their boundaries are stable.
@@ -461,6 +462,45 @@ Only administrators may write the hosts file, so a small Windows service does it
   second daemon as a standard non-admin user, sends forbidden requests and a
   connect-and-close storm, then uninstalls and compares the hosts file.
 - macOS and Linux: no helper yet; `hosts.*` explain how to add the lines by hand.
+
+## Desktop app
+
+`crates/app` (Tauri v2) hosts the Svelte 5 page in `app/` (Vite, Tailwind v4,
+TypeScript). The app is one more daemon client: it holds no state of its own.
+
+- **Start-up:** the Rust side connects with `launch::connect_or_start` (shared with
+  the CLI in `javal-env-core`), so opening the app starts `javal-envd` next to its own
+  executable when it is not running.
+- **Window <-> Rust contract** (all in `crates/app/src/lib.rs`):
+
+  | Kind | Name | What |
+  | --- | --- | --- |
+  | command | `rpc {method, params}` | Forwards one JSON-RPC call. Only an allowlist passes (`bridge::check_method`): `daemon.*` only status and ping, `helper.*` only install/uninstall, no `events.*`. Calls use a small connection pool, so a long install does not block others. Only read-only methods are retried after a dropped connection; a change is never sent twice. |
+  | command | `follow_log {service, lines}` -> id / `unfollow_log {service, id}` | One subscription task per followed log; a late unfollow of an old id leaves a newer follow running. |
+  | command | `connection_state` | Current connection, for a page that loaded after the first event. |
+  | command | `start_daemon` | Starts the daemon again after it was stopped. |
+  | command | `open_url {url}` | Opens a local site (`.test`, `.localhost`, loopback) in the default browser; links with `target=_blank` go through it. |
+  | event | `daemon://event` | Every pushed `services` and `metrics` event, as the daemon sent it. |
+  | event | `daemon://log` / `daemon://log-error` | Log lines of followed services; the reason when the daemon refuses a log (the task then stops instead of retrying). |
+  | event | `daemon://connection` | `{connected, error?}` on every change. |
+
+- **Reconnect:** a background task keeps one subscription to `services` and (where the
+  platform has readings) `metrics`. When the pipe closes it reports disconnected and
+  reconnects with backoff (0.5 s doubling, 10 s cap). The daemon is started only when
+  the app opens or the user presses "Start service": a daemon stopped on purpose
+  stays stopped. Metrics sampling in the daemon runs only while a window exists.
+- **Build:** the `custom-protocol` feature (default) embeds `app/dist` in the binary,
+  so `pnpm --dir app build` must run before `cargo build`. `pnpm tauri dev` turns
+  default features off and loads the Vite dev server instead.
+- **Security:** strict CSP (`default-src 'self'`, no remote code), frozen prototype,
+  capabilities limited to events, app info and the folder picker. The page never sees
+  the pipe; it can only call the allowlisted methods.
+- **Without Tauri** (`pnpm dev` in a browser), `app/src/lib/mock.ts` stands in for the
+  daemon so pages can be designed and screenshotted without services.
+- **Pages (3b):** dashboard (running count, CPU, RAM, sites, per-service sparklines from
+  `metrics.history` plus live samples), services (start/stop/restart, live log panel),
+  sites (add with folder picker, PHP version and server; remove). 3c adds modules and
+  versions, databases, settings and the tray.
 
 ## Phase plan
 

@@ -21,6 +21,8 @@ pub mod version;
 
 #[cfg(feature = "ipc")]
 pub mod ipc;
+#[cfg(feature = "ipc")]
+pub mod launch;
 
 /// Product version, shared by all binaries built from this workspace.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

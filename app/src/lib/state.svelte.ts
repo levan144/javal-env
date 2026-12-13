@@ -1,0 +1,118 @@
+// App-wide state: the model, filled from the daemon and kept current by
+// pushed events.
+
+import { daemon } from "./daemon";
+import { applyEvent, emptyModel, pushSamples } from "./model";
+import type { MetricSample, ServiceInfo, SiteInfo } from "./types";
+
+export const app = $state(emptyModel());
+
+/** Short messages shown at the bottom right; newest last. */
+export const toasts = $state<{ id: number; kind: "ok" | "error"; text: string }[]>([]);
+let nextToast = 1;
+
+export function toast(kind: "ok" | "error", text: string): void {
+  const id = nextToast++;
+  toasts.push({ id, kind, text });
+  setTimeout(() => {
+    const i = toasts.findIndex((t) => t.id === id);
+    if (i >= 0) toasts.splice(i, 1);
+  }, kind === "error" ? 8000 : 4000);
+}
+
+export function errorText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+export async function refreshServices(): Promise<void> {
+  const d = await daemon();
+  const r = await d.call<{ services: ServiceInfo[] }>("services.list");
+  app.services = r.services;
+}
+
+export async function refreshSites(): Promise<void> {
+  const d = await daemon();
+  const r = await d.call<{ sites: SiteInfo[] }>("sites.list");
+  app.sites = r.sites;
+}
+
+async function refreshMetrics(): Promise<void> {
+  const d = await daemon();
+  const r = await d.call<{ samples: MetricSample[] }>("metrics.history", {});
+  const fresh: Record<string, MetricSample[]> = {};
+  pushSamples(fresh, r.samples);
+  // Keep anything newer that arrived while the history was in flight.
+  for (const [name, h] of Object.entries(app.metrics)) pushSamples(fresh, h);
+  app.metrics = fresh;
+}
+
+async function refreshAll(): Promise<void> {
+  try {
+    await Promise.all([refreshServices(), refreshSites(), refreshMetrics()]);
+    app.error = null;
+  } catch (e) {
+    app.error = errorText(e);
+  }
+}
+
+/**
+ * Pushed status changes seen per service. An action's reply is applied only
+ * when none arrived meanwhile: events and replies use different
+ * connections, so a reply can be older than the last event.
+ */
+const statusSeen = new Map<string, number>();
+
+let started = false;
+
+/** Connect once: follow connection changes and events, load everything. */
+export async function start(): Promise<void> {
+  if (started) return;
+  started = true;
+  const d = await daemon();
+  await d.onConnection((c) => {
+    app.connected = c.connected;
+    app.error = c.connected ? null : (c.error ?? "not connected to the Javal Env service");
+    // Anything may have changed while disconnected.
+    if (c.connected) void refreshAll();
+  });
+  await d.onEvent((ev) => {
+    if (ev.topic === "service") {
+      statusSeen.set(ev.service.name, (statusSeen.get(ev.service.name) ?? 0) + 1);
+    }
+    const again = applyEvent(app, ev);
+    if (again === "services") {
+      void refreshServices().catch(() => {});
+      // A lost status change can mean a module or version came or went.
+      void refreshSites().catch(() => {});
+    } else if (again === "metrics") {
+      void refreshMetrics().catch(() => {});
+    }
+  });
+}
+
+/** Start the daemon again after it was stopped. */
+export async function startDaemon(): Promise<void> {
+  try {
+    await (await daemon()).startDaemon();
+  } catch (e) {
+    toast("error", errorText(e));
+  }
+}
+
+/** Run a service action and report the outcome. */
+export async function serviceAction(
+  action: "start" | "stop" | "restart",
+  name: string,
+): Promise<void> {
+  const d = await daemon();
+  const seen = statusSeen.get(name) ?? 0;
+  try {
+    const info = await d.call<ServiceInfo>(`services.${action}`, { service: name });
+    // Covers a missed event, but never overrides a newer one.
+    if ((statusSeen.get(name) ?? 0) !== seen) return;
+    const i = app.services.findIndex((s) => s.name === info.name);
+    if (i >= 0) app.services[i] = info;
+  } catch (e) {
+    toast("error", errorText(e));
+  }
+}

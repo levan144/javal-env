@@ -1,6 +1,5 @@
 //! The `javal-env` command line (also installed as `jve`).
 
-// Unsafe only in `detached` (Windows process creation).
 #![deny(unsafe_code)]
 
 use std::path::{Path, PathBuf};
@@ -10,6 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use javal_env_core::ipc::{Endpoint, IpcError, connect};
+use javal_env_core::launch;
 use javal_env_core::module::{BUILTIN_PREFIX, Catalog};
 use javal_env_core::paths::Paths;
 use javal_env_core::registry::{SignatureFile, key_id, sign};
@@ -827,27 +827,16 @@ fn human_bytes(n: u64) -> String {
 }
 
 /// Connect to the daemon, starting it first if it is not running.
-async fn client(
-    endpoint: &Endpoint,
-) -> anyhow::Result<
-    javal_env_core::ipc::Client<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>,
-> {
+async fn client(endpoint: &Endpoint) -> anyhow::Result<launch::DaemonClient> {
     match connect(endpoint).await {
         Ok(c) => return Ok(c),
         Err(IpcError::NotRunning(_)) => {}
         Err(e) => return Err(e.into()),
     }
-    spawn_daemon(endpoint)?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        match connect(endpoint).await {
-            Ok(c) => return Ok(c),
-            Err(IpcError::NotRunning(_)) if Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            Err(e) => bail!("daemon did not start: {e}"),
-        }
-    }
+    let exe = launch::daemon_next_to_current_exe()?;
+    launch::connect_or_start(endpoint, &exe)
+        .await
+        .map_err(|e| anyhow::anyhow!("daemon did not start: {e}"))
 }
 
 fn registry(action: RegistryCmd) -> anyhow::Result<()> {
@@ -1004,136 +993,8 @@ fn print_status(s: &StatusResult, json: bool) {
 /// Start `javal-envd` from the folder of the current executable, detached
 /// from this console.
 fn spawn_daemon(endpoint: &Endpoint) -> anyhow::Result<()> {
-    let exe = daemon_path()?;
-    #[cfg(windows)]
-    {
-        detached::spawn(&exe, &["--endpoint", endpoint.as_str()])
-            .with_context(|| format!("starting {}", exe.display()))
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        let mut cmd = std::process::Command::new(&exe);
-        cmd.arg("--endpoint")
-            .arg(endpoint.as_str())
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .process_group(0);
-        cmd.spawn()
-            .with_context(|| format!("starting {}", exe.display()))?;
-        Ok(())
-    }
-}
-
-#[cfg(windows)]
-#[allow(unsafe_code)]
-mod detached {
-    //! Start the daemon without inheriting any handle. `std::process`
-    //! passes every inheritable handle to the child, including the pipe a
-    //! caller reads our output from (`jve ... | findstr`, a script, an IDE
-    //! task); the long-lived daemon would hold it open and the caller would
-    //! wait forever.
-
-    use std::os::windows::ffi::OsStrExt;
-    use std::path::Path;
-
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{
-        CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CreateProcessW, DETACHED_PROCESS,
-        PROCESS_INFORMATION, STARTUPINFOW,
-    };
-
-    /// Quote one argument the way `CommandLineToArgvW` reads it back.
-    pub(crate) fn quote(arg: &str, out: &mut String) {
-        out.push('"');
-        let mut backslashes = 0;
-        for c in arg.chars() {
-            match c {
-                '\\' => backslashes += 1,
-                '"' => {
-                    out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
-                    out.push('"');
-                    backslashes = 0;
-                    continue;
-                }
-                _ => {}
-            }
-            if c != '\\' {
-                out.extend(std::iter::repeat_n('\\', backslashes));
-                backslashes = 0;
-                out.push(c);
-            }
-        }
-        out.extend(std::iter::repeat_n('\\', backslashes * 2));
-        out.push('"');
-    }
-
-    pub fn spawn(exe: &Path, args: &[&str]) -> std::io::Result<()> {
-        let app: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
-        let mut line = String::new();
-        quote(&exe.to_string_lossy(), &mut line);
-        for a in args {
-            line.push(' ');
-            quote(a, &mut line);
-        }
-        let mut line: Vec<u16> = line.encode_utf16().chain(Some(0)).collect();
-        // SAFETY: plain-data structs (all-zero is valid); `app` and `line`
-        // are NUL-terminated and outlive the call (`line` must be mutable);
-        // both returned handles are closed.
-        unsafe {
-            let mut si: STARTUPINFOW = std::mem::zeroed();
-            si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-            let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
-            let ok = CreateProcessW(
-                app.as_ptr(),
-                line.as_mut_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                0, // inherit no handles
-                DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
-                std::ptr::null(),
-                std::ptr::null(),
-                &si,
-                &mut pi,
-            );
-            if ok == 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    mod tests {
-        fn q(s: &str) -> String {
-            let mut out = String::new();
-            super::quote(s, &mut out);
-            out
-        }
-
-        #[test]
-        fn quoting_round_trips_backslashes_and_quotes() {
-            assert_eq!(q(r"C:\Program Files\x.exe"), r#""C:\Program Files\x.exe""#);
-            assert_eq!(q(r"\\.\pipe\a"), r#""\\.\pipe\a""#);
-            assert_eq!(q(r"dir\"), r#""dir\\""#);
-            assert_eq!(q(r#"a"b"#), r#""a\"b""#);
-            assert_eq!(q(r#"a\"b"#), r#""a\\\"b""#);
-        }
-    }
-}
-
-fn daemon_path() -> anyhow::Result<PathBuf> {
-    let me = std::env::current_exe().context("locating the current executable")?;
-    let name = format!("javal-envd{}", std::env::consts::EXE_SUFFIX);
-    let candidate = me.with_file_name(&name);
-    if candidate.is_file() {
-        Ok(candidate)
-    } else {
-        bail!("{name} not found next to {}", me.display())
-    }
+    let exe = launch::daemon_next_to_current_exe()?;
+    launch::spawn_daemon(&exe, endpoint).with_context(|| format!("starting {}", exe.display()))
 }
 
 #[cfg(test)]
