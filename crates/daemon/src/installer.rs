@@ -149,11 +149,21 @@ pub fn load_index_for(paths: &Paths, tool: &str) -> Result<(Index, String)> {
     {
         let meta =
             javal_env_core::plugin::read_meta(&javal_env_core::plugin::plugin_dir(paths, &m.id));
-        if let Some(src) = config
-            .plugin_sources
-            .iter()
-            .find(|s| s.base() == meta.source)
+        if meta.source != javal_env_core::plugin::SOURCE_OFFICIAL
+            && meta.source != javal_env_core::plugin::SOURCE_LOCAL
         {
+            // Never fall back to the official registry: a tool of the same
+            // name there may come from someone else.
+            let Some(src) = config
+                .plugin_sources
+                .iter()
+                .find(|s| s.base() == meta.source)
+            else {
+                return Err(InstallError::NotFound(format!(
+                    "{tool} comes from {}, which is no longer a plugin source",
+                    meta.source
+                )));
+            };
             let base = src.base();
             let index = load_index_at(paths, &base, std::slice::from_ref(&src.key))?;
             return Ok((index, base));
@@ -167,16 +177,17 @@ pub fn load_index_for(paths: &Paths, tool: &str) -> Result<(Index, String)> {
 pub fn load_index_at(paths: &Paths, base: &str, keys: &[String]) -> Result<Index> {
     let base = base.to_owned();
     let state_file = paths.data_dir().join("registry").join("state.json");
-    // One registry check at a time, so two requests cannot lower the stored
-    // serial by writing in the wrong order.
+    let index_bytes = fetch_bytes(&format!("{base}{INDEX_FILE}"), MAX_INDEX_BYTES)?;
+    let sig_bytes = fetch_bytes(&format!("{base}{SIGNATURE_FILE}"), MAX_INDEX_BYTES)?;
+    // The downloads above run unlocked, so a slow source does not hold up
+    // the others. Checking and storing the serial is one locked step, so
+    // two requests cannot lower the stored serial by writing in the wrong
+    // order.
     let _guard = REGISTRY_STATE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut state = read_registry_state(&state_file)?;
     let min_serial = state.serials.get(&base).copied().unwrap_or(0);
-
-    let index_bytes = fetch_bytes(&format!("{base}{INDEX_FILE}"), MAX_INDEX_BYTES)?;
-    let sig_bytes = fetch_bytes(&format!("{base}{SIGNATURE_FILE}"), MAX_INDEX_BYTES)?;
     let index = verify_index(&index_bytes, &sig_bytes, keys, now_secs(), min_serial)
         .map_err(|e| InstallError::Registry(format!("registry {base}: {e}")))?;
 
@@ -451,7 +462,7 @@ fn agent() -> ureq::Agent {
 /// `/srv/x`, `file://localhost/...` is local, `file://host/share/...` is a UNC
 /// path on Windows. `%XX` escapes are decoded. `None` for other schemes;
 /// `Some(Err)` for file URLs that cannot be used.
-fn file_url_path(url: &str) -> Option<Result<PathBuf>> {
+pub(crate) fn file_url_path(url: &str) -> Option<Result<PathBuf>> {
     let rest = url.strip_prefix("file://")?;
     Some(
         parse_file_url(rest)

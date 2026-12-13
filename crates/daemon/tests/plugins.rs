@@ -637,5 +637,53 @@ async fn registry_plugins() {
             .is_some_and(|e| e.message.contains("no longer a plugin source")),
         "{r:?}"
     );
+    // Its program is not fetched from the official registry instead.
+    std::fs::remove_dir_all(paths.versions_dir().join("othertool")).expect("rm tool");
+    let r = call(
+        &state,
+        method::VERSIONS_INSTALL,
+        json!({ "tool": "othertool" }),
+    )
+    .await;
+    assert!(
+        r.error
+            .as_ref()
+            .is_some_and(|e| e.message.contains("no longer a plugin source")),
+        "{r:?}"
+    );
+
+    // When the official registry cannot be read, an id another source also
+    // offers is not installed from there unless that source is named.
+    ok::<PluginSourcesResult>(
+        call(
+            &state,
+            method::PLUGINS_SOURCES_ADD,
+            json!({ "url": file_url(&third), "key": third_hex }),
+        )
+        .await,
+    );
+    ok::<PluginInfo>(call(&state, method::PLUGINS_REMOVE, json!({ "id": ID })).await);
+    std::fs::remove_file(official.join("index.json.sig")).expect("break official");
+    let r = call(&state, method::PLUGINS_INSTALL, json!({ "id": ID })).await;
+    assert!(
+        r.error
+            .as_ref()
+            .is_some_and(|e| e.message.contains("official registry could not be read")),
+        "{r:?}"
+    );
+    let a: PluginsAvailableResult = ok(call(&state, method::PLUGINS_AVAILABLE, Value::Null).await);
+    assert!(
+        a.problems.iter().any(|p| p.starts_with("official")),
+        "{:?}",
+        a.problems
+    );
+    assert!(a.plugins.iter().any(|p| p.id == ID && !p.official));
+    let p: PluginInfo = ok(call(
+        &state,
+        method::PLUGINS_INSTALL,
+        json!({ "id": ID, "source": file_url(&third) }),
+    )
+    .await);
+    assert_eq!(p.source, file_url(&third));
     state.supervisor().stop_all(false).await;
 }

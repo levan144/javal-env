@@ -43,12 +43,12 @@ pub struct Config {
     pub php: PhpConfig,
     #[serde(default)]
     pub services: ServicesConfig,
-    /// Values chosen for module settings, by module id:
-    /// `[module_settings."dev.example.mailpit"] smtp_port = 2525`.
     /// Plugin sources added by the user, each with the one key that must
     /// sign its index.
     #[serde(default)]
     pub plugin_sources: Vec<PluginSource>,
+    /// Values chosen for module settings, by module id:
+    /// `[module_settings."dev.example.mailpit"] smtp_port = 2525`.
     #[serde(default)]
     pub module_settings: std::collections::BTreeMap<
         String,

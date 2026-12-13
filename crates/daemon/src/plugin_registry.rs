@@ -70,7 +70,7 @@ fn load_config(paths: &Paths) -> Result<Config> {
 fn user_source(s: &PluginSource) -> Source {
     let base = s.base();
     Source {
-        name: s.name.clone().unwrap_or_else(|| host_of(&base)),
+        name: s.name.clone().unwrap_or_else(|| default_name(&base)),
         base,
         keys: vec![s.key.trim().to_owned()],
         official: false,
@@ -88,15 +88,37 @@ fn sources_of(config: &Config) -> Vec<Source> {
     out
 }
 
-/// `https://plugins.example.com/x/` -> `plugins.example.com`.
-fn host_of(base: &str) -> String {
-    let rest = base.split_once("://").map_or(base, |(_, r)| r);
-    let host = rest.split('/').next().unwrap_or(rest);
-    if host.is_empty() {
-        base.trim_end_matches('/').to_owned()
-    } else {
-        host.to_owned()
+/// Name of a source added without one: the URL without scheme and the
+/// final slash (`https://plugins.example.com/x/` -> `plugins.example.com/x`),
+/// so two sources on one host differ.
+fn default_name(base: &str) -> String {
+    base.split_once("://")
+        .map_or(base, |(_, r)| r)
+        .trim_end_matches('/')
+        .to_owned()
+}
+
+/// A base URL that can work: `https://<host>/...` or an absolute `file://`.
+fn check_source_url(url: &str) -> Result<()> {
+    let bad = |why: &str| Err(InstallError::Invalid(format!("`{url}`: {why}")));
+    if url.contains(['?', '#', ' ', '"', '\\', '@']) || url.chars().any(char::is_control) {
+        return bad("not a plain base URL");
     }
+    if let Some(rest) = url.strip_prefix("https://") {
+        let host = rest.split('/').next().unwrap_or_default();
+        let ok = !host.is_empty()
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'));
+        return if ok { Ok(()) } else { bad("no valid host") };
+    }
+    if url.starts_with("file://") {
+        return match installer::file_url_path(url) {
+            Some(Ok(p)) if p.is_absolute() => Ok(()),
+            _ => bad("file:// URLs need an absolute path"),
+        };
+    }
+    bad("plugin sources must use https://")
 }
 
 /// Plugins a source may offer: the official registry anything valid, other
@@ -220,6 +242,7 @@ fn pick_source(
     };
     let mut hits = Vec::new();
     let mut errors = Vec::new();
+    let mut official_failed = false;
     for source in candidates {
         if !allowed(&source, id) {
             continue;
@@ -232,8 +255,20 @@ fn pick_source(
                 hits.push((source, index));
             }
             Ok(_) => {}
-            Err(e) => errors.push(format!("{}: {e}", source.name)),
+            Err(e) => {
+                official_failed |= source.official;
+                errors.push(format!("{}: {e}", source.name));
+            }
         }
+    }
+    // Without the official index we cannot tell whether it offers the id,
+    // so never fall back to another source silently.
+    if official_failed && wanted.is_none() && !hits.is_empty() {
+        return Err(InstallError::Registry(format!(
+            "the official registry could not be read ({}); name a source to install {id} \
+             from it anyway",
+            errors.join("; ")
+        )));
     }
     match hits.len() {
         1 => Ok(hits.remove(0)),
@@ -384,16 +419,7 @@ pub fn fetch_update(paths: &Paths, id: &str) -> Result<Option<Package>> {
 /// the key a valid Ed25519 public key.
 pub fn add_source(paths: &Paths, p: &PluginSourceAddParams) -> Result<Vec<PluginSourceInfo>> {
     let url = p.url.trim();
-    if !(url.starts_with("https://") || url.starts_with("file://")) {
-        return Err(InstallError::Invalid(format!(
-            "`{url}`: plugin sources must use https://"
-        )));
-    }
-    if url.contains(['?', '#', ' ', '"', '\\']) {
-        return Err(InstallError::Invalid(format!(
-            "`{url}` is not a plain base URL"
-        )));
-    }
+    check_source_url(url)?;
     let key = p.key.trim();
     parse_public_key(key).map_err(|e| InstallError::Invalid(format!("key: {e}")))?;
     let name = p.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
@@ -412,13 +438,16 @@ pub fn add_source(paths: &Paths, p: &PluginSourceAddParams) -> Result<Vec<Plugin
     let config = load_config(paths)?;
     let existing = sources_of(&config);
     let added = user_source(&new);
-    if existing
-        .iter()
-        .any(|s| s.base == added.base || s.name == added.name)
-    {
+    if existing.iter().any(|s| s.base == added.base) {
         return Err(InstallError::Invalid(format!(
-            "a source named {} or at {} already exists",
-            added.name, added.base
+            "{} is already a plugin source",
+            added.base
+        )));
+    }
+    if existing.iter().any(|s| s.name == added.name) {
+        return Err(InstallError::Invalid(format!(
+            "a source is already named {}; choose another name",
+            added.name
         )));
     }
     edit_sources(paths, |sources| sources.push(new))?;
@@ -477,8 +506,20 @@ mod tests {
 
     #[test]
     fn hosts_and_reserved_ids() {
-        assert_eq!(host_of("https://p.example.com/x/"), "p.example.com");
-        assert_eq!(host_of("file:///srv/reg/"), "file:///srv/reg");
+        assert_eq!(default_name("https://p.example.com/x/"), "p.example.com/x");
+        assert_eq!(default_name("file:///srv/reg/"), "/srv/reg");
+        assert!(check_source_url("https://p.example.com/x/").is_ok());
+        for bad in [
+            "https://",
+            "https:///x",
+            "https://u@h/",
+            "http://h/",
+            "file://relative",
+            "ftp://h/",
+            "https://h/?a",
+        ] {
+            assert!(check_source_url(bad).is_err(), "{bad}");
+        }
         let user = Source {
             name: "x".into(),
             base: "https://x/".into(),

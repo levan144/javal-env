@@ -189,7 +189,7 @@ enum PluginCmd {
         #[arg(long)]
         dev: bool,
         /// Source URL or name, when several sources offer the id.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "dev")]
         source: Option<String>,
     },
     /// Install the newest version from the source a plugin came from.
@@ -1072,7 +1072,6 @@ async fn plugin_cmd(
         } => {
             let path = std::path::absolute(PathBuf::from(&target))?;
             let m = javal_env_core::plugin::lint(&path, false).map_err(|e| anyhow::anyhow!(e))?;
-            let perms = permissions_text(&javal_env_core::plugin::permissions(&m));
             if !json {
                 println!(
                     "{} {} (unsigned, from {})",
@@ -1080,7 +1079,6 @@ async fn plugin_cmd(
                     m.version.as_deref().unwrap_or("?"),
                     path.display()
                 );
-                println!("{perms}");
             }
             let mut c = client(endpoint).await?;
             let p: PluginInfo = c
@@ -1647,6 +1645,10 @@ mod tests {
             }
         ));
         assert!(Cli::try_parse_from(["jve", "plugin", "source", "add", "https://x/"]).is_err());
+        assert!(
+            Cli::try_parse_from(["jve", "plugin", "install", "./p", "--dev", "--source", "x"])
+                .is_err()
+        );
         let c = Cli::try_parse_from(["jve", "plugin", "rm", "a.b.c", "--purge"]).expect("rm");
         assert!(matches!(
             c.command,

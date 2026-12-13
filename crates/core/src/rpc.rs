@@ -354,7 +354,7 @@ pub struct ModuleParams {
 
 /// What a plugin will do on this computer, shown before it is installed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct PluginPermissions {
     /// Ports its services listen on (127.0.0.1 only).
     pub ports: Vec<u16>,

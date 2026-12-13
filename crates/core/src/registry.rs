@@ -61,7 +61,8 @@ pub enum RegistryError {
 
 /// The registry index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+// Unknown top-level keys are ignored so a newer registry (with new
+// sections) stays readable by older builds.
 pub struct Index {
     pub schema: u32,
     /// Increases with every published index.
@@ -76,7 +77,6 @@ pub struct Index {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PluginEntry {
     #[serde(default)]
     pub versions: Vec<PluginVersion>,
@@ -85,7 +85,6 @@ pub struct PluginEntry {
 /// One published plugin version: what the marketplace shows, and the
 /// package (a zip of the plugin folder, the same on every platform).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PluginVersion {
     pub version: String,
     /// Plugin format; this build installs only [`crate::plugin::API_VERSION`].
@@ -523,9 +522,10 @@ mod tests {
         let mut big = v("1.0.0", 1, serde_json::json!([]), "a.zip");
         big["artifact"]["size"] = serde_json::json!(MAX_PLUGIN_BYTES + 1);
         assert!(plugin_index(serde_json::json!([big])).is_err());
+        // Fields added by newer registries are ignored.
         let mut unknown = v("1.0.0", 1, serde_json::json!([]), "a.zip");
-        unknown["run"] = serde_json::json!("x");
-        assert!(plugin_index(serde_json::json!([unknown])).is_err());
+        unknown["icon"] = serde_json::json!("x");
+        assert!(plugin_index(serde_json::json!([unknown])).is_ok());
     }
 
     #[test]
