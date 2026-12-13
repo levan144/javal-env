@@ -38,7 +38,11 @@ pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const LOG_ROTATE_BYTES: u64 = 10 * 1024 * 1024;
 
 /// Everything needed to run one service.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Saved in run records, so a field added later must not break reading an
+/// older record: missing fields take their defaults.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ServiceSpec {
     pub name: String,
     pub program: PathBuf,
@@ -58,7 +62,6 @@ pub struct ServiceSpec {
     pub stop_timeout: Option<Duration>,
     /// Keep running when the daemon exits, with the run record at this
     /// path so the next daemon can [`Supervisor::adopt`] it.
-    #[serde(default)]
     pub outlive: Option<PathBuf>,
 }
 
@@ -88,17 +91,21 @@ pub fn live_record(path: &Path) -> Option<RunRecord> {
     live
 }
 
-fn write_record(spec: &ServiceSpec, pid: u32) {
+/// Save the run record of an `outlive` service. A service without one could
+/// not be taken over later, so a failure here fails the start.
+fn write_record(spec: &ServiceSpec, pid: u32) -> Result<(), String> {
     let Some(path) = &spec.outlive else {
-        return;
+        return Ok(());
     };
+    let identity = identity(pid, &spec.program)
+        .ok_or_else(|| format!("cannot identify process {pid} for its run record"))?;
     let record = RunRecord {
         pid,
-        identity: identity(pid, &spec.program).unwrap_or_default(),
+        identity,
         since: now_secs(),
         spec: spec.clone(),
     };
-    let written = serde_json::to_vec_pretty(&record)
+    serde_json::to_vec_pretty(&record)
         .map_err(std::io::Error::other)
         .and_then(|bytes| {
             if let Some(dir) = path.parent() {
@@ -107,11 +114,8 @@ fn write_record(spec: &ServiceSpec, pid: u32) {
             let tmp = path.with_extension("tmp");
             fs::write(&tmp, bytes)?;
             fs::rename(&tmp, path)
-        });
-    if let Err(e) = written {
-        warn!(service = %spec.name, file = %path.display(), error = %e,
-            "cannot write the run record; the service will stop with the daemon");
-    }
+        })
+        .map_err(|e| format!("writing the run record {}: {e}", path.display()))
 }
 
 fn remove_record(spec: &ServiceSpec) {
@@ -390,7 +394,7 @@ impl Supervisor {
     /// runs the service reports `stopping`.
     pub async fn stop(&self, name: &str) {
         let mut backstop = self.stop_timeout * 3;
-        let (task, shared) = {
+        let (task, shared, spec) = {
             let mut entries = self.entries.lock().await;
             let Some(e) = entries.get_mut(name) else {
                 return;
@@ -402,15 +406,20 @@ impl Supervisor {
                 e.shared.set(Status::Stopping);
             }
             let _ = e.ctl.send(Ctl::Stop);
-            (e.task.take(), e.shared.clone())
+            (e.task.take(), e.shared.clone(), e.spec.clone())
         };
         if let Some(mut task) = task {
             // The task kills the tree after `stop_timeout`; this is a backstop.
             if tokio::time::timeout(backstop, &mut task).await.is_err() {
                 warn!(service = %name, "stop did not finish; aborting supervision");
-                // Dropping the task's Child and Group ends the processes.
+                // End the tree here: an `outlive` service is not ended by
+                // dropping the task's Child and Group.
+                if let Some(g) = lock(&shared.group).clone() {
+                    g.kill();
+                }
                 task.abort();
                 let _ = task.await;
+                remove_record(&spec);
             }
         }
         // The task normally reports `stopped` itself; not when it was
@@ -545,13 +554,24 @@ fn spawn_once(spec: &ServiceSpec) -> Result<Spawned, String> {
     if outlive {
         cmd.kill_on_drop(false);
     }
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("running {}: {e}", spec.program.display()))?;
     let pid = child.id().unwrap_or_default();
-    let group =
-        Group::adopt(&child, outlive).map_err(|e| format!("controlling process {pid}: {e}"))?;
-    write_record(spec, pid);
+    // On failure the child must not be left running: an `outlive` child is
+    // not killed when dropped.
+    let group = match Group::adopt(&child, outlive) {
+        Ok(g) => g,
+        Err(e) => {
+            let _ = child.start_kill();
+            return Err(format!("controlling process {pid}: {e}"));
+        }
+    };
+    if let Err(e) = write_record(spec, pid) {
+        group.kill();
+        let _ = child.start_kill();
+        return Err(e);
+    }
     info!(service = %spec.name, pid, "service started");
     Ok(Spawned {
         proc: Proc::Child(Box::new(child)),

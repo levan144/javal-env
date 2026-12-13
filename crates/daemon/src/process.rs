@@ -125,9 +125,13 @@ impl Group {
     pub fn reattach(pid: u32) -> io::Result<Self> {
         #[cfg(windows)]
         {
-            Ok(Self {
-                job: windows::Job::open(&job_name(pid))?,
-            })
+            // The old job's name went away with the old daemon's handle (a
+            // process in a job holds none), so make the job again and put
+            // the process in it; jobs nest since Windows 8. Its children from
+            // before stay only in the old job, but they end with it.
+            let job = windows::Job::create(Some(&job_name(pid)), false)?;
+            job.assign_pid(pid)?;
+            Ok(Self { job })
         }
         #[cfg(unix)]
         {
@@ -177,6 +181,10 @@ impl Group {
     }
 }
 
+/// Whether services can outlive the daemon here: only where a process
+/// that is not our child can be watched without polling (Windows, Linux).
+pub const OUTLIVE_SUPPORTED: bool = cfg!(any(windows, target_os = "linux"));
+
 /// Name of the job that holds a tree that outlives the daemon.
 #[cfg(windows)]
 fn job_name(pid: u32) -> String {
@@ -203,10 +211,9 @@ pub fn identity(pid: u32, program: &std::path::Path) -> Option<u64> {
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
-        let _ = program;
-        let pid = i32::try_from(pid).ok()?;
-        // SAFETY: kill(2) with signal 0 only checks that the process exists.
-        (unsafe { libc::kill(pid, 0) } == 0).then_some(0)
+        // Not needed there; see OUTLIVE_SUPPORTED.
+        let _ = (pid, program);
+        None
     }
 }
 
@@ -225,8 +232,6 @@ pub struct ExitWatch {
     inner: windows::ExitWait,
     #[cfg(target_os = "linux")]
     pidfd: tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
-    #[cfg(all(unix, not(target_os = "linux")))]
-    pid: i32,
 }
 
 /// Start watching `pid` for its exit.
@@ -259,9 +264,9 @@ pub fn watch_exit(pid: u32) -> io::Result<ExitWatch> {
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
-        Ok(ExitWatch {
-            pid: i32::try_from(pid).map_err(io::Error::other)?,
-        })
+        // No pidfd here; see OUTLIVE_SUPPORTED.
+        let _ = pid;
+        Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 }
 
@@ -281,14 +286,8 @@ impl ExitWatch {
         }
         #[cfg(all(unix, not(target_os = "linux")))]
         {
-            // No pidfd here (macOS is not supported yet): check now and then.
-            loop {
-                // SAFETY: kill(2) with signal 0 only checks existence.
-                if unsafe { libc::kill(self.pid, 0) } != 0 {
-                    return;
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            }
+            // Never built there (watch_exit is Unsupported).
+            std::future::pending::<()>().await;
         }
     }
 }
@@ -513,20 +512,25 @@ mod windows {
             Ok(job)
         }
 
-        /// Open a named job made by [`Job::create`], for reading usage and
-        /// ending the tree.
-        pub fn open(name: &str) -> io::Result<Self> {
-            use windows_sys::Win32::System::JobObjects::OpenJobObjectW;
-            // JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE (SystemServices).
-            const ACCESS: u32 = 0x0004 | 0x0008;
-            let name = wide(name);
-            // SAFETY: the name is NUL-terminated and outlives the call; the
-            // handle is checked before use.
-            let handle = unsafe { OpenJobObjectW(ACCESS, 0, name.as_ptr()) };
-            if handle.is_null() {
-                return Err(io::Error::last_os_error());
+        /// Put a running process (not our child) into the job.
+        pub fn assign_pid(&self, pid: u32) -> io::Result<()> {
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+            };
+            // SAFETY: plain values; the handle is checked, used once and closed.
+            unsafe {
+                let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+                if process.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                let ok = AssignProcessToJobObject(self.0, process);
+                let err = io::Error::last_os_error();
+                CloseHandle(process);
+                if ok == 0 {
+                    return Err(err);
+                }
             }
-            Ok(Self(handle))
+            Ok(())
         }
 
         pub fn assign(&self, process: RawHandle) -> io::Result<()> {

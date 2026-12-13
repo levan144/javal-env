@@ -169,10 +169,16 @@ impl Bridge {
     /// Ask a running daemon to shut down (Quit). Never starts one; the page
     /// cannot send this, only the app itself.
     pub async fn shutdown_daemon(&self) -> Result<(), UiError> {
-        let mut c = match self.take() {
-            Some(c) => c,
-            None => connect(&self.target.endpoint).await?,
-        };
+        // A pooled connection may belong to a daemon that has since
+        // restarted; asking twice is harmless, so retry on a fresh one.
+        if let Some(mut c) = self.take() {
+            match c.call(method::SHUTDOWN, Value::Null).await {
+                Ok(_) => return Ok(()),
+                Err(IpcError::Rpc(e)) => return Err(e.into()),
+                Err(_) => {}
+            }
+        }
+        let mut c = connect(&self.target.endpoint).await?;
         c.call(method::SHUTDOWN, Value::Null).await?;
         Ok(())
     }

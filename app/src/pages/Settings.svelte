@@ -219,7 +219,8 @@
         </label>
       {/each}
     </div>
-    <p class="mt-2 text-xs text-muted">Closing the window keeps Javal Env in the tray. Quit from the tray menu to exit.</p>
+    <p class="mt-2 text-xs text-muted">On Windows and macOS closing the window keeps Javal Env in the tray; quit from the tray
+      menu. On Linux closing the window quits. Quitting stops services as set under "On exit".</p>
   </section>
 
   <section class="card px-4 py-3" aria-labelledby="s-about">

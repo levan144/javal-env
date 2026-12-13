@@ -407,7 +407,8 @@ pub fn prepare_with_notes(paths: &Paths, name: &str) -> Result<(ServiceSpec, Vec
         version_dir: Some(version_dir),
         stop_event: t.stop_event.clone(),
         stop_timeout: t.stop_timeout_secs.map(std::time::Duration::from_secs),
-        outlive: t.outlive.then(|| run_record_path(paths, &t.name)),
+        outlive: (t.outlive && crate::process::OUTLIVE_SUPPORTED)
+            .then(|| run_record_path(paths, &t.name)),
     };
     Ok((spec, notes))
 }

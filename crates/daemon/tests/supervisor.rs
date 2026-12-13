@@ -328,6 +328,33 @@ async fn outliving_service_stops_with_the_daemon_unless_kept() {
 }
 
 #[tokio::test]
+async fn outliving_service_without_a_record_does_not_start() {
+    let dir = tempfile::tempdir().expect("tmp");
+    // The record's folder is a file, so the record cannot be written.
+    let blocker = dir.path().join("blocked");
+    std::fs::write(&blocker, "x").expect("file");
+    let mut db = spec(dir.path(), "db", "run", Vec::new());
+    db.outlive = Some(blocker.join("run.json"));
+    let sup = Supervisor::new(Duration::from_millis(50), Duration::from_secs(2));
+    let err = sup.start(db).await.expect_err("no record, no start");
+    assert!(matches!(err, SuperviseError::Spawn { .. }), "{err}");
+    assert!(err.to_string().contains("run record"), "{err}");
+    assert_eq!(sup.status("db").await, Status::Stopped);
+}
+
+#[test]
+fn older_run_records_still_read() {
+    // A record written before newer spec fields existed.
+    let json = r#"{"pid": 1, "identity": 2, "since": 3,
+        "spec": {"name": "db", "program": "/x/mariadbd", "args": [], "env": [],
+                 "cwd": "/x", "stop": null, "ports": [3307], "log": "/x/db.log"}}"#;
+    let r: RunRecord = serde_json::from_str(json).expect("parse");
+    assert_eq!(r.spec.name, "db");
+    assert_eq!(r.spec.outlive, None);
+    assert_eq!(r.spec.stop_timeout, None);
+}
+
+#[tokio::test]
 async fn stale_run_record_is_dropped() {
     let dir = tempfile::tempdir().expect("tmp");
     let record = dir.path().join("run.json");

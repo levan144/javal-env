@@ -187,8 +187,14 @@ starts it. So a daemon crash never kills a database mid-write.
   through a pidfd (Linux) or a registered wait (Windows), no polling. A crash after the
   takeover restarts it as usual; a stop removes the record. Stale records are deleted.
 - Settings: RPC `settings.get` / `settings.set {keep_databases_running}`, CLI
-  `jve settings [--keep-databases-running on|off]`, Settings page "On exit". A version that
-a running service uses cannot be removed (`versions.remove` answers `-32602`), and
+  `jve settings [--keep-databases-running on|off]`, Settings page "On exit".
+- Only Windows and Linux can watch a process that is not their child without polling, so
+  on other systems (macOS, later) databases are ordinary services that stop with the
+  daemon.
+- If the run record cannot be written, the database is not started (it could not be
+  taken over later).
+
+A version that a running service uses cannot be removed (`versions.remove` answers `-32602`), and
 `services.list` reports the version that is running. Nginx is the first service: the daemon
 writes `services/nginx/conf/nginx.conf` (listens on `127.0.0.1:80`, includes
 `services/nginx/sites/*.conf`, errors to stderr so they show in `jve logs nginx`) and a

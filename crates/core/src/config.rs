@@ -97,12 +97,12 @@ impl Config {
         })
     }
 
-    /// php-cgi workers per PHP version, clamped to 1..=8.
     /// See [`ServicesConfig::keep_databases_running`].
     pub fn keep_databases_running(&self) -> bool {
         self.services.keep_databases_running.unwrap_or(false)
     }
 
+    /// php-cgi workers per PHP version, clamped to 1..=8.
     pub fn php_workers(&self) -> u16 {
         self.php
             .workers
