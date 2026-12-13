@@ -75,7 +75,7 @@ impl std::str::FromStr for Level {
 
 /// Level each tool needs. A tool missing here needs [`Level::Full`], so a
 /// new tool is never offered at a lower level by mistake.
-const NEEDS: [(&str, Level); 25] = [
+const NEEDS: [(&str, Level); 31] = [
     ("status", Level::Read),
     ("list_services", Level::Read),
     ("service_logs", Level::Read),
@@ -86,6 +86,8 @@ const NEEDS: [(&str, Level); 25] = [
     ("database_info", Level::Read),
     ("https_status", Level::Read),
     ("hosts_status", Level::Read),
+    ("list_plugins", Level::Read),
+    ("module_settings", Level::Read),
     ("start_service", Level::Change),
     ("stop_service", Level::Change),
     ("restart_service", Level::Change),
@@ -95,12 +97,16 @@ const NEEDS: [(&str, Level); 25] = [
     ("disable_module", Level::Change),
     ("install_version", Level::Change),
     ("create_database", Level::Change),
+    ("set_module_settings", Level::Change),
+    ("inspect_plugin_folder", Level::Change),
     ("set_database_password", Level::Full),
     ("remove_version", Level::Full),
     ("trust_https", Level::Full),
     ("untrust_https", Level::Full),
     ("install_hosts_helper", Level::Full),
     ("uninstall_hosts_helper", Level::Full),
+    ("install_plugin_folder", Level::Full),
+    ("remove_plugin", Level::Full),
 ];
 
 pub fn needs(tool: &str) -> Level {
@@ -163,6 +169,29 @@ pub struct AddSiteArg {
 pub struct SiteArg {
     /// Site name as `list_sites` shows it.
     pub name: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PluginFolderArg {
+    /// Absolute path of a folder with plugin.toml on this computer.
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PluginRemoveArg {
+    /// Plugin id as `list_plugins` shows it.
+    pub id: String,
+    /// Also delete its services' data and saved settings.
+    #[serde(default)]
+    pub purge: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ModuleSettingsArg {
+    /// Module or plugin id.
+    pub module: String,
+    /// Setting key to new value, such as {"port": 2525}.
+    pub values: std::collections::BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -523,6 +552,110 @@ impl JavalEnvMcp {
     async fn list_sites(&self) -> Result<CallToolResult, McpError> {
         self.simple("list_sites", method::SITES_LIST, Value::Null)
             .await
+    }
+
+    #[tool(
+        description = "List installed plugins (modules that do not ship with Javal Env): version, source, whether each is on, the ports and commands it uses, and why it does not load when it does not.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn list_plugins(&self) -> Result<CallToolResult, McpError> {
+        self.simple("list_plugins", method::PLUGINS_LIST, Value::Null)
+            .await
+    }
+
+    #[tool(
+        description = "A module's settings (such as a plugin's ports) with their current and default values.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn module_settings(
+        &self,
+        Parameters(a): Parameters<ModuleArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.simple(
+            "module_settings",
+            method::MODULES_SETTINGS,
+            json!({ "module": a.module }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Change module settings; the module's running services restart. Values are checked against each setting's type and range.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn set_module_settings(
+        &self,
+        Parameters(a): Parameters<ModuleSettingsArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.simple(
+            "set_module_settings",
+            method::MODULES_SET_SETTINGS,
+            json!({ "module": a.module, "values": a.values }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Check a plugin folder on this computer and show what installing it would do (ports, commands, setup steps), without installing.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn inspect_plugin_folder(
+        &self,
+        Parameters(a): Parameters<PluginFolderArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.simple(
+            "inspect_plugin_folder",
+            method::PLUGINS_INSPECT_LOCAL,
+            json!({ "path": a.path }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Install or update an unsigned plugin from a folder on this computer (for plugin authors). Its programs run with the user's rights; inspect it first.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn install_plugin_folder(
+        &self,
+        Parameters(a): Parameters<PluginFolderArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.simple(
+            "install_plugin_folder",
+            method::PLUGINS_INSTALL_LOCAL,
+            json!({ "path": a.path }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Stop a plugin's services and delete it. With purge, its services' data and saved settings go too.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn remove_plugin(
+        &self,
+        Parameters(a): Parameters<PluginRemoveArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.simple(
+            "remove_plugin",
+            method::PLUGINS_REMOVE,
+            json!({ "id": a.id, "purge": a.purge }),
+        )
+        .await
     }
 
     #[tool(

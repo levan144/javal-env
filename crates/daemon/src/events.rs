@@ -152,7 +152,7 @@ fn check(state: &State, t: &str) -> Result<Kind, RpcError> {
         return Ok(Kind::Metrics);
     }
     if let Some(service) = t.strip_prefix(topic::LOGS_PREFIX) {
-        return match services::check_log_name(service) {
+        return match services::check_log_name(&state.paths, service) {
             Ok(()) => Ok(Kind::Log {
                 service: service.to_string(),
                 path: services::log_path(&state.paths, service),

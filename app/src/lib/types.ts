@@ -79,13 +79,16 @@ export interface ModuleInfo {
   id: string;
   name: string;
   tool: string;
-  /** `language`, `web-server`, `database`, `web-app` or `tool`. */
+  /** `language`, `web-server`, `database`, `web-app`, `tool`, `cache`, `mail`,
+   * `storage`, `search`, `queue` or `other`. */
   category: string;
   description: string;
   enabled: boolean;
   binaries: string[];
   /** Installed versions, highest first. */
   installed: string[];
+  /** Comes from a plugin rather than this build. */
+  plugin?: boolean;
 }
 
 export interface AvailableTool {

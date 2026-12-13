@@ -31,8 +31,13 @@ fn load_config(paths: &Paths) -> Result<Config> {
     Config::load(&paths.config_file()).map_err(|e| InstallError::Invalid(e.to_string()))
 }
 
-fn catalog() -> Result<Catalog> {
-    Catalog::builtin().map_err(|e| InstallError::Failed(e.to_string()))
+/// Built-in modules plus the installed plugins that load. Plugins that do
+/// not load are left out here; `plugins.list` reports why.
+pub fn catalog(paths: &Paths) -> Result<Catalog> {
+    let config = load_config(paths)?;
+    javal_env_core::plugin::catalog(paths, &config)
+        .map(|(c, _)| c)
+        .map_err(|e| InstallError::Failed(e.to_string()))
 }
 
 fn installed_sorted(paths: &Paths, tool: &str) -> Result<Vec<String>> {
@@ -58,7 +63,8 @@ fn info(paths: &Paths, m: &Manifest, enabled: &[String]) -> Result<ModuleInfo> {
         name: m.name.clone(),
         tool: m.tool.clone(),
         category,
-        description: m.description.clone(),
+        description: m.describe("en").to_owned(),
+        plugin: m.is_plugin(),
         enabled: enabled.contains(&m.id),
         binaries: m.binaries.clone(),
         installed: installed_sorted(paths, &m.tool)?,
@@ -68,7 +74,7 @@ fn info(paths: &Paths, m: &Manifest, enabled: &[String]) -> Result<ModuleInfo> {
 /// Every known module with its state.
 pub fn list(paths: &Paths) -> Result<Vec<ModuleInfo>> {
     let enabled = load_config(paths)?.enabled_modules();
-    catalog()?
+    catalog(paths)?
         .all()
         .iter()
         .map(|m| info(paths, m, &enabled))
@@ -78,7 +84,7 @@ pub fn list(paths: &Paths) -> Result<Vec<ModuleInfo>> {
 /// Fail if `tool` belongs to a module that is off. Tools that no module
 /// claims (node, composer, ...) are always allowed.
 pub fn require_enabled(paths: &Paths, tool: &str) -> Result<()> {
-    let catalog = catalog()?;
+    let catalog = catalog(paths)?;
     let Some(m) = catalog.for_tool(tool) else {
         return Ok(());
     };
@@ -100,7 +106,7 @@ pub fn set_enabled(
     name: &str,
     on: bool,
 ) -> Result<ModuleInfo> {
-    let catalog = catalog()?;
+    let catalog = catalog(paths)?;
     let m = catalog
         .get(name)
         .map_err(|e| InstallError::NotFound(e.to_string()))?;
@@ -132,7 +138,7 @@ fn write_enabled(path: &Path, enabled: &[String]) -> Result<()> {
 fn desired_shims(paths: &Paths) -> Result<ShimMap> {
     let enabled = load_config(paths)?.enabled_modules();
     let mut map = ShimMap::new();
-    for m in catalog()?.all() {
+    for m in catalog(paths)?.all() {
         if !enabled.contains(&m.id) || installed_sorted(paths, &m.tool)?.is_empty() {
             continue;
         }

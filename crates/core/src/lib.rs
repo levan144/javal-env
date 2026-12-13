@@ -12,6 +12,7 @@ pub mod config;
 pub mod hosts;
 pub mod module;
 pub mod paths;
+pub mod plugin;
 pub mod project;
 pub mod registry;
 pub mod resolve;

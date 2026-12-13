@@ -1,0 +1,875 @@
+//! Plugins: modules that are not compiled in.
+//!
+//! A plugin is a folder (later a signed zip) with a `plugin.toml` manifest in
+//! the module format plus a few plugin fields, and config templates:
+//!
+//! ```text
+//! plugin.toml          manifest (required)
+//! templates/...        config files rendered by `[[services.files]]`
+//! README.md, LICENSE   optional, shown in the marketplace
+//! icon.svg             optional
+//! ```
+//!
+//! ```toml
+//! api = 1
+//! id = "dev.example.mailpit"
+//! name = "Mailpit"
+//! version = "0.1.0"
+//! tool = "mailpit"
+//! category = "mail"
+//! binaries = ["mailpit"]
+//!
+//! [settings.smtp_port]
+//! type = "port"
+//! default = 1025
+//! label = { en = "SMTP port" }
+//!
+//! [[services]]
+//! name = "mailpit"
+//! binary = "mailpit"
+//! args = ["--smtp", "127.0.0.1:{settings.smtp_port}"]  # text everywhere
+//! ports = ["{settings.smtp_port}"]   # a number here; required for a port used above
+//! ```
+//!
+//! No plugin code runs inside Javal Env: the daemon reads the manifest,
+//! renders the templates and runs the program from the plugin's tool, like it
+//! does for built-in modules. Installed plugins live in
+//! `<data>/plugins/<id>/`; the user's setting values in `config.toml` under
+//! `[module_settings."<id>"]`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::Config;
+use crate::module::{
+    BUILTIN_PREFIX, Catalog, LocalText, Manifest, ModuleError, Origin, binds_everywhere,
+};
+use crate::paths::Paths;
+use crate::registry::current_platform;
+use crate::version::Version;
+
+/// Manifest file name inside a plugin folder.
+pub const PLUGIN_FILE: &str = "plugin.toml";
+/// The plugin format this build reads.
+pub const API_VERSION: u32 = 1;
+/// Lowest port a plugin may listen on.
+pub const MIN_PLUGIN_PORT: u16 = 1024;
+
+/// Files a package may hold, and their limits.
+pub const MAX_FILES: usize = 200;
+pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
+pub const MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
+const TOP_LEVEL_FILES: &[&str] = &[PLUGIN_FILE, "README.md", "LICENSE", "icon.svg"];
+const TEMPLATES_DIR: &str = "templates";
+const MAX_DEPTH: usize = 4;
+
+/// What kind of value a setting holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SettingKind {
+    /// A TCP port on 127.0.0.1 (1024-65535). A service that names it must
+    /// also list it in `ports`.
+    Port,
+    Int,
+    Bool,
+    /// Short text: no braces or control characters, 256 bytes at most.
+    String,
+    /// One of `choices`.
+    Choice,
+}
+
+/// A setting value as stored in `config.toml` and sent over RPC.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SettingValue {
+    Bool(bool),
+    Int(i64),
+    Str(String),
+}
+
+impl std::fmt::Display for SettingValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bool(b) => write!(f, "{b}"),
+            Self::Int(i) => write!(f, "{i}"),
+            Self::Str(s) => f.write_str(s),
+        }
+    }
+}
+
+/// One `[settings.<key>]` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettingDef {
+    #[serde(rename = "type")]
+    pub kind: SettingKind,
+    pub default: SettingValue,
+    #[serde(default)]
+    pub label: Option<LocalText>,
+    #[serde(default)]
+    pub description: Option<LocalText>,
+    #[serde(default)]
+    pub min: Option<i64>,
+    #[serde(default)]
+    pub max: Option<i64>,
+    #[serde(default)]
+    pub choices: Vec<String>,
+}
+
+impl SettingDef {
+    /// Check `value` against this definition, converting where it is safe
+    /// (`"8080"` for a port, as typed on a command line).
+    pub fn check(&self, value: &SettingValue) -> Result<SettingValue, String> {
+        let int = |v: &SettingValue| match v {
+            SettingValue::Int(i) => Some(*i),
+            SettingValue::Str(s) => s.trim().parse().ok(),
+            SettingValue::Bool(_) => None,
+        };
+        match self.kind {
+            SettingKind::Port => match int(value) {
+                Some(p) if (i64::from(MIN_PLUGIN_PORT)..=65535).contains(&p) => {
+                    Ok(SettingValue::Int(p))
+                }
+                _ => Err(format!(
+                    "`{value}` is not a port between {MIN_PLUGIN_PORT} and 65535"
+                )),
+            },
+            SettingKind::Int => {
+                let i = int(value).ok_or_else(|| format!("`{value}` is not a whole number"))?;
+                if self.min.is_some_and(|m| i < m) || self.max.is_some_and(|m| i > m) {
+                    return Err(format!(
+                        "{i} is outside {}..{}",
+                        self.min.map_or(String::new(), |m| m.to_string()),
+                        self.max.map_or(String::new(), |m| m.to_string())
+                    ));
+                }
+                Ok(SettingValue::Int(i))
+            }
+            SettingKind::Bool => match value {
+                SettingValue::Bool(b) => Ok(SettingValue::Bool(*b)),
+                SettingValue::Str(s) if matches!(s.as_str(), "true" | "on" | "yes") => {
+                    Ok(SettingValue::Bool(true))
+                }
+                SettingValue::Str(s) if matches!(s.as_str(), "false" | "off" | "no") => {
+                    Ok(SettingValue::Bool(false))
+                }
+                _ => Err(format!("`{value}` is not true or false")),
+            },
+            SettingKind::String => {
+                let s = value.to_string();
+                if s.len() > 256 || s.chars().any(|c| c.is_control() || c == '{' || c == '}') {
+                    return Err(
+                        "text must be at most 256 bytes, without braces or control characters"
+                            .to_owned(),
+                    );
+                }
+                Ok(SettingValue::Str(s))
+            }
+            SettingKind::Choice => {
+                let s = value.to_string();
+                if self.choices.contains(&s) {
+                    Ok(SettingValue::Str(s))
+                } else {
+                    Err(format!("`{s}` is not one of: {}", self.choices.join(", ")))
+                }
+            }
+        }
+    }
+}
+
+/// Setting keys: lowercase letters, digits and `_`, starting with a letter.
+pub fn is_valid_setting_key(k: &str) -> bool {
+    k.len() <= 32
+        && k.starts_with(|c: char| c.is_ascii_lowercase())
+        && k.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// Values in effect: each definition's default, replaced by the user's
+/// choice when there is one. Keys the manifest no longer defines are
+/// ignored, so an update that drops a setting still loads.
+pub fn resolve_settings(
+    defs: &BTreeMap<String, SettingDef>,
+    chosen: &BTreeMap<String, SettingValue>,
+) -> Result<BTreeMap<String, SettingValue>, String> {
+    let mut out = BTreeMap::new();
+    for (key, def) in defs {
+        if !is_valid_setting_key(key) {
+            return Err(format!("invalid setting name `{key}`"));
+        }
+        if def.kind == SettingKind::Choice && def.choices.is_empty() {
+            return Err(format!("setting `{key}` is a choice without choices"));
+        }
+        if def.min.zip(def.max).is_some_and(|(a, b)| a > b) {
+            return Err(format!("setting `{key}` has min above max"));
+        }
+        let default = def
+            .check(&def.default)
+            .map_err(|e| format!("setting `{key}` default: {e}"))?;
+        let value = match chosen.get(key) {
+            Some(v) => def
+                .check(v)
+                .map_err(|e| format!("setting `{key}` in config.toml: {e}"))?,
+            None => default,
+        };
+        out.insert(key.clone(), value);
+    }
+    Ok(out)
+}
+
+/// Replace `{settings.<key>}` in every string under `value`. Inside a
+/// `ports` list a string that is only a placeholder becomes the number, so
+/// `ports = ["{settings.port}"]` reads as a port; everywhere else the value
+/// is put in as text. Text is replaced as values, never re-parsed as TOML.
+pub fn fill_settings(
+    value: &mut toml::Value,
+    values: &BTreeMap<String, SettingValue>,
+) -> Result<(), String> {
+    fill(value, values, false)
+}
+
+fn fill(
+    value: &mut toml::Value,
+    values: &BTreeMap<String, SettingValue>,
+    in_ports: bool,
+) -> Result<(), String> {
+    match value {
+        toml::Value::String(s) => {
+            if !s.contains("{settings.") {
+                return Ok(());
+            }
+            if in_ports
+                && let Some(key) = s
+                    .strip_prefix("{settings.")
+                    .and_then(|r| r.strip_suffix('}'))
+                && let Some(SettingValue::Int(i)) = values.get(key)
+            {
+                *value = toml::Value::Integer(*i);
+                return Ok(());
+            }
+            let mut out = s.clone();
+            for (k, v) in values {
+                out = out.replace(&format!("{{settings.{k}}}"), &v.to_string());
+            }
+            if let Some(start) = out.find("{settings.") {
+                let name: String = out[start..].chars().take_while(|c| *c != '}').collect();
+                return Err(format!("`{name}}}` names no setting"));
+            }
+            *s = out;
+            Ok(())
+        }
+        toml::Value::Array(items) => items.iter_mut().try_for_each(|v| fill(v, values, in_ports)),
+        toml::Value::Table(t) => t
+            .iter_mut()
+            .try_for_each(|(k, v)| fill(v, values, k == "ports")),
+        _ => Ok(()),
+    }
+}
+
+/// Port settings named anywhere in each service, by service index, so a
+/// port used in arguments must also be listed in `ports` (checked for being
+/// free and shown before install).
+pub fn port_settings_used(
+    services: &toml::Value,
+    defs: &BTreeMap<String, SettingDef>,
+) -> Vec<Vec<String>> {
+    let Some(list) = services.as_array() else {
+        return Vec::new();
+    };
+    list.iter()
+        .map(|s| {
+            let text = s.to_string();
+            defs.iter()
+                .filter(|(k, d)| {
+                    d.kind == SettingKind::Port && text.contains(&format!("{{settings.{k}}}"))
+                })
+                .map(|(k, _)| k.clone())
+                .collect()
+        })
+        .collect()
+}
+
+/// Text in a config template that would make a program listen on every
+/// network interface.
+pub fn template_binds_everywhere(text: &str) -> Option<&'static str> {
+    ["0.0.0.0", "[::]", "*:"]
+        .into_iter()
+        .find(|needle| text.contains(needle))
+}
+
+/// Fill `{settings.<key>}` in a template's text.
+pub fn fill_text(text: &str, values: &BTreeMap<String, SettingValue>) -> String {
+    let mut out = text.to_owned();
+    for (k, v) in values {
+        out = out.replace(&format!("{{settings.{k}}}"), &v.to_string());
+    }
+    out
+}
+
+/// A path inside a package: relative, `/`-separated, plain names only.
+pub fn is_valid_package_path(p: &str) -> bool {
+    p.len() <= 128
+        && p.split('/').count() <= MAX_DEPTH + 1
+        && p.split('/').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        })
+}
+
+/// Rules only plugins follow (built-in modules are reviewed with the code).
+pub fn check_plugin_rules(m: &Manifest) -> Result<(), String> {
+    if m.api != Some(API_VERSION) {
+        return Err(format!(
+            "plugins must say `api = {API_VERSION}` (this build reads plugin format {API_VERSION})"
+        ));
+    }
+    match &m.version {
+        Some(v) if Version::parse(v).is_some() => {}
+        Some(v) => return Err(format!("version `{v}` is not like 1.2.3")),
+        None => return Err("plugins must have a `version`".to_owned()),
+    }
+    if m.id.starts_with(BUILTIN_PREFIX) {
+        return Err(format!(
+            "ids starting with `{BUILTIN_PREFIX}` are reserved for official modules"
+        ));
+    }
+    for p in &m.platforms {
+        let ok = p.split('-').count() <= 2
+            && !p.is_empty()
+            && p.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_'));
+        if !ok {
+            return Err(format!(
+                "invalid platform `{p}` (use names like windows-x86_64)"
+            ));
+        }
+    }
+    for s in &m.services {
+        if s.config.is_some() {
+            return Err(format!(
+                "service `{}`: built-in configs are not available to plugins; use [[services.files]]",
+                s.name
+            ));
+        }
+        if let Some(p) = s.ports.iter().find(|p| **p < MIN_PLUGIN_PORT) {
+            return Err(format!(
+                "service `{}`: port {p} is below {MIN_PLUGIN_PORT}",
+                s.name
+            ));
+        }
+        let args = s
+            .args
+            .iter()
+            .chain(s.stop_args.iter().flatten())
+            .chain(s.reload_args.iter().flatten())
+            .chain(s.check_args.iter().flatten())
+            .chain(s.init.iter().flat_map(|i| &i.args));
+        for a in args {
+            if binds_everywhere(a) {
+                return Err(format!(
+                    "service `{}`: `{a}` would listen on every network interface; services \
+                     must use 127.0.0.1",
+                    s.name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether a manifest's `platforms` include the one this build runs on.
+pub fn runs_here(m: &Manifest) -> bool {
+    let here = current_platform();
+    let os = std::env::consts::OS;
+    m.platforms.is_empty() || m.platforms.iter().any(|p| *p == here || p == os)
+}
+
+/// The files of a plugin folder that belong in its package, relative and
+/// `/`-separated, checked against the package rules. Hidden top-level
+/// entries (`.git`) are skipped; anything else unexpected is an error.
+pub fn package_files(dir: &Path) -> Result<Vec<String>, String> {
+    let mut files = Vec::new();
+    let mut total = 0u64;
+    let entries = fs::read_dir(dir).map_err(|e| format!("reading {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("reading {}: {e}", dir.display()))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let meta = fs::symlink_metadata(entry.path())
+            .map_err(|e| format!("reading {}: {e}", entry.path().display()))?;
+        if name == TEMPLATES_DIR && meta.is_dir() {
+            walk(&entry.path(), TEMPLATES_DIR, 1, &mut files, &mut total)?;
+        } else if TOP_LEVEL_FILES.contains(&name.as_str()) && meta.is_file() {
+            add_file(&entry.path(), name, &meta, &mut files, &mut total)?;
+        } else {
+            return Err(format!(
+                "`{name}` does not belong in a plugin (allowed: {}, templates/)",
+                TOP_LEVEL_FILES.join(", ")
+            ));
+        }
+    }
+    if !files.iter().any(|f| f == PLUGIN_FILE) {
+        return Err(format!("{} has no {PLUGIN_FILE}", dir.display()));
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn walk(
+    dir: &Path,
+    rel: &str,
+    depth: usize,
+    files: &mut Vec<String>,
+    total: &mut u64,
+) -> Result<(), String> {
+    if depth > MAX_DEPTH {
+        return Err(format!("{rel} is nested too deep"));
+    }
+    let entries = fs::read_dir(dir).map_err(|e| format!("reading {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("reading {}: {e}", dir.display()))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = format!("{rel}/{name}");
+        if !is_valid_package_path(&path) {
+            return Err(format!(
+                "`{path}`: names may use letters, digits, `.`, `_` and `-` only"
+            ));
+        }
+        let meta = fs::symlink_metadata(entry.path())
+            .map_err(|e| format!("reading {}: {e}", entry.path().display()))?;
+        if meta.is_dir() {
+            walk(&entry.path(), &path, depth + 1, files, total)?;
+        } else if meta.is_file() {
+            add_file(&entry.path(), path, &meta, files, total)?;
+        } else {
+            return Err(format!(
+                "`{path}` is a link; plugins may only hold plain files"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn add_file(
+    path: &Path,
+    rel: String,
+    meta: &fs::Metadata,
+    files: &mut Vec<String>,
+    total: &mut u64,
+) -> Result<(), String> {
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(format!("{} is larger than 1 MiB", path.display()));
+    }
+    *total += meta.len();
+    if *total > MAX_TOTAL_BYTES {
+        return Err("the plugin is larger than 4 MiB".to_owned());
+    }
+    files.push(rel);
+    if files.len() > MAX_FILES {
+        return Err(format!("a plugin may hold at most {MAX_FILES} files"));
+    }
+    Ok(())
+}
+
+/// Read and check the plugin in `dir` with the given setting values.
+pub fn load_dir(dir: &Path, chosen: &BTreeMap<String, SettingValue>) -> Result<Manifest, String> {
+    let file = dir.join(PLUGIN_FILE);
+    let text = fs::read_to_string(&file).map_err(|e| format!("reading {}: {e}", file.display()))?;
+    let m = Manifest::parse_as(
+        &file.display().to_string(),
+        &text,
+        Origin::Plugin {
+            dir: dir.to_path_buf(),
+        },
+        chosen,
+    )
+    .map_err(|e| e.to_string())?;
+    if !runs_here(&m) {
+        return Err(format!(
+            "{} does not support {} (it lists {})",
+            m.name,
+            current_platform(),
+            m.platforms.join(", ")
+        ));
+    }
+    Ok(m)
+}
+
+/// Full check of a plugin folder before it is installed or published:
+/// package rules, manifest, and every template it names.
+pub fn lint(dir: &Path) -> Result<Manifest, String> {
+    let files = package_files(dir)?;
+    let m = load_dir(dir, &BTreeMap::new())?;
+    for s in &m.services {
+        for f in &s.files {
+            if !files.contains(&f.template) {
+                return Err(format!(
+                    "service `{}` names template `{}`, which is not in the plugin",
+                    s.name, f.template
+                ));
+            }
+            let text = fs::read(dir.join(&f.template))
+                .map_err(|e| format!("reading {}: {e}", f.template))?;
+            let Ok(text) = String::from_utf8(text) else {
+                return Err(format!("template `{}` is not UTF-8 text", f.template));
+            };
+            if let Some(found) = template_binds_everywhere(&fill_text(&text, &m.values)) {
+                return Err(format!(
+                    "template `{}` contains `{found}`, which would listen on every network \
+                     interface; services must use 127.0.0.1",
+                    f.template
+                ));
+            }
+        }
+    }
+    Ok(m)
+}
+
+/// Folder of an installed plugin.
+pub fn plugin_dir(paths: &Paths, id: &str) -> PathBuf {
+    paths.plugins_dir().join(id)
+}
+
+/// A plugin folder that could not be loaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    /// The folder name (normally the plugin id).
+    pub id: String,
+    pub message: String,
+}
+
+/// Every module: built-in ones plus the installed plugins that load and do
+/// not clash with what is already there. Plugins that fail are reported,
+/// not fatal, so one broken plugin cannot take the others down.
+pub fn catalog(paths: &Paths, config: &Config) -> Result<(Catalog, Vec<Problem>), ModuleError> {
+    let mut modules = Catalog::builtin()?.all().to_vec();
+    let mut problems = Vec::new();
+    let mut dirs: Vec<(String, PathBuf)> = match fs::read_dir(paths.plugins_dir()) {
+        Ok(rd) => rd
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+            .filter(|(name, _)| !name.starts_with('.'))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    dirs.sort();
+    let none = BTreeMap::new();
+    for (name, dir) in dirs {
+        let chosen = config.module_settings.get(&name).unwrap_or(&none);
+        let loaded = load_dir(&dir, chosen).and_then(|m| {
+            if m.id != name {
+                return Err(format!("its id is `{}`, not the folder name", m.id));
+            }
+            let mut with = modules.clone();
+            with.push(m.clone());
+            Catalog::from_manifests(with).map_err(|e| e.to_string())?;
+            Ok(m)
+        });
+        match loaded {
+            Ok(m) => modules.push(m),
+            Err(message) => problems.push(Problem { id: name, message }),
+        }
+    }
+    Ok((Catalog::from_manifests(modules)?, problems))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MAILPIT: &str = r#"api = 1
+id = "dev.example.mailpit"
+name = "Mailpit"
+version = "0.1.0"
+tool = "mailpit"
+category = "mail"
+binaries = ["mailpit"]
+
+[description]
+en = "Catches mail."
+ka = "ფოსტა"
+
+[settings.smtp_port]
+type = "port"
+default = 1025
+
+[settings.verbose]
+type = "bool"
+default = false
+
+[settings.mode]
+type = "choice"
+default = "fast"
+choices = ["fast", "safe"]
+
+[[services]]
+name = "mailpit"
+binary = "mailpit"
+args = ["--smtp", "127.0.0.1:{settings.smtp_port}", "--mode={settings.mode}", "--db", "{state}/m.db"]
+ports = ["{settings.smtp_port}", 8025]
+
+[[services.files]]
+template = "templates/extra.conf"
+dest = "{state}/conf/extra.conf"
+
+[[services.init]]
+binary = "mailpit"
+args = ["--init", "{state}/data"]
+creates = "{state}/data"
+"#;
+
+    fn plugin(text: &str) -> Result<Manifest, ModuleError> {
+        Manifest::parse_as(
+            "plugin.toml",
+            text,
+            Origin::Plugin {
+                dir: PathBuf::from("/p"),
+            },
+            &BTreeMap::new(),
+        )
+    }
+
+    #[test]
+    fn settings_fill_args_and_ports() {
+        let m = plugin(MAILPIT).expect("valid");
+        let s = &m.services[0];
+        assert_eq!(s.ports, vec![1025, 8025]);
+        assert_eq!(s.args[1], "127.0.0.1:1025");
+        assert_eq!(s.args[2], "--mode=fast");
+        assert_eq!(m.describe("ka"), "ფოსტა");
+        assert_eq!(m.describe("de"), "Catches mail.");
+        assert!(m.is_plugin());
+
+        let mut chosen = BTreeMap::new();
+        chosen.insert("smtp_port".to_owned(), SettingValue::Str("2525".into()));
+        let m = Manifest::parse_as("p", MAILPIT, m.origin.clone(), &chosen).expect("chosen");
+        assert_eq!(m.services[0].ports[0], 2525);
+        assert_eq!(m.values["smtp_port"], SettingValue::Int(2525));
+
+        for bad in [
+            SettingValue::Int(80),
+            SettingValue::Int(70000),
+            SettingValue::Str("x".into()),
+        ] {
+            chosen.insert("smtp_port".to_owned(), bad);
+            assert!(Manifest::parse_as("p", MAILPIT, m.origin.clone(), &chosen).is_err());
+        }
+    }
+
+    #[test]
+    fn port_settings_are_text_in_args_and_must_be_listed() {
+        let bare = MAILPIT.replace(
+            "\"--mode={settings.mode}\"",
+            "\"--port\", \"{settings.smtp_port}\", \"--verbose\", \"{settings.verbose}\"",
+        );
+        let m = plugin(&bare).expect("bare placeholders load");
+        assert!(m.services[0].args.contains(&"1025".to_owned()));
+        assert!(m.services[0].args.contains(&"false".to_owned()));
+        let unlisted =
+            MAILPIT.replace("ports = [\"{settings.smtp_port}\", 8025]", "ports = [8025]");
+        assert!(plugin(&unlisted).is_err());
+    }
+
+    #[test]
+    fn wildcard_binds_are_found() {
+        use crate::module::binds_everywhere;
+        for bad in [
+            "0.0.0.0:80",
+            "[::]:80",
+            "::",
+            "*",
+            ":8025",
+            "*:8025",
+            "0:8025",
+            "--listen=:8025",
+            "--host=*",
+            "--bind=0.0.0.0",
+        ] {
+            assert!(binds_everywhere(bad), "{bad}");
+        }
+        for fine in [
+            "127.0.0.1:8025",
+            "0",
+            ":memory:",
+            "--threads=0",
+            "localhost",
+            "10:30",
+        ] {
+            assert!(!binds_everywhere(fine), "{fine}");
+        }
+        assert_eq!(template_binds_everywhere("bind 0.0.0.0\n"), Some("0.0.0.0"));
+        assert_eq!(template_binds_everywhere("bind 127.0.0.1\n"), None);
+    }
+
+    #[test]
+    fn setting_checks() {
+        let def = |kind, default| SettingDef {
+            kind,
+            default,
+            label: None,
+            description: None,
+            min: Some(1),
+            max: Some(8),
+            choices: vec!["a".into()],
+        };
+        let int = def(SettingKind::Int, SettingValue::Int(4));
+        assert_eq!(
+            int.check(&SettingValue::Str("3".into())),
+            Ok(SettingValue::Int(3))
+        );
+        assert!(int.check(&SettingValue::Int(9)).is_err());
+        let text = def(SettingKind::String, SettingValue::Str(String::new()));
+        assert!(text.check(&SettingValue::Str("a\nb".into())).is_err());
+        assert!(text.check(&SettingValue::Str("{state}".into())).is_err());
+        assert!(text.check(&SettingValue::Str("fine".into())).is_ok());
+        let b = def(SettingKind::Bool, SettingValue::Bool(true));
+        assert_eq!(
+            b.check(&SettingValue::Str("off".into())),
+            Ok(SettingValue::Bool(false))
+        );
+        let c = def(SettingKind::Choice, SettingValue::Str("a".into()));
+        assert!(c.check(&SettingValue::Str("b".into())).is_err());
+    }
+
+    #[test]
+    fn plugin_rules() {
+        assert!(plugin(MAILPIT).is_ok());
+        for bad in [
+            MAILPIT.replace("api = 1\n", ""),
+            MAILPIT.replace("version = \"0.1.0\"\n", ""),
+            MAILPIT.replace("dev.example.mailpit", "ge.javal.env.mailpit"),
+            MAILPIT.replace("127.0.0.1:{settings", "0.0.0.0:{settings"),
+            MAILPIT.replace("8025]", "80]"),
+            MAILPIT.replace("{settings.mode}", "{settings.nope}"),
+            MAILPIT.replace("{state}/conf/extra.conf", "{state}/../x"),
+            MAILPIT.replace("{state}/conf/extra.conf", "C:/x"),
+            MAILPIT.replace("templates/extra.conf", "../extra.conf"),
+            MAILPIT.replace("creates = \"{state}/data\"", "creates = \"/tmp/x\""),
+            MAILPIT.replace(
+                "binary = \"mailpit\"\nargs",
+                "binary = \"mailpit\"\nconfig = \"nginx\"\nargs",
+            ),
+            MAILPIT.replace("default = 1025", "default = 22"),
+            MAILPIT.replace("choices = [\"fast\", \"safe\"]", "choices = []"),
+        ] {
+            assert!(plugin(&bad).is_err(), "{bad}");
+        }
+        // Built-in modules may omit plugin fields.
+        let builtin = MAILPIT
+            .replace("api = 1\n", "")
+            .replace("version = \"0.1.0\"\n", "");
+        assert!(Manifest::parse("b", &builtin).is_ok());
+    }
+
+    #[test]
+    fn package_paths() {
+        assert!(is_valid_package_path("templates/a.conf"));
+        for bad in [
+            "../a",
+            "/a",
+            "templates//a",
+            "templates/.hidden",
+            "a\\b",
+            "t/a b",
+        ] {
+            assert!(!is_valid_package_path(bad), "{bad}");
+        }
+        assert!(crate::module::is_valid_state_path("{state}/conf/a.conf"));
+        for bad in [
+            "{state}",
+            "{state}/",
+            "{state}/../a",
+            "{logs}/a",
+            "{state}/a\\..\\b",
+        ] {
+            assert!(!crate::module::is_valid_state_path(bad), "{bad}");
+        }
+    }
+
+    fn write_plugin(dir: &Path, text: &str) {
+        fs::create_dir_all(dir.join("templates")).expect("mkdir");
+        fs::write(dir.join(PLUGIN_FILE), text).expect("write");
+        fs::write(
+            dir.join("templates/extra.conf"),
+            "port {settings.smtp_port}\n",
+        )
+        .expect("tmpl");
+    }
+
+    #[test]
+    fn lint_and_package_files() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dir = tmp.path().join("src");
+        write_plugin(&dir, MAILPIT);
+        fs::create_dir_all(dir.join(".git")).expect("git");
+        fs::write(dir.join("templates/.DS_Store"), "x").expect("hidden");
+        assert_eq!(
+            package_files(&dir).expect("files"),
+            vec!["plugin.toml".to_owned(), "templates/extra.conf".to_owned()]
+        );
+        assert_eq!(lint(&dir).expect("lint").id, "dev.example.mailpit");
+
+        fs::write(dir.join("run.sh"), "x").expect("write");
+        assert!(lint(&dir).is_err());
+        fs::remove_file(dir.join("run.sh")).expect("rm");
+
+        fs::write(dir.join("templates/extra.conf"), "bind 0.0.0.0\n").expect("bind all");
+        assert!(lint(&dir).is_err());
+
+        fs::remove_file(dir.join("templates/extra.conf")).expect("rm");
+        assert!(lint(&dir).is_err());
+    }
+
+    #[test]
+    fn catalog_skips_broken_and_clashing_plugins() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let paths = Paths::under(tmp.path().join("home"));
+        let root = paths.plugins_dir();
+        write_plugin(&root.join("dev.example.mailpit"), MAILPIT);
+        // Same tool as the first one.
+        write_plugin(
+            &root.join("dev.example.other"),
+            &MAILPIT
+                .replace("dev.example.mailpit", "dev.example.other")
+                .replace("binaries = [\"mailpit\"]", "binaries = [\"other\"]")
+                .replace("name = \"mailpit\"", "name = \"other\""),
+        );
+        // Folder name does not match the id.
+        write_plugin(&root.join("wrong"), MAILPIT);
+        // Claims PHP's binary.
+        write_plugin(
+            &root.join("dev.example.php"),
+            &MAILPIT
+                .replace("dev.example.mailpit", "dev.example.php")
+                .replace("tool = \"mailpit\"", "tool = \"phpx\"")
+                .replace("binaries = [\"mailpit\"]", "binaries = [\"php\"]")
+                .replace("name = \"mailpit\"", "name = \"phpx\""),
+        );
+        let mut config = Config::default();
+        config.module_settings.insert(
+            "dev.example.mailpit".into(),
+            BTreeMap::from([("smtp_port".to_owned(), SettingValue::Int(2626))]),
+        );
+        let (catalog, problems) = catalog(&paths, &config).expect("catalog");
+        let m = catalog.get("dev.example.mailpit").expect("loaded");
+        assert_eq!(m.services[0].ports[0], 2626);
+        let failed: Vec<&str> = problems.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(
+            failed,
+            vec!["dev.example.other", "dev.example.php", "wrong"]
+        );
+        assert!(catalog.get("php").is_ok());
+    }
+}
