@@ -161,9 +161,24 @@ async fn handle_connection(stream: ServerStream, state: Arc<State>) {
 /// Serve one client: read requests, answer each in order.
 pub async fn handle_stream<S>(stream: S, state: Arc<State>) -> Result<(), IpcError>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    let mut stream = BufReader::new(stream);
+    let (read, mut write) = tokio::io::split(stream);
+    // Requests are read in their own task: a read is not cancel-safe (a
+    // half-read line would be lost), and the loop below also waits for
+    // events. One message at a time, so a client cannot queue up work.
+    let (req_tx, mut requests) = tokio::sync::mpsc::channel(1);
+    let reader = tokio::spawn(async move {
+        let mut read = BufReader::new(read);
+        loop {
+            let next: Result<Option<Value>, IpcError> = read_message(&mut read).await;
+            let end = !matches!(next, Ok(Some(_)) | Err(IpcError::Json(_)));
+            if req_tx.send(next).await.is_err() || end {
+                return;
+            }
+        }
+    });
+    let _reader = AbortOnDrop(reader);
     let mut stop = state.shutdown_signal();
     // Events for this connection; written between replies.
     let (tx, mut events) = tokio::sync::mpsc::channel::<Event>(EVENT_QUEUE);
@@ -172,7 +187,7 @@ where
         // Replies are written before this point, so a client that asked for
         // shutdown still gets its answer before the connection closes.
         let next = tokio::select! {
-            next = read_message(&mut stream) => Incoming::Message(next),
+            next = requests.recv() => Incoming::Message(next.unwrap_or(Ok(None))),
             Some(ev) = events.recv() => Incoming::Event(ev),
             _ = stop.wait_for(|s| *s) => return Ok(()),
         };
@@ -180,7 +195,7 @@ where
             Incoming::Message(m) => m,
             Incoming::Event(ev) => {
                 match Notification::event(&ev) {
-                    Ok(n) => write_message(stream.get_mut(), &n).await?,
+                    Ok(n) => write_message(&mut write, &n).await?,
                     Err(e) => warn!(error = %e, "could not encode event"),
                 }
                 continue;
@@ -191,7 +206,7 @@ where
             Ok(None) => return Ok(()),
             Err(IpcError::Json(e)) => {
                 let resp = Response::err(None, RpcError::new(code::PARSE_ERROR, e.to_string()));
-                write_message(stream.get_mut(), &resp).await?;
+                write_message(&mut write, &resp).await?;
                 continue;
             }
             Err(e) => return Err(e),
@@ -206,7 +221,16 @@ where
             Ok(req) => dispatch(req, &state).await,
             Err(e) => Response::err(None, RpcError::new(code::INVALID_REQUEST, e.to_string())),
         };
-        write_message(stream.get_mut(), &resp).await?;
+        write_message(&mut write, &resp).await?;
+    }
+}
+
+/// Ends a task when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -239,7 +263,7 @@ async fn subscribe(
         Err(e) => return Response::err(Some(req.id), e),
     };
     let done = if on {
-        subs.subscribe(state, &p.topics).await
+        subs.subscribe(state, &p.topics, p.log_lines.unwrap_or(0))
     } else {
         subs.unsubscribe(&p.topics);
         Ok(())

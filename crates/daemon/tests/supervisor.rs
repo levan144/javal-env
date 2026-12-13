@@ -204,3 +204,27 @@ async fn failing_stop_command_falls_back_at_once() {
     assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
     assert!(!pid_alive(pid));
 }
+
+#[tokio::test]
+async fn status_changes_are_announced() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sup = Supervisor::new(Duration::from_millis(10), Duration::from_secs(2));
+    let mut rx = sup.subscribe();
+    sup.start(spec(dir.path(), "ev", "run", vec![]))
+        .await
+        .expect("start");
+    assert_eq!(rx.recv().await.expect("running"), "ev");
+    let usage = sup.usage().await;
+    if cfg!(any(windows, target_os = "linux")) {
+        assert!(
+            usage.iter().any(|(n, u)| n == "ev" && u.processes >= 1),
+            "{usage:?}"
+        );
+    }
+    sup.stop("ev").await;
+    // `stopping`, then `stopped`.
+    assert_eq!(rx.recv().await.expect("stopping"), "ev");
+    assert_eq!(rx.recv().await.expect("stopped"), "ev");
+    assert_eq!(sup.status("ev").await, Status::Stopped);
+    assert!(sup.usage().await.is_empty());
+}

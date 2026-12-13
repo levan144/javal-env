@@ -430,6 +430,11 @@ pub const METRICS_INTERVAL_MS: u64 = 2000;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TopicsParams {
     pub topics: Vec<String>,
+    /// For each new `logs:<service>` topic, first send this many earlier
+    /// lines (at most 5000) as one `log` event. They end exactly where
+    /// following starts, so nothing is missed or repeated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_lines: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

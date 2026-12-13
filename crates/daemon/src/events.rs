@@ -65,25 +65,31 @@ impl Subscriptions {
     }
 
     /// Follow `topics`. Either all are valid and followed, or none.
-    pub async fn subscribe(
+    /// `log_lines` earlier lines are sent first for each new log topic.
+    pub fn subscribe(
         &mut self,
         state: &Arc<State>,
         topics: &[String],
+        log_lines: usize,
     ) -> Result<(), RpcError> {
-        let mut checked = Vec::new();
+        let mut new: Vec<&String> = Vec::new();
         for t in topics {
-            if self.tasks.contains_key(t) || checked.iter().any(|(n, _)| n == t) {
-                continue;
+            if !self.tasks.contains_key(t) && !new.contains(&t) {
+                new.push(t);
             }
-            checked.push((t.clone(), check(state, t).await?));
         }
-        if self.tasks.len() + checked.len() > MAX_TOPICS {
+        // Counted before any check, so a huge list costs nothing.
+        if self.tasks.len() + new.len() > MAX_TOPICS {
             return Err(invalid(format!(
                 "at most {MAX_TOPICS} topics per connection"
             )));
         }
+        let mut checked = Vec::new();
+        for t in new {
+            checked.push((t.clone(), check(state, t)?));
+        }
         for (name, kind) in checked {
-            let task = self.start(state, kind);
+            let task = self.start(state, kind, log_lines.min(5000));
             self.tasks.insert(name, task);
         }
         Ok(())
@@ -95,7 +101,7 @@ impl Subscriptions {
         }
     }
 
-    fn start(&self, state: &Arc<State>, kind: Kind) -> Task {
+    fn start(&self, state: &Arc<State>, kind: Kind, log_lines: usize) -> Task {
         let tx = self.tx.clone();
         match kind {
             Kind::Services => {
@@ -113,10 +119,15 @@ impl Subscriptions {
                     _metrics: Some(sub),
                 }
             }
-            Kind::Log { service, path } => Task {
-                handle: tokio::spawn(follow_log(service, path, tx)),
-                _metrics: None,
-            },
+            Kind::Log { service, path } => {
+                // The end is taken now, before the subscribe reply, so a
+                // line written after the reply is always followed.
+                let reader = LogReader::at_end(&path);
+                Task {
+                    handle: tokio::spawn(follow_log(service, reader, log_lines, tx)),
+                    _metrics: None,
+                }
+            }
         }
     }
 }
@@ -127,22 +138,22 @@ enum Kind {
     Log { service: String, path: PathBuf },
 }
 
-async fn check(state: &State, t: &str) -> Result<Kind, RpcError> {
+fn check(state: &State, t: &str) -> Result<Kind, RpcError> {
     if t == topic::SERVICES {
         return Ok(Kind::Services);
     }
     if t == topic::METRICS {
+        if !crate::metrics::SUPPORTED {
+            return Err(RpcError::new(
+                code::INTERNAL_ERROR,
+                "CPU and memory readings are not available on this platform yet",
+            ));
+        }
         return Ok(Kind::Metrics);
     }
     if let Some(service) = t.strip_prefix(topic::LOGS_PREFIX) {
-        // Same name check as `services.logs`.
-        let paths = state.paths.clone();
-        let name = service.to_string();
-        let known = tokio::task::spawn_blocking(move || services::logs(&paths, &name, 0))
-            .await
-            .map_err(|e| RpcError::new(code::INTERNAL_ERROR, e.to_string()))?;
-        return match known {
-            Ok(_) => Ok(Kind::Log {
+        return match services::check_log_name(service) {
+            Ok(()) => Ok(Kind::Log {
                 service: service.to_string(),
                 path: services::log_path(&state.paths, service),
             }),
@@ -177,10 +188,15 @@ async fn forward_services(
         };
         // A PHP pool is reported as one service, not per worker.
         let service = pool_of_worker(&name).unwrap_or(&name).to_string();
-        let Ok(info) = services::get(&state.paths, &state.supervisor, &service).await else {
-            continue;
+        let ev = match services::get(&state.paths, &state.supervisor, &service).await {
+            Ok(info) => Event::Service { service: info },
+            // Gone from the catalog (say, its PHP version was just
+            // removed): the client should list services again.
+            Err(_) => Event::Lagged {
+                of: topic::SERVICES.into(),
+            },
         };
-        if tx.send(Event::Service { service: info }).await.is_err() {
+        if tx.send(ev).await.is_err() {
             return;
         }
     }
@@ -210,10 +226,27 @@ async fn lagged(tx: &mpsc::Sender<Event>, of: &str) -> Result<(), ()> {
         .map_err(|_| ())
 }
 
-/// Send new complete lines of `path` as they are written. Starts at the
-/// current end: earlier lines come from `services.logs`.
-async fn follow_log(service: String, path: PathBuf, tx: mpsc::Sender<Event>) {
-    let mut reader = LogReader::at_end(&path);
+/// Send new complete lines as they are written, after `backlog` lines
+/// that came before the reader's start.
+async fn follow_log(
+    service: String,
+    mut reader: LogReader,
+    backlog: usize,
+    tx: mpsc::Sender<Event>,
+) {
+    if backlog > 0 {
+        let (path, end) = (reader.path.clone(), reader.pos);
+        let lines = tokio::task::spawn_blocking(move || lines_before(&path, end, backlog))
+            .await
+            .unwrap_or_default();
+        let ev = Event::Log {
+            service: service.clone(),
+            lines,
+        };
+        if tx.send(ev).await.is_err() {
+            return;
+        }
+    }
     let mut tick = tokio::time::interval(LOG_POLL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -239,6 +272,37 @@ async fn follow_log(service: String, path: PathBuf, tx: mpsc::Sender<Event>) {
             return;
         }
     }
+}
+
+/// The last `n` complete lines that end at or before byte `end` (reads at
+/// most the 256 KiB before it).
+fn lines_before(path: &Path, end: u64, n: usize) -> Vec<String> {
+    let Ok(mut f) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let start = end.saturating_sub(LOG_CHUNK);
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if f.take(end - start).read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    // Only up to the last newline: a partial last line is sent when it
+    // ends, by the follower.
+    let cut = buf.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    buf.truncate(cut);
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<&str> = text.lines().collect();
+    // Reading began mid-file: the first line may be cut.
+    if start > 0 && !lines.is_empty() {
+        lines.remove(0);
+    }
+    let skip = lines.len().saturating_sub(n);
+    lines[skip..]
+        .iter()
+        .map(|l| l.trim_end_matches('\r').to_string())
+        .collect()
 }
 
 /// Reads what was appended to a log since the last call. Survives the log
@@ -338,6 +402,21 @@ mod tests {
         assert!(r.read_new().is_empty());
         append(&p, "after\n");
         assert_eq!(r.read_new(), vec!["after"]);
+    }
+
+    #[test]
+    fn backlog_ends_where_following_starts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p = dir.path().join("svc.log");
+        append(&p, "a\nb\r\nc\npart");
+        let mut r = LogReader::at_end(&p);
+        assert_eq!(lines_before(&p, r.pos, 2), vec!["b", "c"]);
+        assert_eq!(lines_before(&p, r.pos, 10), vec!["a", "b", "c"]);
+        assert!(lines_before(&dir.path().join("none"), 0, 5).is_empty());
+        // The partial line was not in the backlog. The follower starts at
+        // the old end, so it sees only the rest; nothing repeats.
+        append(&p, "ial\nd\n");
+        assert_eq!(r.read_new(), vec!["ial", "d"]);
     }
 
     #[test]

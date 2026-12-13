@@ -16,6 +16,9 @@ use crate::process::Usage;
 use crate::sites::pool_of_worker;
 use crate::supervisor::Supervisor;
 
+/// Whether this platform can read CPU and memory of a service.
+pub const SUPPORTED: bool = cfg!(any(windows, target_os = "linux"));
+
 /// Samples kept per service: one hour.
 pub const HISTORY_LEN: usize = (3600 * 1000 / METRICS_INTERVAL_MS) as usize;
 
@@ -24,8 +27,8 @@ struct Inner {
     subscribers: usize,
     sampling: bool,
     history: HashMap<String, VecDeque<MetricSample>>,
-    /// Last CPU reading per supervised process group (not per pool).
-    previous: HashMap<String, (Instant, Duration)>,
+    /// Last reading per supervised process group (not per pool).
+    previous: HashMap<String, (Instant, Usage)>,
 }
 
 #[derive(Debug)]
@@ -130,14 +133,13 @@ impl Metrics {
         let mut seen = Vec::new();
         for (name, u) in readings {
             let percent = match inner.previous.get(&name) {
-                Some((t, cpu)) if u.cpu >= *cpu && at > *t => {
+                Some((t, prev)) if at > *t => {
                     let wall = at.duration_since(*t).as_secs_f64();
-                    ((u.cpu - *cpu).as_secs_f64() / wall / cpus * 100.0).min(100.0)
+                    (cpu_used(prev, &u).as_secs_f64() / wall / cpus * 100.0).min(100.0)
                 }
-                // First reading, or a new process group: no rate yet.
+                // First reading: no rate yet.
                 _ => 0.0,
             };
-            inner.previous.insert(name.clone(), (at, u.cpu));
             seen.push(name.clone());
             let service = pool_of_worker(&name).unwrap_or(&name).to_string();
             let s = by_service
@@ -152,6 +154,7 @@ impl Metrics {
             s.cpu_percent += percent as f32;
             s.memory_bytes += u.memory;
             s.processes += u.processes;
+            inner.previous.insert(name, (at, u));
         }
         inner.previous.retain(|n, _| seen.contains(n));
         let mut samples: Vec<MetricSample> = by_service.into_values().collect();
@@ -185,6 +188,29 @@ impl Metrics {
     }
 }
 
+/// CPU time used between two readings of one process group.
+fn cpu_used(prev: &Usage, now: &Usage) -> Duration {
+    if now.per_process.is_empty() {
+        // Totals that only grow (Windows jobs). A smaller total means a
+        // new group: no rate for this tick.
+        return now.cpu.checked_sub(prev.cpu).unwrap_or_default();
+    }
+    // Per process, so one that exited does not hide the others' work. A
+    // process not seen before started after the last reading, so all of
+    // its time falls in this interval.
+    now.per_process
+        .iter()
+        .map(|(pid, cpu)| {
+            let before = prev
+                .per_process
+                .iter()
+                .find(|(p, _)| p == pid)
+                .map_or(Duration::ZERO, |(_, c)| *c);
+            cpu.checked_sub(before).unwrap_or(*cpu)
+        })
+        .sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,7 +220,35 @@ mod tests {
             cpu: Duration::from_millis(cpu_ms),
             memory,
             processes: 1,
+            per_process: Vec::new(),
         }
+    }
+
+    fn per_pid(list: &[(u32, u64)]) -> Usage {
+        Usage {
+            cpu: Duration::from_millis(list.iter().map(|(_, c)| c).sum()),
+            memory: 1,
+            processes: u32::try_from(list.len()).expect("small"),
+            per_process: list
+                .iter()
+                .map(|(p, c)| (*p, Duration::from_millis(*c)))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn exited_process_does_not_zero_the_rate() {
+        // Parent 10 kept working (+500 ms), child 11 exited (had 5 s),
+        // child 12 is new (200 ms).
+        let prev = per_pid(&[(10, 1000), (11, 5000)]);
+        let now = per_pid(&[(10, 1500), (12, 200)]);
+        assert_eq!(cpu_used(&prev, &now), Duration::from_millis(700));
+        // Totals only (Windows): growth counts, a drop counts as zero.
+        assert_eq!(
+            cpu_used(&usage(1000, 0), &usage(1600, 0)),
+            Duration::from_millis(600)
+        );
+        assert_eq!(cpu_used(&usage(1000, 0), &usage(10, 0)), Duration::ZERO);
     }
 
     #[test]

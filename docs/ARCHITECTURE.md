@@ -61,17 +61,29 @@ kind:
 | `logs:<service>` | `log` with new complete lines | the log grows (checked every 500 ms; survives rotation) |
 | any | `lagged {of}` | the client read too slowly and events were dropped; fetch state again |
 
+- `log_lines` in `events.subscribe` first sends that many earlier lines of each new log
+  topic, ending exactly where following starts (`jve logs -f` uses this).
 - Subscriptions belong to the connection and end with it; at most 64 topics each.
+- Polling exception: metrics (every 2 s) and followed logs (a size check every 500 ms) are
+  timers, but they run only while a client follows them, so an idle daemon still sleeps.
+  File change notifications were left out for logs: one `stat` per follower is cheaper
+  to get right on Windows than watching a folder.
+- Requests are read in their own task per connection, so a pushed event can never cut a
+  half-read request.
 - Idle cost: nothing runs for a topic without a subscriber. The metrics sampler starts with
   the first `metrics` subscriber and stops after the last one leaves.
 - Metrics: CPU is a share of the whole machine (0 to 100), memory is the resident set
   (working set on Windows), both summed over every process of the service. Windows reads
   the service's Job Object (accounting info plus the process list); Linux sums
-  `/proc/<pid>/stat` of the process group; macOS reports nothing yet.
+  `/proc/<pid>/stat` of the process group, per process so one that exits does not zero
+  the rate. macOS refuses the `metrics` topic for now.
 - `metrics.history {service?}` returns the samples kept in memory while someone followed
   `metrics` (one hour per service), so a chart can start filled.
-- `Client::call` keeps events that arrive before its reply; `Client::next_event` returns
-  them in order. Unknown event kinds are skipped, so older clients keep working.
+- `Client::call` keeps events that arrive before its reply (up to 1024, then the oldest
+  are dropped behind one `lagged`); `Client::next_event` returns them in order. Unknown
+  event kinds are skipped, so older clients keep working.
+- A status change whose service can no longer be described (its PHP version was just
+  removed) is sent as `lagged {of: "services"}` so clients list services again.
 
 ## Version registry
 

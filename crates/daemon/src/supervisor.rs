@@ -266,7 +266,7 @@ impl Supervisor {
     /// runs the service reports `stopping`.
     pub async fn stop(&self, name: &str) {
         let mut backstop = self.stop_timeout * 3;
-        let task = {
+        let (task, shared) = {
             let mut entries = self.entries.lock().await;
             let Some(e) = entries.get_mut(name) else {
                 return;
@@ -278,7 +278,7 @@ impl Supervisor {
                 e.shared.set(Status::Stopping);
             }
             let _ = e.stop.send(true);
-            e.task.take()
+            (e.task.take(), e.shared.clone())
         };
         if let Some(mut task) = task {
             // The task kills the tree after `stop_timeout`; this is a backstop.
@@ -288,6 +288,12 @@ impl Supervisor {
                 task.abort();
                 let _ = task.await;
             }
+        }
+        // The task normally reports `stopped` itself; not when it was
+        // aborted above or had already ended (failed).
+        if !matches!(shared.get(), Status::Stopped | Status::Failed { .. }) {
+            shared.set_group(None);
+            shared.set(Status::Stopped);
         }
         self.entries.lock().await.remove(name);
     }

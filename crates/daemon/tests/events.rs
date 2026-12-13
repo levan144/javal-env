@@ -160,6 +160,54 @@ async fn subscribe_and_receive_events() {
     state.supervisor().stop_all().await;
 }
 
+#[tokio::test]
+async fn log_backlog_and_topic_limit() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let paths = Paths::under(tmp.path());
+    let state = State::new("test".into(), paths.clone(), None);
+    let (a, b) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(handle_stream(b, state.clone()));
+    let mut client = Client::new(a);
+
+    // Too many topics are refused before any is checked.
+    let many: Vec<String> = (0..100).map(|i| format!("logs:x{i}")).collect();
+    let err = client
+        .call(method::EVENTS_SUBSCRIBE, json!({"topics": many}))
+        .await
+        .expect_err("too many");
+    assert!(
+        matches!(err, IpcError::Rpc(ref e) if e.message.contains("at most")),
+        "{err:?}"
+    );
+
+    let log = services::log_path(&paths, "nginx");
+    std::fs::create_dir_all(log.parent().expect("logs dir")).expect("logs dir");
+    std::fs::write(&log, "one\ntwo\nthree\n").expect("log");
+    client
+        .call(
+            method::EVENTS_SUBSCRIBE,
+            json!({"topics": ["logs:nginx"], "log_lines": 2}),
+        )
+        .await
+        .expect("subscribe");
+    let Event::Log { lines, .. } = next_event(&mut client).await else {
+        panic!("backlog first");
+    };
+    assert_eq!(lines, vec!["two", "three"]);
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&log)
+        .expect("open log");
+    f.write_all(b"four\n").expect("write log");
+    let Event::Log { lines, .. } = next_event(&mut client).await else {
+        panic!("new line");
+    };
+    assert_eq!(lines, vec!["four"]);
+
+    drop(client);
+    let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+}
+
 #[cfg(any(windows, target_os = "linux"))]
 #[tokio::test]
 async fn metrics_follow_running_services() {

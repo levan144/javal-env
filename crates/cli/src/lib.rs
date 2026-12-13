@@ -524,48 +524,34 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             follow,
         } => {
             let mut c = client(&endpoint).await?;
-            if follow {
-                // Subscribe first so no line is missed between the two calls.
-                c.call(
-                    method::EVENTS_SUBSCRIBE,
-                    serde_json::to_value(TopicsParams {
-                        topics: vec![format!("{}{service}", topic::LOGS_PREFIX)],
-                    })?,
-                )
-                .await?;
+            if !follow {
+                let r: LogsResult = c
+                    .call_as(
+                        method::SERVICES_LOGS,
+                        serde_json::to_value(LogsParams {
+                            service,
+                            lines: Some(lines),
+                        })?,
+                    )
+                    .await?;
+                print_lines(&r.lines, cli.json)?;
+                return Ok(ExitCode::SUCCESS);
             }
-            let r: LogsResult = c
-                .call_as(
-                    method::SERVICES_LOGS,
-                    serde_json::to_value(LogsParams {
-                        service,
-                        lines: Some(lines),
-                    })?,
-                )
-                .await?;
-            if cli.json {
-                println!("{}", serde_json::to_string(&r)?);
-            } else {
-                for l in &r.lines {
-                    println!("{l}");
+            // The daemon sends the last lines first, then new ones, with
+            // no gap and no repeats between them.
+            c.call(
+                method::EVENTS_SUBSCRIBE,
+                serde_json::to_value(TopicsParams {
+                    topics: vec![format!("{}{service}", topic::LOGS_PREFIX)],
+                    log_lines: Some(lines),
+                })?,
+            )
+            .await?;
+            loop {
+                if let Event::Log { lines, .. } = c.next_event().await? {
+                    print_lines(&lines, cli.json)?;
                 }
             }
-            if follow {
-                loop {
-                    match c.next_event().await? {
-                        Event::Log { lines, .. } if cli.json => {
-                            println!("{}", serde_json::to_string(&LogsResult { lines })?);
-                        }
-                        Event::Log { lines, .. } => {
-                            for l in &lines {
-                                println!("{l}");
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Ok(ExitCode::SUCCESS)
         }
         Cmd::Top => {
             let mut c = client(&endpoint).await?;
@@ -573,6 +559,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 method::EVENTS_SUBSCRIBE,
                 serde_json::to_value(TopicsParams {
                     topics: vec![topic::METRICS.into()],
+                    log_lines: None,
                 })?,
             )
             .await?;
@@ -804,6 +791,23 @@ fn print_service(s: &ServiceInfo) {
         s.version.as_deref().unwrap_or("-"),
         ports.join(","),
     );
+}
+
+/// Log lines as text, or as one `{"lines": [...]}` object per batch.
+fn print_lines(lines: &[String], json: bool) -> anyhow::Result<()> {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&LogsResult {
+                lines: lines.to_vec()
+            })?
+        );
+    } else {
+        for l in lines {
+            println!("{l}");
+        }
+    }
+    Ok(())
 }
 
 /// `1536` -> `1.5 KiB`.

@@ -19,6 +19,10 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use crate::paths::Paths;
 use crate::rpc::{Event, Notification, Request, Response, RpcError, method};
 
+/// Events a client keeps while waiting for replies; older ones are
+/// dropped (and reported as [`Event::Lagged`]) beyond this.
+pub const MAX_PENDING_EVENTS: usize = 1024;
+
 /// Largest accepted message, to keep a misbehaving client from exhausting memory.
 pub const MAX_MESSAGE_BYTES: u64 = 1024 * 1024;
 
@@ -194,13 +198,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         loop {
             match self.read_incoming().await? {
                 Incoming::Reply(resp) => return Ok(resp.into_result()?),
-                Incoming::Event(e) => self.events.push_back(e),
+                Incoming::Event(e) => self.keep(e),
                 Incoming::Other => {}
             }
         }
     }
 
+    fn keep(&mut self, e: Event) {
+        if self.events.len() >= MAX_PENDING_EVENTS {
+            // Drop the oldest real events; one `lagged` marker at the front
+            // tells the reader to fetch state again.
+            if matches!(self.events.front(), Some(Event::Lagged { .. })) {
+                self.events.remove(1);
+            } else {
+                self.events.pop_front();
+                self.events.pop_front();
+                self.events.push_front(Event::Lagged {
+                    of: "client".into(),
+                });
+            }
+        }
+        self.events.push_back(e);
+    }
+
     /// Wait for the next pushed event (after `events.subscribe`).
+    ///
+    /// Not cancel-safe: if the future is dropped while a message is half
+    /// read (for example in `select!`), that message is lost. Give the
+    /// client its own task when it must wait for other things too.
     pub async fn next_event(&mut self) -> Result<Event, IpcError> {
         if let Some(e) = self.events.pop_front() {
             return Ok(e);
@@ -755,6 +780,30 @@ mod tests {
             }
         );
         server.await.expect("server");
+    }
+
+    #[test]
+    fn pending_events_are_capped_with_one_lagged_marker() {
+        let (a, _b) = tokio::io::duplex(64);
+        let mut client = Client::new(a);
+        for i in 0..(MAX_PENDING_EVENTS + 10) {
+            client.keep(Event::Log {
+                service: "nginx".into(),
+                lines: vec![i.to_string()],
+            });
+        }
+        assert_eq!(client.events.len(), MAX_PENDING_EVENTS);
+        assert_eq!(
+            client.events[0],
+            Event::Lagged {
+                of: "client".into()
+            }
+        );
+        assert!(!matches!(client.events[1], Event::Lagged { .. }));
+        let Some(Event::Log { lines, .. }) = client.events.back() else {
+            panic!("last is a log event");
+        };
+        assert_eq!(lines[0], (MAX_PENDING_EVENTS + 9).to_string());
     }
 
     #[tokio::test]

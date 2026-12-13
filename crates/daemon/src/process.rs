@@ -151,14 +151,18 @@ impl Group {
 }
 
 /// What a process group has used.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Usage {
     /// User plus kernel time. On Windows this includes processes of the
-    /// job that already exited; on Linux only the live ones.
+    /// job that already exited (so it only grows); on Linux only the live
+    /// ones, listed in `per_process`.
     pub cpu: std::time::Duration,
     /// Resident memory (working set on Windows).
     pub memory: u64,
     pub processes: u32,
+    /// CPU time per live process id, where `cpu` alone can drop when a
+    /// process exits (Linux). Empty on Windows.
+    pub per_process: Vec<(u32, std::time::Duration)>,
 }
 
 /// The fields of `/proc/<pid>/stat` the sampler needs: process group,
@@ -205,6 +209,7 @@ mod unix {
         let page = u64::try_from(page).ok().filter(|p| *p > 0).unwrap_or(4096);
         let mut u = super::Usage::default();
         let mut cpu_ticks = 0u64;
+        let to_time = |t: u64| std::time::Duration::from_millis(t * 1000 / ticks);
         for entry in std::fs::read_dir("/proc")?.flatten() {
             let name = entry.file_name();
             if !name.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
@@ -217,12 +222,15 @@ mod unix {
             if let Some((group, cpu, rss)) = super::parse_proc_stat(&stat)
                 && group == pgid
             {
+                if let Ok(pid) = name.to_string_lossy().parse::<u32>() {
+                    u.per_process.push((pid, to_time(cpu)));
+                }
                 cpu_ticks += cpu;
                 u.memory += rss * page;
                 u.processes += 1;
             }
         }
-        u.cpu = std::time::Duration::from_millis(cpu_ticks * 1000 / ticks);
+        u.cpu = to_time(cpu_ticks);
         Ok(u)
     }
 }
@@ -409,6 +417,7 @@ mod windows {
                 cpu: std::time::Duration::from_nanos(hundred_ns.saturating_mul(100)),
                 memory: 0,
                 processes: acct.ActiveProcesses,
+                per_process: Vec::new(),
             };
 
             let mut list = PidList {
@@ -498,6 +507,7 @@ mod tests {
         let group = Group::adopt(&child).expect("adopt");
         let u = group.usage().expect("usage");
         assert_eq!(u.processes, 1);
+        assert_eq!(u.per_process.len(), 1);
         assert!(u.memory > 0, "{u:?}");
         group.kill();
     }
