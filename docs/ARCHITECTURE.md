@@ -39,7 +39,8 @@ are split out once their boundaries are stable.
 - Methods so far: `daemon.ping`, `daemon.status`, `daemon.shutdown`,
   `versions.installed`, `versions.available`, `versions.install`, `versions.remove`,
   `modules.list`, `modules.enable`, `modules.disable`, `services.list`, `services.start`,
-  `services.stop`, `services.restart`, `services.logs`.
+  `services.stop`, `services.restart`, `services.logs`, `sites.list`, `sites.add`,
+  `sites.remove`.
 - Error codes beyond JSON-RPC's own: `-32001` registry, `-32002` not found, `-32003`
   install failed, `-32004` module is off, `-32005` port in use.
 
@@ -123,6 +124,36 @@ a running service uses cannot be removed (`versions.remove` answers `-32602`), a
 writes `services/nginx/conf/nginx.conf` (listens on `127.0.0.1:80`, includes
 `services/nginx/sites/*.conf`, errors to stderr so they show in `jve logs nginx`) and a
 welcome page. The access log rotates at 10 MiB before each start.
+
+## Sites and PHP pools
+
+A site is `<config>/sites/<name>.toml` with `name`, `root`, optional `domain` (default
+`<name>.test`, must end in `.test` or `.localhost`) and optional `php` (a version request
+such as `8.3`). The files are the source of truth. Names, domains and roots are validated
+strictly because they end up inside web server config (no quotes, `$`, braces or `;`).
+
+On every Nginx start, and after `sites.add` / `sites.remove` while Nginx runs, the daemon
+writes `services/nginx/sites/site-<name>.conf` per site plus `_php-upstreams.conf`, lines up
+the PHP pools, then reloads Nginx (`reload_args` in the manifest). Other `.conf` files in
+that folder are the user's and are kept. A site whose PHP version is missing answers 503
+for `.php` files, so PHP source is never served as a download.
+
+A PHP pool serves one minor version (`php-8.3`) with its newest installed patch. Windows has
+no PHP-FPM and php-cgi cannot fork workers there, so a pool is N plain `php-cgi -b`
+processes (`[php] workers`, default 4, max 8), each supervised on its own port
+(`20000 + major*100 + minor*10 + worker`, so 8.3 uses 20830-20837) and balanced by an
+Nginx `upstream`. The same design runs on every OS. `PHP_FCGI_MAX_REQUESTS=0` keeps
+workers from exiting on their own. Each pool gets a managed `php.ini` (rewritten every
+start; enables common extensions the build ships) and `conf.d/custom.ini` for the user,
+which is never overwritten and loads last via `PHP_INI_SCAN_DIR`.
+
+Pools run only while a web server runs and the PHP module is on: they start before Nginx,
+stop with it, and stop when the PHP or Nginx module is turned off. Before starting Nginx the
+daemon waits until the pool ports listen (a bounded check of at most 5 s during start, not
+background polling). A pool starts all or nothing; a pool that cannot start is reported as a
+warning (on the `services.start` result or the `sites.*` result) and never keeps Nginx or
+the other pools down. A broken site file is a warning in `services.list` too, not an error. `services.list` shows one entry per pool; `jve start php-8.2` starts a pool
+by hand. Service names starting with `php-` are reserved for pools.
 
 ## Phase plan
 

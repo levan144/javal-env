@@ -70,6 +70,20 @@ jve restart nginx
 jve stop nginx
 ```
 
+### Sites
+
+```sh
+jve site add shop C:\www\shop --php 8.3   # serves http://shop.test/
+jve site add docs                         # current folder, static files only
+jve sites                                 # name, URL, PHP version, folder
+jve site rm docs
+```
+
+Each site is a file in `%APPDATA%\Javal\Env\sites\`. While Nginx runs, changes apply at
+once: the daemon rewrites the site config, starts or stops PHP and reloads Nginx. `.test`
+names resolve once the hosts helper lands (Phase 2d); until then use
+`<name>.localhost` with `--domain`, or `curl -H "Host: shop.test" http://127.0.0.1/`.
+
 ### Installing versions
 
 The daemon starts on its own when a command needs it.

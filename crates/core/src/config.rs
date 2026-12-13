@@ -39,6 +39,15 @@ pub struct Config {
     pub registry: RegistryConfig,
     #[serde(default)]
     pub modules: ModulesConfig,
+    #[serde(default)]
+    pub php: PhpConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhpConfig {
+    /// php-cgi workers per PHP version (1-8, default 4).
+    pub workers: Option<u16>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +85,14 @@ impl Config {
             path: path.display().to_string(),
             source: Box::new(source),
         })
+    }
+
+    /// php-cgi workers per PHP version, clamped to 1..=8.
+    pub fn php_workers(&self) -> u16 {
+        self.php
+            .workers
+            .unwrap_or(4)
+            .clamp(1, crate::site::MAX_PHP_WORKERS)
     }
 
     /// Enabled module ids, sorted.

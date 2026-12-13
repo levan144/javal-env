@@ -42,3 +42,8 @@ ed25519-dalek.workspace = true
 
 [lints]
 workspace = true
+
+# Runs its own main so the test binary can also play php-cgi and nginx.
+[[test]]
+name = "pools"
+harness = false
