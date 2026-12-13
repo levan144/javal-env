@@ -484,8 +484,8 @@ TypeScript). The app is one more daemon client: it holds no state of its own.
   | event | `daemon://log` / `daemon://log-error` | Log lines of followed services; the reason when the daemon refuses a log (the task then stops instead of retrying). |
   | event | `daemon://connection` | `{connected, error?}` on every change. |
 
-- **Reconnect:** a background task keeps one subscription to `services` and (where the
-  platform has readings) `metrics`. When the pipe closes it reports disconnected and
+- **Reconnect:** a background task keeps one subscription to `services` (and, while the
+  window is shown, a second one to `metrics` where the platform has readings). When the pipe closes it reports disconnected and
   reconnects with backoff (0.5 s doubling, 10 s cap). The daemon is started only when
   the app opens or the user presses "Start service": a daemon stopped on purpose
   stays stopped. Metrics sampling in the daemon runs only while a window exists.
@@ -497,10 +497,28 @@ TypeScript). The app is one more daemon client: it holds no state of its own.
   the pipe; it can only call the allowlisted methods.
 - **Without Tauri** (`pnpm dev` in a browser), `app/src/lib/mock.ts` stands in for the
   daemon so pages can be designed and screenshotted without services.
-- **Pages (3b):** dashboard (running count, CPU, RAM, sites, per-service sparklines from
+- **Pages:** dashboard (running count, CPU, RAM, sites, per-service sparklines from
   `metrics.history` plus live samples), services (start/stop/restart, live log panel),
-  sites (add with folder picker, PHP version and server; remove). 3c adds modules and
-  versions, databases, settings and the tray.
+  sites (add with folder picker, PHP version and server; remove), modules (the
+  first-party marketplace: on/off per module, install a registry version, remove an
+  installed one), databases (shown only while MariaDB or PostgreSQL is on: connection
+  details, change a password, create a database with its own user), settings (HTTPS
+  trust, hosts helper, theme, daemon info). All of it uses existing RPC methods.
+- **Tray:** open the window, start or stop each service of an enabled module, quit.
+  The menu is rebuilt from the same `services` events the window gets (and from
+  `services.list` after a reconnect or `lagged`), so it costs nothing while nothing
+  changes. Events that arrive while a `services.list` reload is in flight are queued
+  and applied on top of it, and replies to older loads are dropped, so the menu never
+  shows a status older than the last event. On Windows and macOS closing the window
+  hides it in the tray; on Linux it quits, because some desktops show no tray. Quitting
+  leaves the daemon and services running. A second launch shows the running instance's
+  window (single instance). A failed tray action brings the window up with the reason
+  (`app://notice` `{kind, text}`).
+- **Idle cost:** CPU and memory samples come over their own connection only while the
+  window is shown; hiding it in the tray ends the subscription, so the daemon stops
+  sampling.
+- **Theme:** system, light or dark, kept in the page's local storage (a window
+  preference, not daemon state) and applied as `data-theme` on `<html>`.
 
 ## Phase plan
 

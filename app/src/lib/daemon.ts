@@ -33,6 +33,8 @@ export interface Transport {
   openUrl(url: string): Promise<void>;
   /** Start the daemon after it was stopped. */
   startDaemon(): Promise<void>;
+  /** Messages from the app itself, such as a failed tray action. */
+  onNotice(handler: (n: { kind: "ok" | "error"; text: string }) => void): Promise<() => void>;
 }
 
 export class DaemonError extends Error {
@@ -86,6 +88,7 @@ async function tauriTransport(): Promise<Transport> {
         void invoke("unfollow_log", { service, id });
       };
     },
+    onNotice: (h) => listen<{ kind: "ok" | "error"; text: string }>("app://notice", (e) => h(e.payload)),
     async openUrl(url) {
       await invoke("open_url", { url });
     },

@@ -3,7 +3,17 @@
 
 import type { Connection, LogBatch, Transport } from "./daemon";
 import { DaemonError } from "./daemon";
-import type { DaemonEvent, MetricSample, ServiceInfo, SiteAddParams, SiteInfo } from "./types";
+import type {
+  DaemonEvent,
+  DbCredentials,
+  HostsStatus,
+  MetricSample,
+  ModuleInfo,
+  ServiceInfo,
+  SiteAddParams,
+  SiteInfo,
+  TlsStatus,
+} from "./types";
 
 const now = () => Math.floor(Date.now() / 1000);
 
@@ -66,6 +76,75 @@ export function mockTransport(): Transport {
       module: "ge.javal.env.phpmyadmin",
     },
   ];
+  const mod = (tool: string, name: string, category: string, description: string, enabled: boolean, installed: string[]): ModuleInfo => ({
+    id: `ge.javal.env.${tool}`,
+    name,
+    tool,
+    category,
+    description,
+    enabled,
+    binaries: [tool],
+    installed,
+  });
+  const modules: ModuleInfo[] = [
+    mod("nginx", "Nginx", "web-server", "Fast web server; serves sites on ports 80 and 443.", true, ["1.27.3"]),
+    mod("apache", "Apache", "web-server", "Apache HTTP Server on ports 8080 and 8443.", true, ["2.4.62"]),
+    mod("php", "PHP", "language", "PHP for your sites and the command line.", true, ["8.3.14", "8.2.26"]),
+    mod("mariadb", "MariaDB", "database", "MySQL-compatible database on port 3307.", true, ["11.4.4"]),
+    mod("postgresql", "PostgreSQL", "database", "PostgreSQL database on port 5432.", true, ["17.2"]),
+    mod("phpmyadmin", "phpMyAdmin", "web-app", "Manage MariaDB in the browser at phpmyadmin.test.", true, ["5.2.3"]),
+    mod("composer", "Composer", "tool", "PHP dependency manager.", false, []),
+  ];
+  const offered: Record<string, string[]> = {
+    nginx: ["1.27.3", "1.26.2"],
+    apache: ["2.4.62"],
+    php: ["8.4.2", "8.3.14", "8.2.26", "8.1.31"],
+    mariadb: ["11.4.4", "10.11.10"],
+    postgresql: ["17.2", "16.6"],
+    phpmyadmin: ["5.2.3"],
+    composer: ["2.8.4"],
+  };
+  const moduleFor = (tool: string): ModuleInfo => {
+    const m = modules.find((x) => x.tool === tool);
+    if (!m) throw new DaemonError({ code: -32002, message: `unknown tool \`${tool}\`` });
+    return m;
+  };
+  const setModule = (id: string, on: boolean): ModuleInfo => {
+    const m = modules.find((x) => x.id === id || x.tool === id);
+    if (!m) throw new DaemonError({ code: -32002, message: `unknown module \`${id}\`` });
+    m.enabled = on;
+    for (const svc of services) if (svc.module === m.id) svc.module_enabled = on;
+    return structuredClone(m);
+  };
+  const superuser = (service: string) => (service === "postgresql" ? "postgres" : "root");
+  const passwords: Record<string, string> = { root: "q8XkT2mVb7Lp4RwN9sHc3JdF", postgres: "Zt6Yp2Hn8Rk4Wm3Qx7Vb5Lc9" };
+  const creds = (service: string, user?: string): DbCredentials => {
+    const u = user ?? superuser(service);
+    const port = service === "postgresql" ? 5432 : 3307;
+    const scheme = service === "postgresql" ? "postgresql" : "mysql";
+    const password = passwords[u];
+    return {
+      service,
+      host: "127.0.0.1",
+      port,
+      user: u,
+      password,
+      url: `${scheme}://${u}:${password}@127.0.0.1:${port}/`,
+    };
+  };
+  const tls: TlsStatus = {
+    ca_cert: "C:\\Users\\dev\\AppData\\Local\\Javal\\Env\\tls\\ca.crt",
+    exists: true,
+    fingerprint: "3f9a1c0e7b2d4a6f8e1c3b5d7f9a0c2e4b6d8f1a3c5e7b9d0f2a4c6e8b1d3f5a",
+    expires: now() + 9 * 365 * 86400,
+    trusted: false,
+    permitted: [".test", ".localhost"],
+  };
+  let helper = false;
+  const hostsStatus = (): HostsStatus => {
+    const wanted = sites.map((x) => x.domain);
+    return { supported: true, helper, wanted, mapped: helper ? wanted : [] };
+  };
   const eventHandlers = new Set<(ev: DaemonEvent) => void>();
   const emit = (ev: DaemonEvent) => eventHandlers.forEach((h) => h(ev));
   const history: MetricSample[] = [];
@@ -148,12 +227,57 @@ export function mockTransport(): Transport {
       return {};
     },
     "metrics.history": () => ({ interval_ms: 2000, samples: history }),
-    "versions.installed": () => ({
-      versions: [
-        { tool: "php", version: "8.3.14", path: "" },
-        { tool: "php", version: "8.2.26", path: "" },
-      ],
+    "versions.installed": (p) => ({
+      versions: modules
+        .filter((m) => !p.tool || m.tool === p.tool)
+        .flatMap((m) => m.installed.map((version) => ({ tool: m.tool, version, path: "" }))),
     }),
+    "versions.available": () => ({
+      platform: "windows-x86_64",
+      registry: "https://env.javal.ge/registry",
+      serial: 42,
+      tools: Object.entries(offered).map(([tool, versions]) => ({ tool, versions })),
+    }),
+    "versions.install": async (p) => {
+      const m = moduleFor(p.tool);
+      const version = (offered[p.tool] ?? []).find((v) => !p.version || v.startsWith(p.version));
+      if (!version) throw new DaemonError({ code: -32002, message: `no ${p.tool} ${p.version ?? ""} in the registry` });
+      await new Promise((r) => setTimeout(r, 1500));
+      const downloaded = !m.installed.includes(version);
+      if (downloaded) m.installed = [...m.installed, version].sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+      return { tool: p.tool, version, path: "", downloaded };
+    },
+    "versions.remove": (p) => {
+      const m = moduleFor(p.tool);
+      m.installed = m.installed.filter((v) => v !== p.version);
+      return null;
+    },
+    "modules.list": () => ({ modules: structuredClone(modules) }),
+    "modules.enable": (p) => setModule(p.module, true),
+    "modules.disable": (p) => setModule(p.module, false),
+    "db.credentials": (p) => creds(p.service),
+    "db.set_password": (p) => {
+      passwords[p.user ?? superuser(p.service)] = p.password;
+      return creds(p.service, p.user);
+    },
+    "db.create": (p) => {
+      if (!/^[a-z_][a-z0-9_]*$/.test(p.database)) {
+        throw new DaemonError({ code: -32602, message: `\`${p.database}\` is not a valid database name` });
+      }
+      if (p.user) passwords[p.user] = p.password ?? "Gen3ratedPassw0rd";
+      return { ...creds(p.service, p.user), database: p.database };
+    },
+    "tls.status": () => structuredClone(tls),
+    "tls.trust": () => ((tls.trusted = true), (tls.exists = true), structuredClone(tls)),
+    "tls.untrust": () => ((tls.trusted = false), structuredClone(tls)),
+    "hosts.status": () => hostsStatus(),
+    "hosts.sync": () => hostsStatus(),
+    "helper.install": async () => {
+      await new Promise((r) => setTimeout(r, 1000));
+      helper = true;
+      return hostsStatus();
+    },
+    "helper.uninstall": () => ((helper = false), hostsStatus()),
   };
 
   return {
@@ -161,7 +285,7 @@ export function mockTransport(): Transport {
       await new Promise((r) => setTimeout(r, 120));
       const h = handlers[method];
       if (!h) throw new DaemonError({ code: -32601, message: `unknown method \`${method}\`` });
-      return h(params ?? {}) as T;
+      return (await h(params ?? {})) as T;
     },
     async onEvent(h) {
       eventHandlers.add(h);
@@ -183,6 +307,9 @@ export function mockTransport(): Transport {
       window.open(url, "_blank", "noreferrer");
     },
     async startDaemon() {},
+    async onNotice() {
+      return () => {};
+    },
   };
 }
 
