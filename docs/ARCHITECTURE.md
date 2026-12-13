@@ -101,8 +101,9 @@ renamed into `<data>/tmp` and deleted by the next sweep.
 
 A manifest can declare `[[services]]`: `name`, `binary` (found in the highest installed
 version), `args` with the placeholders `{version}`, `{state}` (`<data>/services/<name>`) and
-`{logs}`, optional `stop_args` for a graceful stop, `ports` and `config` (a built-in config
-the daemon writes before every start). Arguments are a list and never go through a shell.
+`{logs}`, optional `stop_args` for a graceful stop (run with `binary`, or with
+`stop_binary` from the same version, such as `pg_ctl`), `ports` and `config` (a built-in
+config the daemon writes before every start). Arguments are a list and never go through a shell.
 
 The supervisor runs one tokio task per service that waits on the child; nothing polls.
 Output goes to `<logs>/<name>.log` (rotated at 10 MiB). Ports are checked on 127.0.0.1
@@ -149,6 +150,26 @@ manifest cannot signal another program's events. `services.start` answers once t
 service's ports accept connections (at most 15 s, sooner if it crashes), so a script can
 connect right after `jve start mariadb`. Not yet done: keeping databases running across a
 daemon restart (planned: leave them out of the kill-on-close job and re-adopt by pid).
+
+## PostgreSQL
+
+The `postgresql` service runs `postgres -D services/postgresql/data -c
+config_file=services/postgresql/postgresql.conf` on `127.0.0.1:5432`. That file is rewritten
+on every start: it includes initdb's `data/postgresql.conf` (memory sized for the machine),
+then `conf.d/` (where `custom.conf` is created once and never overwritten), then sets
+`port`, `listen_addresses = '127.0.0.1'` and `unix_socket_directories = ''` last, because
+PostgreSQL keeps the last value it reads. Only TCP is used, which avoids socket path limits.
+On the first start the daemon runs `initdb -U postgres --auth=trust --encoding=UTF8
+--no-locale` through the same bounded `data.tmp` then rename step as MariaDB, logging to
+`logs/postgresql-init.log`. Superuser `postgres` has no password, with the same local-only
+trade-off as MariaDB's root. The C locale keeps sorting the same on every machine.
+
+Stop runs `pg_ctl stop -m fast` (`stop_binary`), which works on Windows too, where there are
+no signals; the manifest allows 60 s. PostgreSQL refuses to run as root on Unix and, on
+Windows, from an elevated (administrator) process. The daemon runs as the signed-in user,
+whose normal UAC token is not elevated, so this only matters if the daemon is started from
+an elevated terminal; initdb's or postgres's own message then shows in the error or in
+`jve logs postgresql`.
 
 ## Sites and PHP pools
 

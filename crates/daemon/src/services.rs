@@ -32,6 +32,7 @@ const NGINX_HTTPS_DEFAULT: &str = "\
     }
 ";
 const MARIADB_TEMPLATE: &str = include_str!("../templates/my.ini");
+const POSTGRES_TEMPLATE: &str = include_str!("../templates/postgresql.conf");
 const WELCOME_PAGE: &str = "<!doctype html><meta charset=\"utf-8\"><title>Javal Env</title>\
 <h1>Javal Env is running</h1><p>Nginx is serving this page. Add a site to get started.</p>\n";
 
@@ -302,10 +303,16 @@ pub fn prepare_with_notes(paths: &Paths, name: &str) -> Result<(ServiceSpec, Vec
             .map(|a| expand_arg(a, &version_dir, &state, &logs))
             .collect()
     };
+    let stop_program = match &t.stop_binary {
+        Some(b) => find_executable(&version_dir, b).ok_or_else(|| {
+            InstallError::NotFound(format!("{} {version} has no `{b}` executable", m.name))
+        })?,
+        None => program.clone(),
+    };
     let spec = ServiceSpec {
         name: t.name.clone(),
         args: expand(&t.args),
-        stop: t.stop_args.as_ref().map(|a| (program.clone(), expand(a))),
+        stop: t.stop_args.as_ref().map(|a| (stop_program, expand(a))),
         program,
         env: Vec::new(),
         cwd: state,
@@ -416,19 +423,37 @@ fn render_config(
             }
             Ok(Vec::new())
         }
+        "postgresql" => {
+            let port = t.ports.first().copied().unwrap_or(5432);
+            let text = expand_arg(POSTGRES_TEMPLATE, version_dir, state, logs)
+                .replace("{port}", &port.to_string());
+            write(state.join("postgresql.conf"), text)?;
+            let custom = state.join("conf.d").join("custom.conf");
+            if !custom.exists() {
+                write(
+                    custom,
+                    "# Your PostgreSQL settings. Javal Env never overwrites this file.\n\
+                     # max_connections = 200\n"
+                        .to_owned(),
+                )?;
+            }
+            if !state.join("data").join("PG_VERSION").is_file() {
+                init_postgres(version_dir, state, logs)?;
+            }
+            Ok(Vec::new())
+        }
         other => Err(InstallError::Failed(format!(
             "no built-in config named `{other}`"
         ))),
     }
 }
 
-/// Longest a first-start `mariadb-install-db` may run.
+/// Longest a first-start database setup (`mariadb-install-db`, `initdb`)
+/// may run.
 const INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
-/// Create the data folder with `mariadb-install-db`. It runs into
-/// `data.tmp` and is renamed only on success, so a failed first start never
-/// leaves a half-made database behind. Root gets no password and only
-/// listens on 127.0.0.1.
+/// Create the MariaDB data folder with `mariadb-install-db`. Root gets no
+/// password and the server only listens on 127.0.0.1.
 fn init_mariadb(version_dir: &Path, state: &Path, logs: &Path, port: u16) -> Result<()> {
     let tool = ["mariadb-install-db", "mysql_install_db"]
         .iter()
@@ -443,15 +468,63 @@ fn init_mariadb(version_dir: &Path, state: &Path, logs: &Path, port: u16) -> Res
             ))
         })?;
     let tmp = state.join("data.tmp");
+    let args = db_platform::install_args(version_dir, &tmp, port);
+    init_data(
+        &tool,
+        &args,
+        state,
+        &logs.join("mariadb-install.log"),
+        "MariaDB",
+    )
+}
+
+/// Create the PostgreSQL data folder with `initdb`: superuser `postgres`,
+/// trust authentication (the server only listens on 127.0.0.1), UTF-8, and
+/// the C locale so the result does not depend on the machine's language.
+fn init_postgres(version_dir: &Path, state: &Path, logs: &Path) -> Result<()> {
+    let tool = find_executable(version_dir, "initdb").ok_or_else(|| {
+        InstallError::NotFound(format!(
+            "{} has no initdb, so the data folder cannot be created",
+            version_dir.display()
+        ))
+    })?;
+    let tmp = state.join("data.tmp");
+    let args = vec![
+        "-D".to_owned(),
+        tmp.to_string_lossy().into_owned(),
+        "-U".to_owned(),
+        "postgres".to_owned(),
+        "--auth=trust".to_owned(),
+        "--encoding=UTF8".to_owned(),
+        "--no-locale".to_owned(),
+    ];
+    // A folder left by an earlier run without PG_VERSION is not a database.
+    let data = state.join("data");
+    if data.exists() && !data.join("PG_VERSION").is_file() {
+        let _ = fs::remove_dir_all(&data);
+    }
+    init_data(
+        &tool,
+        &args,
+        state,
+        &logs.join("postgresql-init.log"),
+        "PostgreSQL",
+    )
+}
+
+/// Run a database's setup tool into `<state>/data.tmp` and rename it to
+/// `data` only on success, so a failed first start never leaves a half-made
+/// database behind. The tool's output goes to `log`.
+fn init_data(tool: &Path, args: &[String], state: &Path, log: &Path, what: &str) -> Result<()> {
+    let tmp = state.join("data.tmp");
     let _ = fs::remove_dir_all(&tmp);
-    let log = logs.join("mariadb-install.log");
-    let out = fs::File::create(&log)
+    let out = fs::File::create(log)
         .map_err(|e| InstallError::Failed(format!("creating {}: {e}", log.display())))?;
     let err = out
         .try_clone()
         .map_err(|e| InstallError::Failed(format!("opening {}: {e}", log.display())))?;
-    let mut cmd = std::process::Command::new(&tool);
-    cmd.args(db_platform::install_args(version_dir, &tmp, port))
+    let mut cmd = std::process::Command::new(tool);
+    cmd.args(args)
         .current_dir(state)
         .stdin(std::process::Stdio::null())
         .stdout(out)
@@ -484,7 +557,7 @@ fn init_mariadb(version_dir: &Path, state: &Path, logs: &Path, port: u16) -> Res
     let reason = match status {
         None => format!("it did not finish within {} s", INIT_TIMEOUT.as_secs()),
         Some(_) => {
-            let text = fs::read_to_string(&log).unwrap_or_default();
+            let text = fs::read_to_string(log).unwrap_or_default();
             let last: Vec<&str> = text
                 .lines()
                 .map(str::trim)
@@ -496,7 +569,7 @@ fn init_mariadb(version_dir: &Path, state: &Path, logs: &Path, port: u16) -> Res
         }
     };
     Err(InstallError::Failed(format!(
-        "creating the MariaDB data folder failed ({reason}); see {}",
+        "creating the {what} data folder failed ({reason}); see {}",
         log.display()
     )))
 }

@@ -132,6 +132,10 @@ pub struct ServiceTemplate {
     /// missing, or when it does not stop in time, the process is ended.
     #[serde(default)]
     pub stop_args: Option<Vec<String>>,
+    /// Run this binary (from the same version) with `stop_args` instead of
+    /// `binary`, such as `pg_ctl` for PostgreSQL.
+    #[serde(default)]
+    pub stop_binary: Option<String>,
     /// Windows only: name of an event the service waits on to shut down
     /// cleanly; `{pid}` is replaced with its process id.
     #[serde(default)]
@@ -237,6 +241,17 @@ impl Manifest {
             }
             if !is_valid_name(&s.binary) || s.binary.contains('.') {
                 return Err(bad(format!("invalid service binary `{}`", s.binary)));
+            }
+            if let Some(b) = &s.stop_binary {
+                if !is_valid_name(b) || b.contains('.') {
+                    return Err(bad(format!("invalid stop binary `{b}`")));
+                }
+                if s.stop_args.is_none() {
+                    return Err(bad(format!(
+                        "service `{}` has stop_binary but no stop_args",
+                        s.name
+                    )));
+                }
             }
             let all_args = s
                 .args
@@ -465,6 +480,9 @@ ports = [8080]
         let m = Manifest::parse("web.toml", text).expect("valid");
         let s = &m.services[0];
         assert_eq!(s.ports, vec![8080]);
+        let ctl = text.replace("ports = [8080]", "stop_binary = \"webctl\"\nports = [8080]");
+        let m2 = Manifest::parse("web.toml", &ctl).expect("stop_binary");
+        assert_eq!(m2.services[0].stop_binary.as_deref(), Some("webctl"));
         let got = expand_arg(
             &s.args[1],
             Path::new("/v/web/1.0"),
@@ -477,6 +495,11 @@ ports = [8080]
             text.replace("{state}/conf", "{state/conf"),
             text.replace("8080", "0"),
             text.replace("name = \"web\"\nbinary", "name = \"we b\"\nbinary"),
+            text.replace("stop_args = [\"-s\", \"quit\"]", "stop_binary = \"webctl\""),
+            text.replace(
+                "ports = [8080]",
+                "stop_binary = \"../evil\"\nports = [8080]",
+            ),
         ] {
             assert!(Manifest::parse("bad.toml", &bad).is_err(), "{bad}");
         }

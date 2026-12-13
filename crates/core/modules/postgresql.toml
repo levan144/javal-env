@@ -5,3 +5,16 @@ category = "database"
 description = "PostgreSQL server and client tools. Default port 5432."
 homepage = "https://www.postgresql.org/"
 binaries = ["psql", "postgres", "pg_ctl", "initdb", "pg_dump", "pg_restore"]
+
+[[services]]
+name = "postgresql"
+binary = "postgres"
+# The daemon writes postgresql.conf (port and address forced last) and
+# creates the data folder with initdb on the first start.
+args = ["-D", "{state}/data", "-c", "config_file={state}/postgresql.conf"]
+# pg_ctl asks for a fast shutdown (also on Windows, where there are no signals).
+stop_binary = "pg_ctl"
+stop_args = ["stop", "-D", "{state}/data", "-m", "fast", "-s"]
+stop_timeout_secs = 60
+ports = [5432]
+config = "postgresql"
