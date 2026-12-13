@@ -239,7 +239,8 @@ and MCP alike:
   a random password when `password` is left out. For the superuser before the first start,
   it is kept in `password.next` and the first start uses it instead of a random one. On a
   running server it runs `ALTER USER` for every host of the account (MariaDB) or `ALTER
-  ROLE` (PostgreSQL), signed in with the current password, then saves the new one. There
+  ROLE` (PostgreSQL), signed in with the current password, then saves the new one.
+  Other users may not be server-owned names (`mysql`, `public`, `pg_*`, ...). There
   is never a window without authentication; FlyEnv instead restarts MySQL with
   `--skip-grant-tables` to change a password.
 - `db.create {service, database, user?, password?}` (`jve db <service> create NAME [--user U]
@@ -254,8 +255,17 @@ The daemon runs the server's own client (`mariadb`, `psql`) from the running ver
 the superuser password in the environment (`MYSQL_PWD`, `PGPASSWORD`) and the SQL on stdin.
 Database and user names must match `[a-z_][a-z0-9_]{0,62}` and server-owned names (`mysql`,
 `root`, `postgres`, `pg_*`, ...) are refused. Chosen passwords are 1-128 printable ASCII
-characters without spaces and are escaped as literals (MariaDB scripts first drop
-`NO_BACKSLASH_ESCAPES` for the session; PostgreSQL uses `E'...'`); URLs percent-encode them.
+characters without spaces. MariaDB gets them as escaped literals (scripts first drop
+`NO_BACKSLASH_ESCAPES` for the session). PostgreSQL never sees them in SQL: the daemon
+computes the SCRAM-SHA-256 verifier itself (as `psql \password` does), so a statement log
+cannot leak them. URLs percent-encode them.
+
+Accounts change in one statement per call, so a failure leaves the old password working.
+In a MariaDB database-level grant `_` is a wildcard, so it is escaped (`my\_shop`.*). A
+`db.create` whose user step fails drops the new database (MariaDB) or the new role
+(PostgreSQL) again. An existing MariaDB user keeps every host it had, all with the new
+password and the grant. Setting the superuser password while the first start is still
+creating the data folder is refused.
 
 Stop runs `pg_ctl stop -m fast` (`stop_binary`), which works on Windows too, where there are
 no signals; the manifest allows 60 s. A stop command that fails at once (for example before

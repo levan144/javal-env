@@ -617,6 +617,7 @@ dependencies = [
  "javal-env-core",
  "libc",
  "rcgen",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

@@ -622,7 +622,7 @@ fn init_mariadb(version_dir: &Path, state: &Path, logs: &Path, port: u16) -> Res
             ))
         })?;
         crate::dbauth::store(state, &password)?;
-        crate::dbauth::clear_pending(state);
+        crate::dbauth::clear_pending(state, &password);
         Ok(())
     })
 }
@@ -663,7 +663,7 @@ fn init_postgres(version_dir: &Path, state: &Path, logs: &Path) -> Result<()> {
         "PostgreSQL",
         |_, _| {
             crate::dbauth::store(state, &password)?;
-            crate::dbauth::clear_pending(state);
+            crate::dbauth::clear_pending(state, &password);
             Ok(())
         },
     );

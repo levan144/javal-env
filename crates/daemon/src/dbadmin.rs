@@ -224,11 +224,11 @@ async fn run_sql(server: &Server, sql: &str) -> Result<String> {
     let mut child = cmd
         .spawn()
         .map_err(|e| InstallError::Failed(format!("running {}: {e}", server.client.display())))?;
+    let mut sent = Ok(());
     if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(sql.as_bytes())
-            .await
-            .map_err(|e| InstallError::Failed(format!("sending SQL to {name}: {e}")))?;
+        // A client that quits early (refused sign-in) closes its stdin; its
+        // exit status and stderr then say why, so a write error waits.
+        sent = stdin.write_all(sql.as_bytes()).await;
         // Dropping stdin tells the client the script is complete.
     }
     let out = tokio::time::timeout(SQL_TIMEOUT, child.wait_with_output())
@@ -254,6 +254,7 @@ async fn run_sql(server: &Server, sql: &str) -> Result<String> {
             msg.join(" / ")
         )));
     }
+    sent.map_err(|e| InstallError::Failed(format!("sending SQL to {name}: {e}")))?;
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
@@ -262,61 +263,82 @@ async fn run_sql(server: &Server, sql: &str) -> Result<String> {
 const MARIADB_PRELUDE: &str =
     "SET SESSION sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', '');\n";
 
+/// `'user'@'host1' IDENTIFIED BY ..., 'user'@'host2' ...`: one statement,
+/// so either every host gets the password or none does.
+fn mariadb_accounts(user: &str, hosts: &[String], lit: &str) -> String {
+    hosts
+        .iter()
+        .map(|h| {
+            format!(
+                "'{user}'@{} IDENTIFIED BY {lit}",
+                dbauth::mariadb_literal(h)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn mariadb_set_password_sql(user: &str, hosts: &[String], password: &str) -> String {
     let lit = dbauth::mariadb_literal(password);
+    format!(
+        "{MARIADB_PRELUDE}ALTER USER {};\n",
+        mariadb_accounts(user, hosts, &lit)
+    )
+}
+
+fn mariadb_create_db_sql(database: &str) -> String {
+    format!("CREATE DATABASE `{database}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\n")
+}
+
+/// Give `user` (at every host in `hosts`, which include the loopback ones)
+/// `password` and all rights on `database` alone. In a database-level
+/// GRANT `_` is a wildcard, so it is escaped.
+fn mariadb_user_sql(database: &str, user: &str, hosts: &[String], password: &str) -> String {
+    let lit = dbauth::mariadb_literal(password);
+    let pattern = database.replace('_', "\\_");
     let mut sql = MARIADB_PRELUDE.to_owned();
-    for host in hosts {
-        let host = dbauth::mariadb_literal(host);
+    for host in LOOPBACK {
         sql.push_str(&format!(
-            "ALTER USER '{user}'@{host} IDENTIFIED BY {lit};\n"
+            "CREATE USER IF NOT EXISTS '{user}'@'{host}' IDENTIFIED BY {lit};\n"
+        ));
+    }
+    sql.push_str(&format!(
+        "ALTER USER {};\n",
+        mariadb_accounts(user, hosts, &lit)
+    ));
+    for host in hosts {
+        sql.push_str(&format!(
+            "GRANT ALL PRIVILEGES ON `{pattern}`.* TO '{user}'@{};\n",
+            dbauth::mariadb_literal(host)
         ));
     }
     sql
 }
 
-fn mariadb_create_sql(database: &str, user: Option<(&str, &str)>) -> String {
-    let mut sql = MARIADB_PRELUDE.to_owned();
-    sql.push_str(&format!(
-        "CREATE DATABASE `{database}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\n"
-    ));
-    if let Some((user, password)) = user {
-        let lit = dbauth::mariadb_literal(password);
-        for host in LOOPBACK {
-            sql.push_str(&format!(
-                "CREATE USER IF NOT EXISTS '{user}'@'{host}' IDENTIFIED BY {lit};\n\
-                 ALTER USER '{user}'@'{host}' IDENTIFIED BY {lit};\n\
-                 GRANT ALL PRIVILEGES ON `{database}`.* TO '{user}'@'{host}';\n"
-            ));
-        }
-    }
-    sql
+/// `verifier` comes from [`dbauth::postgres_scram_verifier`]: base64,
+/// digits, `$` and `:` only, so it needs no escaping.
+fn postgres_role_sql(user: &str, verifier: &str, exists: bool) -> String {
+    let verb = if exists { "ALTER" } else { "CREATE" };
+    format!("{verb} ROLE \"{user}\" LOGIN PASSWORD '{verifier}';\n")
 }
 
-fn postgres_set_password_sql(user: &str, password: &str) -> String {
+fn postgres_create_db_sql(database: &str, owner: &str) -> String {
     format!(
-        "ALTER ROLE \"{user}\" PASSWORD {};\n",
-        dbauth::postgres_literal(password)
+        "CREATE DATABASE \"{database}\" OWNER \"{owner}\" ENCODING 'UTF8' TEMPLATE template0;\n\
+         REVOKE ALL ON DATABASE \"{database}\" FROM PUBLIC;\n"
     )
 }
 
-fn postgres_create_sql(database: &str, user: Option<(&str, &str, bool)>) -> String {
-    let mut sql = String::new();
-    let owner = match user {
-        Some((user, password, exists)) => {
-            let verb = if exists { "ALTER" } else { "CREATE" };
-            sql.push_str(&format!(
-                "{verb} ROLE \"{user}\" LOGIN PASSWORD {};\n",
-                dbauth::postgres_literal(password)
-            ));
-            user
-        }
-        None => "postgres",
-    };
-    sql.push_str(&format!(
-        "CREATE DATABASE \"{database}\" OWNER \"{owner}\" ENCODING 'UTF8' TEMPLATE template0;\n\
-         REVOKE ALL ON DATABASE \"{database}\" FROM PUBLIC;\n"
-    ));
-    sql
+/// Every host the MariaDB account `user` has (empty: no such user).
+async fn mariadb_hosts(server: &Server, user: &str) -> Result<Vec<String>> {
+    let q = format!("SELECT Host FROM mysql.global_priv WHERE User = '{user}' ORDER BY Host;\n");
+    Ok(run_sql(server, &q)
+        .await?
+        .lines()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_owned)
+        .collect())
 }
 
 fn details(
@@ -364,11 +386,19 @@ pub async fn set_password(
     let is_super = user == kind.superuser();
     if !is_super {
         check_name("user", &user)?;
+        check_not_reserved("user", &user, RESERVED_USERS)?;
     }
     let state = state_dir(paths, &p.service);
 
     // Before the first start: keep it for the data folder to come.
     if is_super && !state.join("data").exists() {
+        if state.join("data.tmp").exists() {
+            return Err(InstallError::Invalid(format!(
+                "`{}` is creating its data folder right now; set the password once \
+                 `jve start {}` has finished",
+                p.service, p.service
+            )));
+        }
         std::fs::create_dir_all(&state)
             .map_err(|e| InstallError::Failed(format!("creating {}: {e}", state.display())))?;
         dbauth::store_pending(&state, &password)?;
@@ -379,16 +409,7 @@ pub async fn set_password(
     match kind {
         Kind::MariaDb => {
             // Every host the account has, so no old password stays valid.
-            let lookup = format!(
-                "SELECT Host FROM mysql.global_priv WHERE User = '{user}' ORDER BY Host;\n"
-            );
-            let hosts: Vec<String> = run_sql(&server, &lookup)
-                .await?
-                .lines()
-                .map(str::trim)
-                .filter(|h| !h.is_empty())
-                .map(str::to_owned)
-                .collect();
+            let hosts = mariadb_hosts(&server, &user).await?;
             if hosts.is_empty() {
                 return Err(InstallError::NotFound(format!(
                     "MariaDB has no user `{user}`"
@@ -397,12 +418,17 @@ pub async fn set_password(
             run_sql(&server, &mariadb_set_password_sql(&user, &hosts, &password)).await?;
         }
         Kind::Postgres => {
-            if !user_exists(&server, &user).await? {
+            if !is_super && !user_exists(&server, &user).await? {
                 return Err(InstallError::NotFound(format!(
                     "PostgreSQL has no user `{user}`"
                 )));
             }
-            run_sql(&server, &postgres_set_password_sql(&user, &password)).await?;
+            let verifier = dbauth::postgres_scram_verifier(&password)?;
+            run_sql(
+                &server,
+                &format!("ALTER ROLE \"{user}\" PASSWORD '{verifier}';\n"),
+            )
+            .await?;
         }
     }
     if is_super {
@@ -456,11 +482,37 @@ pub async fn create(paths: &Paths, sup: &Supervisor, p: DbCreateParams) -> Resul
         Some((user, _)) => user_exists(&server, user).await?,
         None => false,
     };
-    let sql = match kind {
-        Kind::MariaDb => mariadb_create_sql(db, user_pw),
-        Kind::Postgres => postgres_create_sql(db, user_pw.map(|(u, pw)| (u, pw, user_existed))),
-    };
-    run_sql(&server, &sql).await?;
+    match (kind, user_pw) {
+        (Kind::MariaDb, user_pw) => {
+            run_sql(&server, &mariadb_create_db_sql(db)).await?;
+            if let Some((user, pw)) = user_pw {
+                let mut hosts = mariadb_hosts(&server, user).await.unwrap_or_default();
+                for h in LOOPBACK {
+                    if !hosts.iter().any(|x| x == h) {
+                        hosts.push(h.to_owned());
+                    }
+                }
+                if let Err(e) = run_sql(&server, &mariadb_user_sql(db, user, &hosts, pw)).await {
+                    // Leave nothing half made: the database is new and empty.
+                    let _ = run_sql(&server, &format!("DROP DATABASE `{db}`;\n")).await;
+                    return Err(e);
+                }
+            }
+        }
+        (Kind::Postgres, Some((user, pw))) => {
+            let verifier = dbauth::postgres_scram_verifier(pw)?;
+            run_sql(&server, &postgres_role_sql(user, &verifier, user_existed)).await?;
+            if let Err(e) = run_sql(&server, &postgres_create_db_sql(db, user)).await {
+                if !user_existed {
+                    let _ = run_sql(&server, &format!("DROP ROLE \"{user}\";\n")).await;
+                }
+                return Err(e);
+            }
+        }
+        (Kind::Postgres, None) => {
+            run_sql(&server, &postgres_create_db_sql(db, "postgres")).await?;
+        }
+    }
     Ok(match (&p.user, password) {
         (Some(user), pw) => {
             let mut d = details(&server, user, pw, Some(db));
@@ -517,9 +569,11 @@ mod tests {
 
     #[test]
     fn mariadb_scripts() {
-        let sql = mariadb_create_sql("shop", Some(("shop", "p'w\\")));
+        let hosts: Vec<String> = ["%", "127.0.0.1", "::1", "localhost"]
+            .map(str::to_owned)
+            .to_vec();
+        let sql = mariadb_user_sql("my_shop", "shop", &hosts, "p'w\\");
         assert!(sql.starts_with(MARIADB_PRELUDE));
-        assert!(sql.contains("CREATE DATABASE `shop` CHARACTER SET utf8mb4"));
         for host in LOOPBACK {
             assert!(
                 sql.contains(&format!(
@@ -527,31 +581,32 @@ mod tests {
                 )),
                 "{sql}"
             );
-            assert!(sql.contains(&format!(
-                "GRANT ALL PRIVILEGES ON `shop`.* TO 'shop'@'{host}';"
-            )));
         }
-        assert!(!mariadb_create_sql("shop", None).contains("USER"));
+        // One ALTER for every host, and `_` is not a wildcard in the grant.
+        assert_eq!(sql.matches("ALTER USER").count(), 1, "{sql}");
+        assert!(sql.contains("'shop'@'%' IDENTIFIED BY"));
+        assert!(
+            sql.contains("GRANT ALL PRIVILEGES ON `my\\_shop`.* TO 'shop'@'%';"),
+            "{sql}"
+        );
+        assert!(
+            mariadb_create_db_sql("shop").contains("CREATE DATABASE `shop` CHARACTER SET utf8mb4")
+        );
         let sql = mariadb_set_password_sql("root", &["localhost".into(), "%".into()], "x");
-        assert!(sql.contains("ALTER USER 'root'@'localhost' IDENTIFIED BY 'x';"));
-        assert!(sql.contains("ALTER USER 'root'@'%' IDENTIFIED BY 'x';"));
+        assert!(sql.ends_with(
+            "ALTER USER 'root'@'localhost' IDENTIFIED BY 'x', 'root'@'%' IDENTIFIED BY 'x';\n"
+        ));
     }
 
     #[test]
     fn postgres_scripts() {
-        let sql = postgres_create_sql("shop", Some(("app", "p'w\\", false)));
-        assert!(
-            sql.contains("CREATE ROLE \"app\" LOGIN PASSWORD E'p\\'w\\\\';"),
-            "{sql}"
+        assert_eq!(
+            postgres_role_sql("app", "SCRAM-SHA-256$4096:a$b:c", false),
+            "CREATE ROLE \"app\" LOGIN PASSWORD 'SCRAM-SHA-256$4096:a$b:c';\n"
         );
+        assert!(postgres_role_sql("app", "v", true).starts_with("ALTER ROLE"));
+        let sql = postgres_create_db_sql("shop", "app");
         assert!(sql.contains("CREATE DATABASE \"shop\" OWNER \"app\""));
         assert!(sql.contains("REVOKE ALL ON DATABASE \"shop\" FROM PUBLIC;"));
-        let sql = postgres_create_sql("shop", Some(("app", "x", true)));
-        assert!(sql.starts_with("ALTER ROLE \"app\" LOGIN PASSWORD E'x';"));
-        assert!(postgres_create_sql("shop", None).contains("OWNER \"postgres\""));
-        assert_eq!(
-            postgres_set_password_sql("postgres", "a"),
-            "ALTER ROLE \"postgres\" PASSWORD E'a';\n"
-        );
     }
 }

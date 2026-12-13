@@ -147,9 +147,7 @@ async fn admin_on_a_running_server(state: &State, bin: &Path, svc: &Path) {
     assert!(script.starts_with("-- pwd=Chosen'1\n"), "{script}");
     for host in ["localhost", "127.0.0.1", "::1"] {
         assert!(
-            script.contains(&format!(
-                "ALTER USER 'root'@'{host}' IDENTIFIED BY '{root}';"
-            )),
+            script.contains(&format!("'root'@'{host}' IDENTIFIED BY '{root}'")),
             "{script}"
         );
     }
@@ -172,8 +170,10 @@ async fn admin_on_a_running_server(state: &State, bin: &Path, svc: &Path) {
     assert!(c.note.is_none());
     let script = last_script(bin);
     assert!(script.starts_with(&format!("-- pwd={root}\n")), "{script}");
-    assert!(script.contains("CREATE DATABASE `shop`"), "{script}");
+    let all = std::fs::read_to_string(bin.join("client.log")).expect("log");
+    assert!(all.contains("CREATE DATABASE `shop`"), "{all}");
     assert!(script.contains("GRANT ALL PRIVILEGES ON `shop`.* TO 'shop'@'::1';"));
+    assert_eq!(script.matches("ALTER USER").count(), 1, "{script}");
 
     // An existing user gets the given password, and a warning.
     let r = admin(

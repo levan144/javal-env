@@ -72,9 +72,12 @@ pub fn store_pending(state: &Path, password: &str) -> Result<()> {
     crate::tls::write_atomic(&state.join(PENDING_FILE), password.as_bytes(), true)
 }
 
-/// Drop the pending password once the first start used it.
-pub fn clear_pending(state: &Path) {
-    let _ = std::fs::remove_file(state.join(PENDING_FILE));
+/// Drop the pending password once the first start used it, unless it was
+/// replaced meanwhile (then the new one waits for the next data folder).
+pub fn clear_pending(state: &Path, used: &str) {
+    if pending(state).as_deref() == Some(used) {
+        let _ = std::fs::remove_file(state.join(PENDING_FILE));
+    }
 }
 
 /// The password for a new data folder: the one chosen beforehand, else a
@@ -124,21 +127,6 @@ pub fn mariadb_literal(password: &str) -> String {
     s
 }
 
-/// `password` as a PostgreSQL escape-string literal (`E'...'`), which reads
-/// the same whatever `standard_conforming_strings` says.
-pub fn postgres_literal(password: &str) -> String {
-    let mut s = String::with_capacity(password.len() + 3);
-    s.push_str("E'");
-    for c in password.chars() {
-        if matches!(c, '\'' | '\\') {
-            s.push('\\');
-        }
-        s.push(c);
-    }
-    s.push('\'');
-    s
-}
-
 /// `user[:password]@host:port/database` part of a connection URL, with the
 /// password percent-encoded.
 pub fn url(
@@ -166,6 +154,63 @@ pub fn url(
         "{scheme}://{user}{pw}@{host}:{port}/{}",
         database.unwrap_or_default()
     )
+}
+
+/// PostgreSQL's SCRAM-SHA-256 verifier for `password` (RFC 5802/7677,
+/// 4096 iterations, 16-byte random salt), so `ALTER ROLE ... PASSWORD`
+/// never carries the password itself and a statement log cannot leak it.
+/// SASLprep leaves the printable ASCII that [`check_password`] allows (and
+/// generated passwords) unchanged.
+pub fn postgres_scram_verifier(password: &str) -> Result<String> {
+    let mut salt = [0u8; 16];
+    getrandom::fill(&mut salt)
+        .map_err(|e| InstallError::Failed(format!("no randomness for a salt: {e}")))?;
+    Ok(scram_verifier(password, &salt, 4096))
+}
+
+fn scram_verifier(password: &str, salt: &[u8], iterations: u32) -> String {
+    use ring::{digest, hmac, pbkdf2};
+    let mut salted = [0u8; 32];
+    let rounds = std::num::NonZeroU32::new(iterations).unwrap_or(std::num::NonZeroU32::MIN);
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        rounds,
+        salt,
+        password.as_bytes(),
+        &mut salted,
+    );
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &salted);
+    let client_key = hmac::sign(&key, b"Client Key");
+    let stored_key = digest::digest(&digest::SHA256, client_key.as_ref());
+    let server_key = hmac::sign(&key, b"Server Key");
+    format!(
+        "SCRAM-SHA-256${iterations}:{}${}:{}",
+        base64(salt),
+        base64(stored_key.as_ref()),
+        base64(server_key.as_ref())
+    )
+}
+
+/// Standard base64 with padding.
+fn base64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for (i, shift) in [18u32, 12, 6, 0].into_iter().enumerate() {
+            if i <= chunk.len() {
+                out.push(char::from(T[((n >> shift) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 /// SQL that MariaDB runs once in `--bootstrap` mode right after
@@ -298,7 +343,6 @@ mod tests {
             assert!(check_password(bad).is_err(), "{bad:?}");
         }
         assert_eq!(mariadb_literal(r"a'b\c"), r"'a\'b\\c'");
-        assert_eq!(postgres_literal(r"a'b\c"), r"E'a\'b\\c'");
         assert_eq!(
             url(
                 "mysql",
@@ -317,6 +361,27 @@ mod tests {
     }
 
     #[test]
+    fn scram_verifier_matches_rfc_7677() {
+        assert_eq!(base64(b"ab"), "YWI=");
+        assert_eq!(base64(b"abc"), "YWJj");
+        assert_eq!(base64(b"a"), "YQ==");
+        // RFC 7677 section 3: user password "pencil".
+        let salt = [
+            0x5b, 0x6d, 0x99, 0x68, 0x9d, 0x12, 0x35, 0x8e, 0xec, 0xa0, 0x4b, 0x14, 0x12, 0x36,
+            0xfa, 0x81,
+        ];
+        assert_eq!(base64(&salt), "W22ZaJ0SNY7soEsUEjb6gQ==");
+        assert_eq!(
+            scram_verifier("pencil", &salt, 4096),
+            "SCRAM-SHA-256$4096:W22ZaJ0SNY7soEsUEjb6gQ==$\
+             WG5d8oPm3OtcPnkdi4Uo7BkeZkBFzpcXkuLmtbsT4qY=:\
+             wfPLwcE6nTWhTAmQ7tl2KeoiWGPlZqQxSrmfPwDl2dU="
+        );
+        let v = postgres_scram_verifier("x").expect("verifier");
+        assert!(v.starts_with("SCRAM-SHA-256$4096:") && !v.contains('\''));
+    }
+
+    #[test]
     fn pending_password_is_used_once() {
         let dir = tempfile::tempdir().expect("tmp");
         let paths = Paths::under(dir.path());
@@ -328,7 +393,10 @@ mod tests {
         let c = credentials(&paths, "mariadb").expect("creds");
         assert_eq!(c.password.as_deref(), Some("Mine!123"));
         assert!(c.note.is_some_and(|n| n.contains("first")));
-        clear_pending(&state);
+        // Replaced meanwhile: the newer choice stays.
+        clear_pending(&state, "Other!1");
+        assert_eq!(pending(&state).as_deref(), Some("Mine!123"));
+        clear_pending(&state, "Mine!123");
         assert_eq!(pending(&state), None);
     }
 
