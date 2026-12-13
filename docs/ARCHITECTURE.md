@@ -261,7 +261,10 @@ characters without spaces. MariaDB gets them as escaped literals (scripts first 
 computes the SCRAM-SHA-256 verifier itself (as `psql \password` does), so a statement log
 cannot leak them. URLs percent-encode them.
 
-Accounts change in one statement per call, so a failure leaves the old password working.
+`db.*` changes hold the daemon's change lock, like starts and stops, so they never race a
+first start that is creating the data folder. Accounts change in one statement per call,
+and `db.create` changes an existing user's password only as its last step, so a failure
+leaves the old password working.
 In a MariaDB database-level grant `_` is a wildcard, so it is escaped (`my\_shop`.*). A
 `db.create` whose user step fails drops the new database (MariaDB) or the new role
 (PostgreSQL) again. An existing MariaDB user keeps every host it had, all with the new
@@ -305,7 +308,8 @@ which is never overwritten and loads last via `PHP_INI_SCAN_DIR`.
 Pools run only while the PHP module is on and a web server that has one of the pool's sites
 runs: they start before that server and stop when the last such server stops (a restart
 keeps them unless the server fails to come back), or when PHP or that server's module is
-turned off. Site changes with no server running leave pools started by hand alone. Both servers share a pool. Before starting Nginx the
+turned off. While the PHP module is off, PHP sites are written with the "no PHP" config
+(503 for `.php`) and say why, rather than pointing at stopped pools. Site changes with no server running leave pools started by hand alone. Both servers share a pool. Before starting Nginx the
 daemon waits until the pool ports listen (a bounded check of at most 5 s during start, not
 background polling). A pool starts all or nothing; a pool that cannot start is reported as a
 warning (on the `services.start` result or the `sites.*` result) and never keeps Nginx or
@@ -347,7 +351,8 @@ the running Nginx listens on, and `services.list` shows the ports really in use.
   render and reissued when missing, within 30 days of expiry, after a domain change or
   when the CA changed. A `.json` record next to each file holds domain, CA fingerprint and
   expiry, so no X.509 parsing is needed. Certificates of removed sites are deleted. The CA
-  is recreated when it is within 30 days of expiry (the user must trust it again). Damaged
+  is recreated when it is within 30 days of expiry; that render returns a warning to run
+  `jve tls trust` again, and the old serial is kept so `tls.untrust` still removes it. Damaged
   or partial CA files are never replaced silently, since the user may trust that CA: HTTPS
   stays off with an error naming the folder. Records are removed before and written after
   the key and certificate, so an interrupted write is reissued, not trusted.
@@ -368,7 +373,10 @@ Only administrators may write the hosts file, so a small Windows service does it
 - **Install:** `helper.install` starts `javal-env-helper install --report <file>` with
   `ShellExecuteEx("runas")` (no shell, no command string), so Windows shows the UAC prompt
   once; only `ERROR_CANCELLED` counts as "cancelled", and the installer writes its error
-  to the report file because its console is hidden. It copies the binary to
+  to the report file because its console is hidden; that file is written only if it is a
+  plain file reached without links or junctions. It copies the binary it runs from (opened
+  so it cannot be renamed, and checked against the mapped image, since the user could
+  swap the file at that path after approving the prompt) to
   `%ProgramFiles%\Javal\Env\helper\` (admin-only, so no user process can swap the program
   that runs as SYSTEM), registers an auto-start service, starts it and waits until it
   reports Running, which the service does only after opening its pipe. Installing again
@@ -386,7 +394,8 @@ Only administrators may write the hosts file, so a small Windows service does it
   rejected. A broken pipe instance is replaced, so a client that connects and vanishes
   cannot wedge the accept loop. Methods: `helper.ping`, `helper.get_hosts`,
   `helper.set_hosts {names}`.
-- **Scope:** the helper only ever writes `127.0.0.1 <name>` and `::1 <name>` lines, for
+- **Scope:** the helper only ever writes `127.0.0.1 <name>` lines (no `::1`: the servers
+  listen on 127.0.0.1 only, and IPv6-first clients would be refused), for
   lowercase names under `.test` or `.localhost` (checked by `javal_env_core::hosts`), at
   most 1000 per user. It cannot point any name at another address or touch other lines.
 - **Per user:** each caller gets its own block, `# BEGIN javal-env <SID>` ...

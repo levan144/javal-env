@@ -302,16 +302,18 @@ fn mariadb_user_sql(database: &str, user: &str, hosts: &[String], password: &str
             "CREATE USER IF NOT EXISTS '{user}'@'{host}' IDENTIFIED BY {lit};\n"
         ));
     }
-    sql.push_str(&format!(
-        "ALTER USER {};\n",
-        mariadb_accounts(user, hosts, &lit)
-    ));
     for host in hosts {
         sql.push_str(&format!(
             "GRANT ALL PRIVILEGES ON `{pattern}`.* TO '{user}'@{};\n",
             dbauth::mariadb_literal(host)
         ));
     }
+    // Last, and one statement: if anything before fails, an existing
+    // user keeps the password it had.
+    sql.push_str(&format!(
+        "ALTER USER {};\n",
+        mariadb_accounts(user, hosts, &lit)
+    ));
     sql
 }
 
@@ -486,27 +488,41 @@ pub async fn create(paths: &Paths, sup: &Supervisor, p: DbCreateParams) -> Resul
         (Kind::MariaDb, user_pw) => {
             run_sql(&server, &mariadb_create_db_sql(db)).await?;
             if let Some((user, pw)) = user_pw {
-                let mut hosts = mariadb_hosts(&server, user).await.unwrap_or_default();
+                let before = mariadb_hosts(&server, user).await.unwrap_or_default();
+                let mut hosts = before.clone();
                 for h in LOOPBACK {
                     if !hosts.iter().any(|x| x == h) {
                         hosts.push(h.to_owned());
                     }
                 }
                 if let Err(e) = run_sql(&server, &mariadb_user_sql(db, user, &hosts, pw)).await {
-                    // Leave nothing half made: the database is new and empty.
-                    let _ = run_sql(&server, &format!("DROP DATABASE `{db}`;\n")).await;
+                    // Leave nothing half made: the database is new and empty,
+                    // and so are accounts this call added.
+                    let mut undo = format!("DROP DATABASE IF EXISTS `{db}`;\n");
+                    for h in LOOPBACK.iter().filter(|h| !before.iter().any(|b| b == *h)) {
+                        undo.push_str(&format!("DROP USER IF EXISTS '{user}'@'{h}';\n"));
+                    }
+                    let _ = run_sql(&server, &undo).await;
                     return Err(e);
                 }
             }
         }
         (Kind::Postgres, Some((user, pw))) => {
             let verifier = dbauth::postgres_scram_verifier(pw)?;
-            run_sql(&server, &postgres_role_sql(user, &verifier, user_existed)).await?;
-            if let Err(e) = run_sql(&server, &postgres_create_db_sql(db, user)).await {
-                if !user_existed {
-                    let _ = run_sql(&server, &format!("DROP ROLE \"{user}\";\n")).await;
+            if user_existed {
+                // Database first: an existing role's password changes only
+                // once there is something for it to sign in to.
+                run_sql(&server, &postgres_create_db_sql(db, user)).await?;
+                if let Err(e) = run_sql(&server, &postgres_role_sql(user, &verifier, true)).await {
+                    let _ = run_sql(&server, &format!("DROP DATABASE \"{db}\";\n")).await;
+                    return Err(e);
                 }
-                return Err(e);
+            } else {
+                run_sql(&server, &postgres_role_sql(user, &verifier, false)).await?;
+                if let Err(e) = run_sql(&server, &postgres_create_db_sql(db, user)).await {
+                    let _ = run_sql(&server, &format!("DROP ROLE \"{user}\";\n")).await;
+                    return Err(e);
+                }
             }
         }
         (Kind::Postgres, None) => {
@@ -584,6 +600,8 @@ mod tests {
         }
         // One ALTER for every host, and `_` is not a wildcard in the grant.
         assert_eq!(sql.matches("ALTER USER").count(), 1, "{sql}");
+        // The password changes last, after every grant.
+        assert!(sql.find("ALTER USER") > sql.rfind("GRANT"), "{sql}");
         assert!(sql.contains("'shop'@'%' IDENTIFIED BY"));
         assert!(
             sql.contains("GRANT ALL PRIVILEGES ON `my\\_shop`.* TO 'shop'@'%';"),

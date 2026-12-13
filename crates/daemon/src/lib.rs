@@ -416,18 +416,26 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
             }
             Err(e) => Err(e),
         },
+        // Like starts and stops, so a first start that is creating the
+        // data folder (and choosing its password) never races a change.
         method::DB_SET_PASSWORD => match params::<DbPasswordParams>(req.params) {
-            Ok(p) => dbadmin::set_password(&state.paths, &state.supervisor, p)
-                .await
-                .map_err(rpc_err)
-                .and_then(to_value),
+            Ok(p) => {
+                let _guard = state.changes.lock().await;
+                dbadmin::set_password(&state.paths, &state.supervisor, p)
+                    .await
+                    .map_err(rpc_err)
+                    .and_then(to_value)
+            }
             Err(e) => Err(e),
         },
         method::DB_CREATE => match params::<DbCreateParams>(req.params) {
-            Ok(p) => dbadmin::create(&state.paths, &state.supervisor, p)
-                .await
-                .map_err(rpc_err)
-                .and_then(to_value),
+            Ok(p) => {
+                let _guard = state.changes.lock().await;
+                dbadmin::create(&state.paths, &state.supervisor, p)
+                    .await
+                    .map_err(rpc_err)
+                    .and_then(to_value)
+            }
             Err(e) => Err(e),
         },
         method::TLS_STATUS => {
@@ -720,7 +728,7 @@ async fn apply_sites(state: &State) -> Vec<String> {
         })
         .await
         {
-            Ok(notes) => problems.extend(notes),
+            Ok(r) => problems.extend(r.warnings),
             Err(e) => {
                 problems.push(format!("{server} config not written: {}", e.message));
                 continue;

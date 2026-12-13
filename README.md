@@ -154,7 +154,7 @@ jve helper uninstall # removes the service and its hosts entries
 ```
 
 The helper can only add `.test` and `.localhost` names pointing at your own computer
-(127.0.0.1 and ::1), and each Windows user gets a separate block. `.localhost` names
+(127.0.0.1), and each Windows user gets a separate block. `.localhost` names
 (`--domain shop.localhost`) work in most browsers without the helper.
 
 ### HTTPS

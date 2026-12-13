@@ -182,6 +182,24 @@ async fn pools_follow_sites() {
     .await;
     assert!(r.error.is_none(), "{r:?}");
     assert!(workers(&state).await.is_empty());
+    // PHP sites then answer 503 (not 502 from a dead pool) and say why.
+    let conf =
+        std::fs::read_to_string(paths.data_dir().join("services/nginx/sites/site-shop.conf"))
+            .expect("shop conf");
+    assert!(conf.contains("return 503"), "{conf}");
+    assert!(!conf.contains("fastcgi_pass"), "{conf}");
+    let r = call(&state, method::SITES_LIST, Value::Null).await;
+    let sites: javal_env_core::rpc::SitesResult =
+        serde_json::from_value(r.result.expect("sites")).expect("sites");
+    let shop = sites.sites.iter().find(|s| s.name == "shop").expect("shop");
+    assert_eq!(shop.pool, None);
+    assert!(
+        shop.warnings
+            .iter()
+            .any(|w| w.contains("PHP module is off")),
+        "{:?}",
+        shop.warnings
+    );
     let r = call(
         &state,
         method::SERVICES_START,

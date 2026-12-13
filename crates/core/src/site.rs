@@ -119,13 +119,15 @@ impl Site {
                 self.root.display()
             )));
         }
+        // The root goes inside double-quoted Nginx and Apache values (and a
+        // `\Q...\E` regex for Apache), so only what can end or expand such a
+        // value is refused. On Windows `\` becomes `/` before it is written.
         let root = self.root.to_string_lossy();
-        if root
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '"' | '\'' | '$' | '{' | '}' | ';' | '`'))
-        {
+        if root.chars().any(|c| {
+            c.is_control() || matches!(c, '"' | '$' | '`') || (c == '\\' && !cfg!(windows))
+        }) {
             return Err(SiteError::Invalid(format!(
-                "root `{root}` contains a character web server configs cannot hold (\" ' $ {{ }} ; `)"
+                "root `{root}` contains a character web server configs cannot hold (\" $ ` or \\)"
             )));
         }
         if !SERVERS.contains(&self.server()) {
@@ -349,7 +351,8 @@ pub fn apache_balancer(pool: &str, ports: &[u16]) -> String {
 /// Through a balancer, mod_proxy_fcgi sends `SCRIPT_FILENAME` with extra
 /// leading slashes, an empty `SCRIPT_NAME` and the file path as
 /// `PATH_INFO`, which php-cgi (unlike php-fpm) does not repair. So the
-/// CGI variables are set here as Nginx sets them. The trailing `/` on the
+/// CGI variables are set here as Nginx sets them. The path arrives
+/// URL-encoded (a space as `%20`), hence `unescape`. The trailing `/` on the
 /// handler keeps a Windows drive letter (`C:/www/...`) apart from the
 /// balancer name.
 fn apache_php(root: &str, pool: &str) -> String {
@@ -361,9 +364,9 @@ fn apache_php(root: &str, pool: &str) -> String {
          <FilesMatch \"\\.php$\">\n        \
          SetHandler \"proxy:balancer://{upstream}/\"\n        \
          ProxyFCGIBackendType GENERIC\n        \
-         ProxyFCGISetEnvIf \"reqenv('SCRIPT_FILENAME') =~ m#^/+([A-Za-z]:/.*)$#\" SCRIPT_FILENAME \"$1\"\n        \
-         ProxyFCGISetEnvIf \"reqenv('SCRIPT_FILENAME') =~ m#^//+(.*)$#\" SCRIPT_FILENAME \"/$1\"\n        \
-         ProxyFCGISetEnvIf \"reqenv('SCRIPT_FILENAME') =~ m#^{literal}(/.*)$#\" SCRIPT_NAME \"$1\"\n        \
+         ProxyFCGISetEnvIf \"unescape(reqenv('SCRIPT_FILENAME')) =~ m#^/+([A-Za-z]:/.*)$#\" SCRIPT_FILENAME \"$1\"\n        \
+         ProxyFCGISetEnvIf \"unescape(reqenv('SCRIPT_FILENAME')) =~ m#^//+(.*)$#\" SCRIPT_FILENAME \"/$1\"\n        \
+         ProxyFCGISetEnvIf \"unescape(reqenv('SCRIPT_FILENAME')) =~ m#^{literal}(/.*)$#\" SCRIPT_NAME \"$1\"\n        \
          ProxyFCGISetEnvIf \"true\" !PATH_INFO\n        \
          ProxyFCGISetEnvIf \"true\" !PATH_TRANSLATED\n        \
          ProxyFCGISetEnvIf \"reqenv('REQUEST_URI') =~ m#^[^?]*?\\.php(/[^?]*)#\" PATH_INFO \"$1\"\n    \
@@ -448,6 +451,18 @@ mod tests {
         assert!(s.validate().is_err());
         s.root = dir.path().join("$host");
         assert!(s.validate().is_err());
+        // Common in Windows user names and folders, and safe in quotes.
+        for fine in ["O'Brien", "a;b", "{x}", "50% off", "#tag"] {
+            s.root = dir.path().join(fine);
+            s.validate().expect(fine);
+        }
+        if !cfg!(windows) {
+            s.root = dir.path().join("odd\\");
+            assert!(
+                s.validate().is_err(),
+                "a backslash would escape the closing quote"
+            );
+        }
 
         let mut s = ok.clone();
         s.php = Some("eight".into());
@@ -500,7 +515,9 @@ mod tests {
         // A `#` in the root cannot end the regex early.
         let php = apache_php("C:/www/a#b/", "php-8.3");
         assert!(
-            php.contains("m#^\\QC:/www/a\\E\\x23\\Qb\\E(/.*)$#"),
+            php.contains(
+                "unescape(reqenv('SCRIPT_FILENAME')) =~ m#^\\QC:/www/a\\E\\x23\\Qb\\E(/.*)$#"
+            ),
             "{php}"
         );
     }

@@ -92,7 +92,7 @@ try {
     Write-Host $text
     if ($text -notmatch "# BEGIN javal-env $sid") { Fail "no block for $sid" }
     if ($text -notmatch "127\.0\.0\.1\s+shop\.test") { Fail "shop.test missing" }
-    if ($text -notmatch "::1\s+shop\.test") { Fail "shop.test (::1) missing" }
+    if ($text -match "::1\s+shop\.test") { Fail "shop.test must not map to ::1 (servers listen on 127.0.0.1)" }
     if (-not (Resolves "shop.test")) { Fail "shop.test does not resolve to 127.0.0.1" }
     $s = Jve helper status
     if ($s -notmatch "running" -or $s -notmatch "shop\.test") { Fail "status does not show shop.test" }

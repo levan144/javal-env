@@ -83,7 +83,23 @@ pub fn load_sites(paths: &Paths) -> Result<Vec<Site>> {
     Ok(all)
 }
 
+/// Whether the PHP module is on.
+fn php_on(paths: &Paths) -> bool {
+    Config::load(&paths.config_file())
+        .map(|c| c.enabled_modules().iter().any(|m| m == "ge.javal.env.php"))
+        .unwrap_or(false)
+}
+
+/// PHP versions that can serve sites: none while the PHP module is off, so
+/// sites then get the "no PHP" config (503) instead of a dead pool (502).
 fn installed_php(paths: &Paths) -> Result<Vec<String>> {
+    if !php_on(paths) {
+        return Ok(Vec::new());
+    }
+    all_installed_php(paths)
+}
+
+fn all_installed_php(paths: &Paths) -> Result<Vec<String>> {
     installed_versions(&paths.versions_dir(), "php")
         .map_err(|e| InstallError::Failed(format!("reading installed PHP versions: {e}")))
 }
@@ -185,7 +201,8 @@ pub fn pool_by_name(paths: &Paths, name: &str) -> Result<Pool> {
         .and_then(Version::parse)
         .filter(|v| v.parts().len() == 2)
         .ok_or_else(not_found)?;
-    let installed = installed_php(paths)?;
+    // The caller checks the module and says so if it is off.
+    let installed = all_installed_php(paths)?;
     pool_for(paths, &minor, &installed, workers(paths)?).ok_or_else(|| {
         InstallError::NotFound(format!(
             "PHP {} is not installed; try `jve install php {}`",
@@ -201,9 +218,13 @@ fn info(site: &Site, installed: &[String], paths: &Paths, n: u16) -> SiteInfo {
     }
     let pool = site_pool(paths, site, installed, n);
     if let (Some(php), None) = (&site.php, &pool) {
-        warnings.push(format!(
-            "PHP {php} is not installed, so .php files answer 503; try `jve install php {php}`"
-        ));
+        warnings.push(if php_on(paths) {
+            format!(
+                "PHP {php} is not installed, so .php files answer 503; try `jve install php {php}`"
+            )
+        } else {
+            "the PHP module is off, so .php files answer 503; try `jve enable php`".to_owned()
+        });
     }
     if let Some(w) = server_missing(paths, site.server()) {
         warnings.push(w);
@@ -271,6 +292,15 @@ pub fn add(paths: &Paths, p: SiteAddParams) -> Result<SiteInfo> {
             .filter(|s| !s.is_empty() && s != site::SERVERS[0]),
     };
     site.validate().map_err(site_err)?;
+    // Apache hands php-cgi the file path URL-encoded and the config decodes
+    // it, so a literal `%` in the folder cannot survive. Checked only when
+    // adding: a site saved before stays loadable.
+    if site.server() == "apache" && site.root.to_string_lossy().contains('%') {
+        return Err(InstallError::Invalid(format!(
+            "folder {} contains `%`, which Apache sites cannot use; serve it with Nginx",
+            site.root.display()
+        )));
+    }
     if !site.root.is_dir() {
         return Err(InstallError::Invalid(format!(
             "folder {} does not exist",
@@ -343,6 +373,15 @@ pub fn remove(paths: &Paths, name: &str) -> Result<()> {
     }
 }
 
+/// What [`render_sites`] wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rendered {
+    /// Whether the sites listen on HTTPS (asked for, and certificates worked).
+    pub https: bool,
+    /// Problems worth showing; none of them took the sites down.
+    pub warnings: Vec<String>,
+}
+
 /// Write the config of every site that `server` (`nginx` or `apache`)
 /// serves into `<server state>/sites/`, replacing the files written before.
 /// With `https`, sites also listen on the HTTPS port with certificates from
@@ -354,7 +393,7 @@ pub fn render_sites(
     server_state: &Path,
     server_version: &Path,
     https: bool,
-) -> Result<Vec<String>> {
+) -> Result<Rendered> {
     let dir = server_state.join("sites");
     let io = |what: &Path| {
         let what = what.display().to_string();
@@ -367,7 +406,10 @@ pub fn render_sites(
         let names: Vec<(String, String)> =
             all.iter().map(|s| (s.name.clone(), s.domain())).collect();
         match tls::ensure(paths, &names) {
-            Ok(()) => true,
+            Ok(notes) => {
+                warnings.extend(notes);
+                true
+            }
             Err(e) => {
                 warnings.push(format!("HTTPS is off: {e}"));
                 false
@@ -433,7 +475,7 @@ pub fn render_sites(
     }
     let path = dir.join(UPSTREAMS_FILE);
     fs::write(&path, upstreams).map_err(io(&path))?;
-    Ok(warnings)
+    Ok(Rendered { https, warnings })
 }
 
 /// Specs for every worker of `pool`. Writes the pool's managed `php.ini`
@@ -602,6 +644,15 @@ mod tests {
         assert!(conf.contains("phpmyadmin.test"));
         assert!(pma.join("config.inc.php").is_file());
 
+        // A phpMyAdmin problem is a warning, and does not cost HTTPS.
+        fs::remove_file(pma.join("config.inc.php")).expect("rm");
+        fs::create_dir(pma.join("config.inc.php")).expect("dir in the way");
+        let r = render_sites(&paths, "nginx", &state, dir.path(), true).expect("render");
+        assert!(r.https);
+        assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+        assert!(r.warnings[0].contains("phpMyAdmin config"));
+        fs::remove_dir(pma.join("config.inc.php")).expect("rmdir");
+
         // It cannot be removed as a site.
         let err = remove(&paths, "phpmyadmin").expect_err("built in");
         assert!(err.to_string().contains("jve disable phpmyadmin"), "{err}");
@@ -617,6 +668,16 @@ mod tests {
         assert_eq!(found[0].name, "tools");
         assert_eq!(found[0].module, None);
         remove(&paths, "tools").expect("remove");
+
+        // Apache cannot serve a folder with `%`; Nginx can.
+        let pct = dir.path().join("50% off");
+        fs::create_dir_all(&pct).expect("pct");
+        let mut p = params("pct", &pct, None);
+        p.server = Some("apache".into());
+        let err = add(&paths, p).expect_err("apache refuses %");
+        assert!(err.to_string().contains("Nginx"), "{err}");
+        add(&paths, params("pct", &pct, None)).expect("nginx takes %");
+        remove(&paths, "pct").expect("remove");
 
         // Or its name.
         add(&paths, params("phpmyadmin", &www, None)).expect("own phpmyadmin");
