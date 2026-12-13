@@ -54,7 +54,8 @@ A registry is two static files under a base URL (default
 
 - `index.json`: `schema`, `serial`, `expires` (unix seconds) and
   `tools.<tool>.versions[].platforms.<os-arch>` = `{ url, sha256, size, format }`.
-  Artifact URLs are `https://` or relative to the base URL.
+  The platform `any` is for archives that fit every platform (phpMyAdmin); an entry for
+  this platform wins over it. Artifact URLs are `https://` or relative to the base URL.
 - `index.json.sig`: `{ "signatures": [{ "key_id", "signature" }] }`, Ed25519 over the
   exact bytes of `index.json`. `key_id` is the first 8 bytes of SHA-256 of the public key.
 
@@ -310,6 +311,22 @@ background polling). A pool starts all or nothing; a pool that cannot start is r
 warning (on the `services.start` result or the `sites.*` result) and never keeps Nginx or
 the other pools down. A broken site file is a warning in `services.list` too, not an error. `services.list` shows one entry per pool; `jve start php-8.2` starts a pool
 by hand. Service names starting with `php-` are reserved for pools.
+
+### Built-in sites (phpMyAdmin)
+
+With the phpMyAdmin module on and a version installed, `sites.list` (and the hosts file,
+TLS and pools) also has a site `phpmyadmin` (`phpmyadmin.test`, Nginx, PHP `latest`, root =
+newest installed version). It has no file in `sites/`; `SiteInfo.module` names its module
+and `sites.remove` refuses it. A user site with that name or domain wins, so a user can
+always override it. Turning the module on or off, or installing or removing a version,
+writes the sites again and syncs the hosts file, like a site change.
+
+Each time the site is written the daemon writes `config.inc.php` into the version folder
+(owner-only): cookie auth, `127.0.0.1` and the MariaDB manifest port, `AllowNoPassword`
+false, `VersionCheck` false (no call home), `TempDir` in `services/phpmyadmin/tmp`, and an
+`include` of `services/phpmyadmin/config.user.inc.php` if present. The cookie secret
+(32 random bytes, hex in `services/phpmyadmin/blowfish`, owner-only) is made once, so
+sign-ins survive upgrades. The archive comes through the signed registry like every tool.
 
 ## HTTPS (local CA)
 

@@ -425,6 +425,10 @@ pub struct SiteInfo {
     /// Problems that keep the site from working (missing root, PHP not installed).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Module id of a built-in site (phpMyAdmin), which comes and goes with
+    /// its module and cannot be removed with `sites.remove`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

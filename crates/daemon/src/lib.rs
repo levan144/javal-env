@@ -9,6 +9,7 @@ pub mod dbauth;
 pub mod hosts;
 pub mod installer;
 pub mod modules;
+pub mod phpmyadmin;
 pub mod process;
 pub mod services;
 pub mod sites;
@@ -230,13 +231,17 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
                 let _guard = state.changes.lock().await;
                 let paths = state.paths.clone();
                 let shim = state.shim_exe.clone();
-                blocking(move || {
+                let tool = p.tool.clone();
+                let r = blocking(move || {
                     let r = installer::install(&paths, &p.tool, p.version.as_deref())?;
                     modules::sync_shims_or_warn(&paths, shim.as_deref());
                     Ok(r)
                 })
-                .await
-                .and_then(to_value)
+                .await;
+                if r.is_ok() {
+                    sites_after_tool_change(state, &tool).await;
+                }
+                r.and_then(to_value)
             }
             Err(e) => Err(e),
         },
@@ -261,13 +266,17 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
                 }
                 let paths = state.paths.clone();
                 let shim = state.shim_exe.clone();
-                blocking(move || {
+                let tool = p.tool.clone();
+                let r = blocking(move || {
                     installer::remove(&paths, &p.tool, &p.version)?;
                     modules::sync_shims_or_warn(&paths, shim.as_deref());
                     Ok(())
                 })
-                .await
-                .map(|()| Value::Null)
+                .await;
+                if r.is_ok() {
+                    sites_after_tool_change(state, &tool).await;
+                }
+                r.map(|()| Value::Null)
             }
             Err(e) => Err(e),
         },
@@ -301,6 +310,9 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
                                 warn!(problem = %p, "PHP pools after turning a module off");
                             }
                         }
+                    }
+                    if let Ok(m) = &r {
+                        sites_after_tool_change(state, &m.tool).await;
                     }
                     r.and_then(to_value)
                 }
@@ -661,6 +673,26 @@ async fn sync_pools(state: &State, starting: Option<&str>) -> Vec<String> {
         }
     }
     problems
+}
+
+/// After `tool` was installed, removed, turned on or off: if sites depend
+/// on it (phpMyAdmin brings a built-in site that runs on the newest PHP;
+/// PHP sites answer 503 until their PHP is installed), write the sites
+/// again and update the hosts file. Problems are logged; the change itself
+/// already happened.
+async fn sites_after_tool_change(state: &State, tool: &str) {
+    if tool != phpmyadmin::NAME && tool != "php" {
+        return;
+    }
+    for p in apply_sites(state).await {
+        warn!(problem = %p, tool, "sites after a tool change");
+    }
+    if tool == phpmyadmin::NAME {
+        let st = hosts::sync(&state.paths, &state.helper()).await;
+        for w in st.warnings {
+            warn!(problem = %w, "hosts after a phpMyAdmin change");
+        }
+    }
 }
 
 /// After a site change: if a web server runs, rewrite its site files,

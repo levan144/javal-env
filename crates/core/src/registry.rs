@@ -123,6 +123,17 @@ pub struct SignatureEntry {
     pub signature: String,
 }
 
+/// Platform key for archives that run anywhere (phpMyAdmin and other PHP
+/// or script tools). A platform's own archive wins over it.
+pub const ANY_PLATFORM: &str = "any";
+
+/// The archive of `v` for `platform`, else its [`ANY_PLATFORM`] one.
+fn artifact_for<'a>(v: &'a VersionEntry, platform: &str) -> Option<&'a Artifact> {
+    v.platforms
+        .get(platform)
+        .or_else(|| v.platforms.get(ANY_PLATFORM))
+}
+
 /// Platform key for this build, e.g. `windows-x86_64`.
 pub fn current_platform() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
@@ -272,7 +283,7 @@ impl Index {
             .map(|t| {
                 t.versions
                     .iter()
-                    .filter(|v| v.platforms.contains_key(platform))
+                    .filter(|v| artifact_for(v, platform).is_some())
                     .filter_map(|v| Version::parse(&v.version))
                     .collect()
             })
@@ -295,7 +306,7 @@ impl Index {
             .iter()
             .filter_map(|v| {
                 let parsed = Version::parse(&v.version)?;
-                let artifact = v.platforms.get(platform)?;
+                let artifact = artifact_for(v, platform)?;
                 request.matches(&parsed).then_some((parsed, v, artifact))
             })
             .max_by(|a, b| a.0.cmp(&b.0))
@@ -333,6 +344,13 @@ mod tests {
                     { "version": "8.3.14", "platforms": { PLATFORM: { "url": "php/php-8.3.14.zip", "sha256": sha, "size": 10 } } },
                     { "version": "8.3.9", "platforms": { PLATFORM: { "url": "https://example.test/php-8.3.9.zip", "sha256": sha, "size": 10 } } },
                     { "version": "8.4.1", "platforms": { "linux-x86_64": { "url": "php-8.4.1.zip", "sha256": sha, "size": 10 } } }
+                ]},
+                "phpmyadmin": { "versions": [
+                    { "version": "5.2.2", "platforms": { "any": { "url": "pma-5.2.2.zip", "sha256": sha, "size": 10 } } },
+                    { "version": "5.2.3", "platforms": {
+                        "any": { "url": "pma-any.zip", "sha256": sha, "size": 10 },
+                        PLATFORM: { "url": "pma-own.zip", "sha256": sha, "size": 10 }
+                    } }
                 ]}
             }
         }))
@@ -363,6 +381,21 @@ mod tests {
             index.find("php", &req, PLATFORM).is_none(),
             "8.4 has no windows build"
         );
+        // Platform-independent archives serve every platform; an own one wins.
+        assert_eq!(
+            index.versions("phpmyadmin", "freebsd-riscv"),
+            vec!["5.2.3", "5.2.2"]
+        );
+        let any = VersionRequest::parse("latest").expect("req");
+        let (v, a) = index.find("phpmyadmin", &any, PLATFORM).expect("found");
+        assert_eq!(
+            (v.version.as_str(), a.url.as_str()),
+            ("5.2.3", "pma-own.zip")
+        );
+        let (_, a) = index
+            .find("phpmyadmin", &any, "freebsd-riscv")
+            .expect("any");
+        assert_eq!(a.url, "pma-any.zip");
     }
 
     #[test]

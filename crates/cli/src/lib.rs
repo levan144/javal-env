@@ -709,6 +709,9 @@ fn print_site(s: &SiteInfo) {
     if !s.https_url.is_empty() {
         println!("{:<16} {}", "", s.https_url);
     }
+    if let Some(m) = &s.module {
+        println!("{:<16} built in, from module {m}", "");
+    }
     for w in &s.warnings {
         println!("  warning: {w}");
     }

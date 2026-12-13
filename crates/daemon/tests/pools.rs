@@ -28,7 +28,8 @@ fn main() {
     rt.block_on(pools_follow_sites());
     rt.block_on(failed_pool_does_not_block_reload());
     rt.block_on(pools_follow_each_server());
-    println!("pools: 3 tests passed");
+    rt.block_on(phpmyadmin_follows_its_module());
+    println!("pools: 4 tests passed");
 }
 
 fn fake(args: &[String]) -> ! {
@@ -330,6 +331,84 @@ async fn pools_follow_each_server() {
     // Apache stops: nothing needs it any more.
     let r = call(&state, method::SERVICES_STOP, json!({"service": "apache"})).await;
     assert!(r.error.is_none(), "{r:?}");
+    assert!(workers(&state).await.is_empty());
+    state.supervisor().stop_all().await;
+}
+
+/// The built-in phpMyAdmin site comes and goes with its module and its
+/// installed versions, and the running server follows.
+async fn phpmyadmin_follows_its_module() {
+    let (_tmp, state, paths, _www) = setup().await;
+    exe(&paths.versions_dir().join("php").join("8.3.9"), "php-cgi");
+    let pma = paths.versions_dir().join("phpmyadmin").join("5.2.2");
+    std::fs::create_dir_all(&pma).expect("phpmyadmin");
+    start_fake_nginx(&state, &paths).await;
+    let site_conf = paths
+        .data_dir()
+        .join("services/nginx/sites/site-phpmyadmin.conf");
+    let names = |r: Response| -> Vec<String> {
+        let list: javal_env_core::rpc::SitesResult =
+            serde_json::from_value(r.result.expect("sites")).expect("sites");
+        list.sites.into_iter().map(|s| s.name).collect()
+    };
+
+    let r = call(
+        &state,
+        method::MODULES_ENABLE,
+        json!({"module": "phpmyadmin"}),
+    )
+    .await;
+    assert!(r.error.is_none(), "{r:?}");
+    assert_eq!(
+        names(call(&state, method::SITES_LIST, json!({})).await),
+        ["phpmyadmin"]
+    );
+    assert!(site_conf.is_file(), "site written on enable");
+    assert!(pma.join("config.inc.php").is_file(), "config written");
+    assert_eq!(workers(&state).await, ["php-8.3-w1", "php-8.3-w2"]);
+    let r = call(&state, method::HOSTS_STATUS, json!({})).await;
+    let st: javal_env_core::rpc::HostsStatus =
+        serde_json::from_value(r.result.expect("hosts")).expect("hosts");
+    assert_eq!(st.wanted, ["phpmyadmin.test"]);
+
+    let r = call(&state, method::SITES_REMOVE, json!({"name": "phpmyadmin"})).await;
+    assert_eq!(r.error.expect("built in").code, code::INVALID_PARAMS);
+
+    let r = call(
+        &state,
+        method::VERSIONS_REMOVE,
+        json!({"tool": "phpmyadmin", "version": "5.2.2"}),
+    )
+    .await;
+    assert!(r.error.is_none(), "{r:?}");
+    assert!(names(call(&state, method::SITES_LIST, json!({})).await).is_empty());
+    assert!(!site_conf.exists(), "site dropped with its last version");
+    assert!(workers(&state).await.is_empty(), "pool stopped");
+
+    std::fs::create_dir_all(&pma).expect("phpmyadmin again");
+    let r = call(
+        &state,
+        method::MODULES_DISABLE,
+        json!({"module": "phpmyadmin"}),
+    )
+    .await;
+    assert!(r.error.is_none(), "{r:?}");
+    let r = call(
+        &state,
+        method::MODULES_ENABLE,
+        json!({"module": "phpmyadmin"}),
+    )
+    .await;
+    assert!(r.error.is_none(), "{r:?}");
+    assert!(site_conf.is_file(), "back on enable");
+    let r = call(
+        &state,
+        method::MODULES_DISABLE,
+        json!({"module": "phpmyadmin"}),
+    )
+    .await;
+    assert!(r.error.is_none(), "{r:?}");
+    assert!(!site_conf.exists(), "gone on disable");
     assert!(workers(&state).await.is_empty());
     state.supervisor().stop_all().await;
 }
