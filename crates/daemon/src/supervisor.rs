@@ -402,10 +402,15 @@ async fn graceful_stop(spec: &ServiceSpec, current: &mut Spawned, timeout: Durat
             .stderr(Stdio::null());
         prepare(&mut cmd);
         match cmd.spawn() {
-            Ok(mut c) => {
-                asked = true;
-                let _ = tokio::time::timeout(timeout, c.wait()).await;
-            }
+            Ok(mut c) => match tokio::time::timeout(timeout, c.wait()).await {
+                // A stop command that fails at once (no pid file yet, stale
+                // state) falls back to the plain stop below instead of
+                // waiting out the whole timeout.
+                Ok(Ok(status)) if !status.success() => {
+                    warn!(service = %spec.name, %status, "stop command failed");
+                }
+                _ => asked = true,
+            },
             Err(e) => warn!(service = %spec.name, error = %e, "stop command failed"),
         }
     }

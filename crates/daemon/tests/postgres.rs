@@ -63,17 +63,30 @@ fn fake_initdb() -> ! {
 
 fn fake_server() -> ! {
     let data = PathBuf::from(after("-D").expect("-D"));
-    let conf = after("-c")
-        .and_then(|c| c.strip_prefix("config_file=").map(PathBuf::from))
+    // `-c name=value` settings, in order.
+    let args: Vec<String> = std::env::args().collect();
+    let settings: Vec<&str> = args
+        .windows(2)
+        .filter(|w| w[0] == "-c")
+        .map(|w| w[1].as_str())
+        .collect();
+    let conf = settings
+        .iter()
+        .find_map(|c| c.strip_prefix("config_file="))
         .expect("-c config_file=");
-    let text = std::fs::read_to_string(&conf).expect("postgresql.conf");
-    // The forced port comes after initdb's include, so it wins.
-    let port = text
-        .lines()
-        .rev()
-        .find_map(|l| l.trim().strip_prefix("port = "))
-        .expect("port line");
-    assert!(text.contains("listen_addresses = '127.0.0.1'"));
+    assert!(
+        std::fs::read_to_string(conf)
+            .expect("conf")
+            .contains("include_dir = 'conf.d'")
+    );
+    assert!(
+        settings.contains(&"listen_addresses=127.0.0.1"),
+        "{settings:?}"
+    );
+    let port = settings
+        .iter()
+        .find_map(|c| c.strip_prefix("port="))
+        .expect("-c port=");
     let listener = std::net::TcpListener::bind(format!("127.0.0.1:{port}")).expect("bind");
     listener.set_nonblocking(true).expect("nonblocking");
     let stop = data.join("fake-stop");
@@ -158,5 +171,39 @@ async fn first_start_inits_and_pg_ctl_stops() {
         svc.join("data/fake-stopped-cleanly").exists(),
         "pg_ctl was not used"
     );
+
+    // A newer major does not take over a data folder made by an older one.
+    let newer = paths.versions_dir().join("postgresql/17.2/bin");
+    for name in ["postgres", "initdb", "pg_ctl"] {
+        exe(&newer, name);
+    }
+    let r = call(&state, method::SERVICES_START).await;
+    let info: ServiceInfo = serde_json::from_value(r.result.expect("started")).expect("info");
+    assert_eq!(info.version.as_deref(), Some("16.4"), "{info:?}");
+    assert!(call(&state, method::SERVICES_STOP).await.error.is_none());
+    std::fs::remove_dir_all(paths.versions_dir().join("postgresql/16.4")).expect("rm 16");
+    let e = call(&state, method::SERVICES_START)
+        .await
+        .error
+        .expect("no 16");
+    assert!(
+        e.message.contains("jve install postgresql 16"),
+        "{}",
+        e.message
+    );
+
+    // A data folder that is not a database is never deleted.
+    std::fs::remove_file(svc.join("data/PG_VERSION")).expect("rm PG_VERSION");
+    std::fs::write(svc.join("data/precious.txt"), "keep").expect("file");
+    let e = call(&state, method::SERVICES_START)
+        .await
+        .error
+        .expect("refused");
+    assert!(
+        e.message.contains("not a PostgreSQL data folder"),
+        "{}",
+        e.message
+    );
+    assert!(svc.join("data/precious.txt").exists());
     state.supervisor().stop_all().await;
 }

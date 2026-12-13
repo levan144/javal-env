@@ -9,9 +9,17 @@ binaries = ["psql", "postgres", "pg_ctl", "initdb", "pg_dump", "pg_restore"]
 [[services]]
 name = "postgresql"
 binary = "postgres"
-# The daemon writes postgresql.conf (port and address forced last) and
-# creates the data folder with initdb on the first start.
-args = ["-D", "{state}/data", "-c", "config_file={state}/postgresql.conf"]
+# The daemon writes postgresql.conf and creates the data folder with initdb
+# on the first start. Port and address are command-line settings because
+# those win over every config file, including ALTER SYSTEM's
+# postgresql.auto.conf. Keep the port equal to `ports`.
+args = [
+    "-D", "{state}/data",
+    "-c", "config_file={state}/postgresql.conf",
+    "-c", "port=5432",
+    "-c", "listen_addresses=127.0.0.1",
+    "-c", "unix_socket_directories=",
+]
 # pg_ctl asks for a fast shutdown (also on Windows, where there are no signals).
 stop_binary = "pg_ctl"
 stop_args = ["stop", "-D", "{state}/data", "-m", "fast", "-s"]
