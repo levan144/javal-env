@@ -484,6 +484,14 @@ pub async fn create(paths: &Paths, sup: &Supervisor, p: DbCreateParams) -> Resul
         Some((user, _)) => user_exists(&server, user).await?,
         None => false,
     };
+    if user_existed && p.require_new_user {
+        return Err(InstallError::Invalid(format!(
+            "user `{}` already exists in {}; choose another name (changing its password \
+             needs more rights)",
+            p.user.as_deref().unwrap_or_default(),
+            p.service
+        )));
+    }
     match (kind, user_pw) {
         (Kind::MariaDb, user_pw) => {
             run_sql(&server, &mariadb_create_db_sql(db)).await?;

@@ -39,12 +39,25 @@ fn shim_as(home: &Path, name: &str) -> PathBuf {
 fn run(home: &Path, shim: &Path) -> std::process::Output {
     // Both stand-ins exit with code 3, which proves the real binary ran and
     // its exit code came back through the shim.
-    Command::new(shim)
-        .args(["/c", "exit", "3"])
-        .current_dir(home)
-        .env("JAVAL_ENV_HOME", home)
-        .output()
-        .expect("run shim")
+    //
+    // On Linux, a file just written by this process can be briefly held open
+    // by a child forked from another test thread, so exec fails with "text
+    // file busy". Retry a few times instead of failing the test.
+    let mut tries = 0;
+    loop {
+        match Command::new(shim)
+            .args(["/c", "exit", "3"])
+            .current_dir(home)
+            .env("JAVAL_ENV_HOME", home)
+            .output()
+        {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 20 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            other => return other.expect("run shim"),
+        }
+    }
 }
 
 #[test]
