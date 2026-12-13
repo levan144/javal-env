@@ -118,6 +118,17 @@ enum Cmd {
     },
     /// Live CPU and memory of running services (Ctrl+C to stop).
     Top,
+    /// Run the MCP server on stdin/stdout, for AI agents (Claude, Cursor, ...).
+    ///
+    /// Add it to the agent's MCP settings as the command `jve` with the
+    /// arguments `mcp`. Every call is logged to `<data>/logs/mcp-audit.log`.
+    Mcp {
+        /// What the agent may do: `read` (look only), `change` (also run
+        /// services, sites, modules, installs, new databases) or `full` (also
+        /// superuser passwords, removals, HTTPS trust, hosts helper).
+        #[arg(long, default_value = "change", env = "JAVAL_ENV_MCP_ALLOW")]
+        allow: javal_env_mcp::Level,
+    },
     /// List sites.
     Sites,
     /// Add or remove a site.
@@ -552,6 +563,17 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     print_lines(&lines, cli.json)?;
                 }
             }
+        }
+        Cmd::Mcp { allow } => {
+            // stdout belongs to the protocol: nothing else may print there.
+            javal_env_mcp::serve_stdio(javal_env_mcp::Options {
+                endpoint,
+                daemon: launch::daemon_next_to_current_exe().ok(),
+                level: allow,
+                audit: paths.logs_dir().join("mcp-audit.log"),
+            })
+            .await?;
+            Ok(ExitCode::SUCCESS)
         }
         Cmd::Top => {
             let mut c = client(&endpoint).await?;
@@ -1058,6 +1080,25 @@ mod tests {
         );
         let c = Cli::try_parse_from(["jve", "restart", "nginx"]).expect("restart");
         assert!(matches!(c.command, Cmd::Restart { service } if service == "nginx"));
+    }
+
+    #[test]
+    fn mcp_command_parses() {
+        let c = Cli::try_parse_from(["jve", "mcp", "--allow", "read"]).expect("mcp");
+        assert!(matches!(
+            c.command,
+            Cmd::Mcp {
+                allow: javal_env_mcp::Level::Read
+            }
+        ));
+        let c = Cli::try_parse_from(["jve", "mcp", "--allow", "full"]).expect("mcp full");
+        assert!(matches!(
+            c.command,
+            Cmd::Mcp {
+                allow: javal_env_mcp::Level::Full
+            }
+        ));
+        assert!(Cli::try_parse_from(["jve", "mcp", "--allow", "admin"]).is_err());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/daemon", "crates/cli", "crates/shim", "crates/helper", "crates/app"]
+members = ["crates/core", "crates/daemon", "crates/cli", "crates/shim", "crates/helper", "crates/app",
+    "crates/mcp"]
 
 [workspace.package]
 version = "0.0.1"
@@ -13,6 +14,7 @@ authors = ["Javal"]
 
 [workspace.dependencies]
 javal-env-core = { path = "crates/core", version = "0.0.1" }
+javal-env-mcp = { path = "crates/mcp", version = "0.0.1" }
 anyhow = "1"
 clap = { version = "4.5", features = ["derive", "env"] }
 serde = { version = "1", features = ["derive"] }

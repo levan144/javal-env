@@ -178,6 +178,31 @@ The CA can only sign `.test` and `.localhost` names, so even if its key leaked i
 be used to impersonate real websites. Chrome and Edge use the Windows certificate store;
 in Firefox set `security.enterprise_roots.enabled` to `true` in `about:config`.
 
+### AI agents (MCP)
+
+`jve mcp` is an MCP server, so AI agents can check status, read logs, start services, add
+sites and create databases. Add it to your agent's MCP settings, for example in Claude
+Desktop's `claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "javal-env": { "command": "jve", "args": ["mcp"] }
+  }
+}
+```
+
+Choose how much the agent may do with `--allow`:
+
+| Level | Allows |
+| --- | --- |
+| `read` | Status, logs, metrics, sites, modules, versions, database info (no passwords) |
+| `change` (default) | Also start/stop services, add/remove sites, modules on/off, install versions, create databases |
+| `full` | Also change superuser passwords, remove versions, trust the local CA, install the hosts helper |
+
+Database superuser passwords are masked in everything the agent sees below `full`. Every
+call is written to `logs/mcp-audit.log` in the data folder.
+
 ### Installing versions
 
 The daemon starts on its own when a command needs it.
