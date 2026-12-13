@@ -4,6 +4,7 @@
 // `unsafe` is denied except in `process`, which wraps OS process APIs.
 #![deny(unsafe_code)]
 
+pub mod dbadmin;
 pub mod dbauth;
 pub mod hosts;
 pub mod installer;
@@ -20,9 +21,10 @@ use std::time::{Duration, Instant};
 use javal_env_core::ipc::{IpcError, Listener, ServerStream, read_message, write_message};
 use javal_env_core::paths::Paths;
 use javal_env_core::rpc::{
-    Id, InstallParams, InstalledResult, LogsParams, LogsResult, ModuleParams, ModulesResult,
-    PingResult, RemoveParams, Request, Response, RpcError, ServiceParams, ServicesResult,
-    SiteAddParams, SiteParams, SiteRemoved, SitesResult, StatusResult, ToolFilter, code, method,
+    DbCreateParams, DbPasswordParams, Id, InstallParams, InstalledResult, LogsParams, LogsResult,
+    ModuleParams, ModulesResult, PingResult, RemoveParams, Request, Response, RpcError,
+    ServiceParams, ServicesResult, SiteAddParams, SiteParams, SiteRemoved, SitesResult,
+    StatusResult, ToolFilter, code, method,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -400,6 +402,20 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
                     .await
                     .and_then(to_value)
             }
+            Err(e) => Err(e),
+        },
+        method::DB_SET_PASSWORD => match params::<DbPasswordParams>(req.params) {
+            Ok(p) => dbadmin::set_password(&state.paths, &state.supervisor, p)
+                .await
+                .map_err(rpc_err)
+                .and_then(to_value),
+            Err(e) => Err(e),
+        },
+        method::DB_CREATE => match params::<DbCreateParams>(req.params) {
+            Ok(p) => dbadmin::create(&state.paths, &state.supervisor, p)
+                .await
+                .map_err(rpc_err)
+                .and_then(to_value),
             Err(e) => Err(e),
         },
         method::TLS_STATUS => {

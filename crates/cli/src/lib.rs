@@ -15,10 +15,10 @@ use javal_env_core::paths::Paths;
 use javal_env_core::registry::{SignatureFile, key_id, sign};
 use javal_env_core::resolve::resolve_binary;
 use javal_env_core::rpc::{
-    AvailableResult, DbCredentials, HostsStatus, InstallParams, InstallResult, InstalledResult,
-    LogsParams, LogsResult, ModuleInfo, ModuleParams, ModulesResult, RemoveParams, ServiceInfo,
-    ServiceParams, ServicesResult, SiteAddParams, SiteInfo, SiteParams, SiteRemoved, SitesResult,
-    StatusResult, TlsStatus, ToolFilter, method,
+    AvailableResult, DbCreateParams, DbCredentials, DbPasswordParams, HostsStatus, InstallParams,
+    InstallResult, InstalledResult, LogsParams, LogsResult, ModuleInfo, ModuleParams,
+    ModulesResult, RemoveParams, ServiceInfo, ServiceParams, ServicesResult, SiteAddParams,
+    SiteInfo, SiteParams, SiteRemoved, SitesResult, StatusResult, TlsStatus, ToolFilter, method,
 };
 use serde_json::Value;
 
@@ -97,10 +97,13 @@ enum Cmd {
     Stop { service: String },
     /// Restart a service.
     Restart { service: String },
-    /// Show how to connect to a database: host, port, user and password.
+    /// Show how to connect to a database, change a password or create a
+    /// database.
     Db {
         /// `mariadb` or `postgresql`.
         service: String,
+        #[command(subcommand)]
+        action: Option<DbCmd>,
     },
     /// Show the end of a service's log.
     Logs {
@@ -143,6 +146,30 @@ enum HelperCmd {
     Uninstall,
     /// Send every site name to the helper again.
     Sync,
+}
+
+#[derive(Debug, Subcommand)]
+enum DbCmd {
+    /// Change a password (root / postgres unless --user). Before the first
+    /// start, sets the password the database is created with.
+    Password {
+        /// New password; a random one when omitted.
+        password: Option<String>,
+        /// User whose password changes.
+        #[arg(long)]
+        user: Option<String>,
+    },
+    /// Create a database, and with --user a user that may only use it.
+    Create {
+        /// Database name: a-z, 0-9 and `_`.
+        database: String,
+        /// User to create (or reset) with all rights on this database.
+        #[arg(long)]
+        user: Option<String>,
+        /// Password for --user; a random one when omitted.
+        #[arg(long, requires = "user")]
+        password: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Subcommand)]
@@ -435,19 +462,44 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Db { service } => {
+        Cmd::Db { service, action } => {
             let mut c = client(&endpoint).await?;
-            let d: DbCredentials = c
-                .call_as(
+            let (m, p) = match action {
+                None => (
                     method::DB_CREDENTIALS,
                     serde_json::to_value(ServiceParams { service })?,
-                )
-                .await?;
+                ),
+                Some(DbCmd::Password { password, user }) => (
+                    method::DB_SET_PASSWORD,
+                    serde_json::to_value(DbPasswordParams {
+                        service,
+                        user,
+                        password,
+                    })?,
+                ),
+                Some(DbCmd::Create {
+                    database,
+                    user,
+                    password,
+                }) => (
+                    method::DB_CREATE,
+                    serde_json::to_value(DbCreateParams {
+                        service,
+                        database,
+                        user,
+                        password,
+                    })?,
+                ),
+            };
+            let d: DbCredentials = c.call_as(m, p).await?;
             if cli.json {
                 println!("{}", serde_json::to_string(&d)?);
             } else {
                 println!("host      {}", d.host);
                 println!("port      {}", d.port);
+                if let Some(db) = &d.database {
+                    println!("database  {db}");
+                }
                 println!("user      {}", d.user);
                 println!(
                     "password  {}",
@@ -1005,7 +1057,36 @@ mod tests {
         let c = Cli::try_parse_from(["jve", "logs", "nginx", "-n", "20"]).expect("logs");
         assert!(matches!(c.command, Cmd::Logs { lines: 20, .. }));
         let c = Cli::try_parse_from(["jve", "db", "mariadb"]).expect("db");
-        assert!(matches!(c.command, Cmd::Db { service } if service == "mariadb"));
+        assert!(matches!(c.command, Cmd::Db { service, action: None } if service == "mariadb"));
+        let c = Cli::try_parse_from(["jve", "db", "postgresql", "password", "--user", "app"])
+            .expect("password");
+        assert!(matches!(
+            c.command,
+            Cmd::Db { action: Some(DbCmd::Password { password: None, user: Some(u) }), .. }
+                if u == "app"
+        ));
+        let c = Cli::try_parse_from([
+            "jve",
+            "db",
+            "mariadb",
+            "create",
+            "shop",
+            "--user",
+            "shop",
+            "--password",
+            "pw",
+        ])
+        .expect("create");
+        assert!(matches!(
+            c.command,
+            Cmd::Db { action: Some(DbCmd::Create { database, password: Some(_), .. }), .. }
+                if database == "shop"
+        ));
+        // A password without a user has nobody to belong to.
+        assert!(
+            Cli::try_parse_from(["jve", "db", "mariadb", "create", "x", "--password", "p"])
+                .is_err()
+        );
         let c = Cli::try_parse_from(["jve", "restart", "nginx"]).expect("restart");
         assert!(matches!(c.command, Cmd::Restart { service } if service == "nginx"));
     }

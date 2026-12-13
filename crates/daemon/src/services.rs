@@ -569,7 +569,8 @@ fn render_config(
 const INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// Create the MariaDB data folder with `mariadb-install-db`, then give
-/// `root` a generated password (saved by [`crate::dbauth`]) by running
+/// `root` its password (chosen beforehand or generated, saved by
+/// [`crate::dbauth`]) by running
 /// `mariadbd --bootstrap` on the new folder. The server only listens on
 /// 127.0.0.1.
 fn init_mariadb(version_dir: &Path, state: &Path, logs: &Path, port: u16) -> Result<()> {
@@ -603,7 +604,7 @@ fn init_mariadb(version_dir: &Path, state: &Path, logs: &Path, port: u16) -> Res
     let boot_log = logs.join("mariadb-bootstrap.log");
     crate::dbauth::forget(state);
     init_data(&tool, &args, state, &log, "MariaDB", |tmp, deadline| {
-        let password = crate::dbauth::generate()?;
+        let password = crate::dbauth::for_new_data(state)?;
         let args = db_platform::bootstrap_args(version_dir, tmp);
         let sql = crate::dbauth::mariadb_bootstrap_sql(&password);
         run_bounded(
@@ -620,12 +621,15 @@ fn init_mariadb(version_dir: &Path, state: &Path, logs: &Path, port: u16) -> Res
                 boot_log.display()
             ))
         })?;
-        crate::dbauth::store(state, &password)
+        crate::dbauth::store(state, &password)?;
+        crate::dbauth::clear_pending(state, &password);
+        Ok(())
     })
 }
 
 /// Create the PostgreSQL data folder with `initdb`: superuser `postgres`
-/// with a generated password (saved by [`crate::dbauth`]) and
+/// with its password (chosen beforehand or generated, saved by
+/// [`crate::dbauth`]) and
 /// `scram-sha-256` authentication, UTF-8, and the C locale so the result
 /// does not depend on the machine's language.
 fn init_postgres(version_dir: &Path, state: &Path, logs: &Path) -> Result<()> {
@@ -638,7 +642,7 @@ fn init_postgres(version_dir: &Path, state: &Path, logs: &Path) -> Result<()> {
     let tmp = state.join("data.tmp");
     // initdb reads the password from a file, never from the command line.
     crate::dbauth::forget(state);
-    let password = crate::dbauth::generate()?;
+    let password = crate::dbauth::for_new_data(state)?;
     let pwfile = state.join(".initdb-password");
     crate::tls::write_atomic(&pwfile, format!("{password}\n").as_bytes(), true)?;
     let args = vec![
@@ -657,7 +661,11 @@ fn init_postgres(version_dir: &Path, state: &Path, logs: &Path) -> Result<()> {
         state,
         &logs.join("postgresql-init.log"),
         "PostgreSQL",
-        |_, _| crate::dbauth::store(state, &password),
+        |_, _| {
+            crate::dbauth::store(state, &password)?;
+            crate::dbauth::clear_pending(state, &password);
+            Ok(())
+        },
     );
     let _ = fs::remove_file(&pwfile);
     r

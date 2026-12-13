@@ -32,6 +32,7 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem
 time = "0.3"
 windows-service = "0.8"
 getrandom = "0.3"
+ring = { version = "0.17", default-features = false }
 ureq = { version = "3", default-features = false, features = ["native-tls-no-default", "gzip"] }
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 windows-sys = { version = "0.61", features = [
