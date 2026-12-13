@@ -128,6 +128,57 @@ impl Group {
             unix::signal_group(pgid, libc::SIGKILL);
         }
     }
+
+    /// CPU time and memory of every process in the group. `Unsupported`
+    /// where the platform has no cheap way to read them (macOS for now).
+    pub fn usage(&self) -> io::Result<Usage> {
+        #[cfg(windows)]
+        {
+            self.job.usage()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            match self.pgid {
+                Some(pgid) => unix::group_usage(pgid),
+                None => Ok(Usage::default()),
+            }
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+    }
+}
+
+/// What a process group has used.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Usage {
+    /// User plus kernel time. On Windows this includes processes of the
+    /// job that already exited (so it only grows); on Linux only the live
+    /// ones, listed in `per_process`.
+    pub cpu: std::time::Duration,
+    /// Resident memory (working set on Windows).
+    pub memory: u64,
+    pub processes: u32,
+    /// CPU time per live process id, where `cpu` alone can drop when a
+    /// process exits (Linux). Empty on Windows.
+    pub per_process: Vec<(u32, std::time::Duration)>,
+}
+
+/// The fields of `/proc/<pid>/stat` the sampler needs: process group,
+/// CPU ticks (user + system) and resident pages.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_stat(stat: &str) -> Option<(i32, u64, u64)> {
+    // The command name (field 2) may hold spaces and parentheses, so
+    // count fields from the last `)`.
+    let rest = &stat[stat.rfind(')')? + 1..];
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    // f[0] is field 3 (state): pgrp = 5, utime = 14, stime = 15, rss = 24.
+    let pgrp = f.get(2)?.parse().ok()?;
+    let utime: u64 = f.get(11)?.parse().ok()?;
+    let stime: u64 = f.get(12)?.parse().ok()?;
+    let rss: i64 = f.get(21)?.parse().ok()?;
+    Some((pgrp, utime + stime, u64::try_from(rss).unwrap_or(0)))
 }
 
 #[cfg(unix)]
@@ -142,6 +193,45 @@ mod unix {
         unsafe {
             libc::kill(-pgid, signal);
         }
+    }
+
+    /// Sum the live processes of group `pgid` from `/proc`.
+    #[cfg(target_os = "linux")]
+    pub fn group_usage(pgid: i32) -> std::io::Result<super::Usage> {
+        // SAFETY: sysconf only reads a configuration value.
+        let (ticks, page) = unsafe {
+            (
+                libc::sysconf(libc::_SC_CLK_TCK),
+                libc::sysconf(libc::_SC_PAGESIZE),
+            )
+        };
+        let ticks = u64::try_from(ticks).ok().filter(|t| *t > 0).unwrap_or(100);
+        let page = u64::try_from(page).ok().filter(|p| *p > 0).unwrap_or(4096);
+        let mut u = super::Usage::default();
+        let mut cpu_ticks = 0u64;
+        let to_time = |t: u64| std::time::Duration::from_millis(t * 1000 / ticks);
+        for entry in std::fs::read_dir("/proc")?.flatten() {
+            let name = entry.file_name();
+            if !name.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            // Processes may exit between listing and reading.
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            if let Some((group, cpu, rss)) = super::parse_proc_stat(&stat)
+                && group == pgid
+            {
+                if let Ok(pid) = name.to_string_lossy().parse::<u32>() {
+                    u.per_process.push((pid, to_time(cpu)));
+                }
+                cpu_ticks += cpu;
+                u.memory += rss * page;
+                u.processes += 1;
+            }
+        }
+        u.cpu = to_time(cpu_ticks);
+        Ok(u)
     }
 }
 
@@ -281,6 +371,107 @@ mod windows {
         }
     }
 
+    impl Job {
+        pub fn usage(&self) -> io::Result<super::Usage> {
+            use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
+            use windows_sys::Win32::System::JobObjects::{
+                JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
+                JobObjectBasicProcessIdList, QueryInformationJobObject,
+            };
+            use windows_sys::Win32::System::ProcessStatus::{
+                K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+            };
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            };
+
+            /// Same layout as JOBOBJECT_BASIC_PROCESS_ID_LIST, with room
+            /// for more ids than the one-element array of the header.
+            #[repr(C)]
+            struct PidList {
+                assigned: u32,
+                listed: u32,
+                ids: [usize; 256],
+            }
+
+            // SAFETY: a plain C struct of integers; all zeros is valid.
+            let mut acct: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: the buffer is a properly sized, writable
+            // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION and the handle is open.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.0,
+                    JobObjectBasicAccountingInformation,
+                    (&raw mut acct).cast(),
+                    u32::try_from(std::mem::size_of_val(&acct)).unwrap_or(u32::MAX),
+                    ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // Both times count 100 ns units.
+            let hundred_ns = u64::try_from(acct.TotalUserTime).unwrap_or(0)
+                + u64::try_from(acct.TotalKernelTime).unwrap_or(0);
+            let mut u = super::Usage {
+                cpu: std::time::Duration::from_nanos(hundred_ns.saturating_mul(100)),
+                memory: 0,
+                processes: acct.ActiveProcesses,
+                per_process: Vec::new(),
+            };
+
+            let mut list = PidList {
+                assigned: 0,
+                listed: 0,
+                ids: [0; 256],
+            };
+            // SAFETY: `PidList` matches JOBOBJECT_BASIC_PROCESS_ID_LIST
+            // (two u32 counts, then ULONG_PTR ids) and its size is passed,
+            // so Windows writes at most that many ids.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.0,
+                    JobObjectBasicProcessIdList,
+                    (&raw mut list).cast(),
+                    u32::try_from(std::mem::size_of::<PidList>()).unwrap_or(u32::MAX),
+                    ptr::null_mut(),
+                )
+            };
+            // More than 256 processes: the list holds the first 256.
+            if ok == 0 && io::Error::last_os_error().raw_os_error() != Some(ERROR_MORE_DATA as i32)
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let listed = usize::try_from(list.listed)
+                .unwrap_or(0)
+                .min(list.ids.len());
+            for &pid in &list.ids[..listed] {
+                let Ok(pid) = u32::try_from(pid) else {
+                    continue;
+                };
+                // SAFETY: OpenProcess takes plain values; a null result is
+                // handled. The handle is closed below.
+                let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+                if process.is_null() {
+                    continue;
+                }
+                // SAFETY: a plain C struct of integers; all zeros is valid.
+                let mut pmc: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+                let size = u32::try_from(std::mem::size_of_val(&pmc)).unwrap_or(u32::MAX);
+                pmc.cb = size;
+                // SAFETY: `pmc` is a writable PROCESS_MEMORY_COUNTERS of
+                // `size` bytes and `process` is an open handle, closed once.
+                unsafe {
+                    if K32GetProcessMemoryInfo(process, &raw mut pmc, size) != 0 {
+                        u.memory += pmc.WorkingSetSize as u64;
+                    }
+                    CloseHandle(process);
+                }
+            }
+            Ok(u)
+        }
+    }
+
     impl Drop for Job {
         fn drop(&mut self) {
             // SAFETY: the handle was returned by CreateJobObjectW and is
@@ -289,5 +480,35 @@ mod windows {
                 CloseHandle(self.0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proc_stat_fields() {
+        // Field 2 may hold spaces and `)`.
+        let line = "4242 (php cgi) x) S 1 4240 4240 0 -1 4194560 100 0 0 0 \
+                    250 50 0 0 20 0 1 0 12345 104857600 3000 18446744073709551615";
+        assert_eq!(parse_proc_stat(line), Some((4240, 300, 3000)));
+        assert_eq!(parse_proc_stat("garbage"), None);
+        assert_eq!(parse_proc_stat("1 (x) S 1"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_group_usage_counts_the_group() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("5");
+        prepare_service(&mut cmd);
+        let child = cmd.spawn().expect("spawn sleep");
+        let group = Group::adopt(&child).expect("adopt");
+        let u = group.usage().expect("usage");
+        assert_eq!(u.processes, 1);
+        assert_eq!(u.per_process.len(), 1);
+        assert!(u.memory > 0, "{u:?}");
+        group.kill();
     }
 }

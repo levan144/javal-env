@@ -44,6 +44,20 @@ pub mod method {
     /// Last lines of a service log. Params: [`super::LogsParams`].
     /// Result: [`super::LogsResult`].
     pub const SERVICES_LOGS: &str = "services.logs";
+    /// Ask for pushed [`super::Event`]s on this connection. Params:
+    /// [`super::TopicsParams`]. Result: [`super::TopicsResult`] (every topic
+    /// this connection now follows). Topics: [`super::topic::SERVICES`],
+    /// [`super::topic::METRICS`] and `logs:<service>`.
+    pub const EVENTS_SUBSCRIBE: &str = "events.subscribe";
+    /// Stop following topics. Params: [`super::TopicsParams`].
+    /// Result: [`super::TopicsResult`].
+    pub const EVENTS_UNSUBSCRIBE: &str = "events.unsubscribe";
+    /// Method name of the notifications the daemon pushes. Params: [`super::Event`].
+    pub const EVENT: &str = "event";
+    /// CPU and memory samples kept while someone followed `metrics` (up to
+    /// one hour). Params: [`super::MetricsHistoryParams`].
+    /// Result: [`super::MetricsHistoryResult`].
+    pub const METRICS_HISTORY: &str = "metrics.history";
     /// Host, port, superuser and generated password of a database service
     /// (`mariadb`, `postgresql`). Params: [`super::ServiceParams`].
     /// Result: [`super::DbCredentials`].
@@ -110,7 +124,8 @@ pub mod code {
     pub const PORT_IN_USE: i64 = -32005;
 }
 
-/// Request id. Notifications (no id) are not used by Javal Env.
+/// Request id. Requests always carry one; only the daemon sends
+/// notifications (no id), and only after `events.subscribe`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Id {
@@ -396,6 +411,100 @@ pub struct LogsResult {
     pub lines: Vec<String>,
 }
 
+/// Event topics.
+pub mod topic {
+    /// Status changes of services. Events: [`super::Event::Service`].
+    pub const SERVICES: &str = "services";
+    /// CPU and memory of running services every
+    /// [`super::METRICS_INTERVAL_MS`]. Events: [`super::Event::Metrics`].
+    /// Sampling runs only while at least one client follows this topic.
+    pub const METRICS: &str = "metrics";
+    /// Prefix of `logs:<service>`: new lines of that service's log.
+    /// Events: [`super::Event::Log`].
+    pub const LOGS_PREFIX: &str = "logs:";
+}
+
+/// How often metrics are sampled while someone follows them.
+pub const METRICS_INTERVAL_MS: u64 = 2000;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicsParams {
+    pub topics: Vec<String>,
+    /// For each new `logs:<service>` topic, first send this many earlier
+    /// lines (at most 5000) as one `log` event. They end exactly where
+    /// following starts, so nothing is missed or repeated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_lines: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicsResult {
+    /// Every topic the connection follows after the call.
+    pub topics: Vec<String>,
+}
+
+/// One CPU and memory reading of a service (all processes of it together;
+/// all workers for a PHP pool).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MetricSample {
+    pub service: String,
+    /// Unix milliseconds.
+    pub at: u64,
+    /// Share of the whole machine, 0 to 100.
+    pub cpu_percent: f32,
+    /// Resident memory (working set on Windows).
+    pub memory_bytes: u64,
+    pub processes: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetricsHistoryParams {
+    /// One service, or all when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MetricsHistoryResult {
+    pub interval_ms: u64,
+    /// Oldest first.
+    pub samples: Vec<MetricSample>,
+}
+
+/// What the daemon pushes, as params of an `event` notification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "topic", rename_all = "snake_case")]
+pub enum Event {
+    /// A service changed status; carries its current info.
+    Service { service: ServiceInfo },
+    /// One sample per running service.
+    Metrics { samples: Vec<MetricSample> },
+    /// New complete lines of a log.
+    Log { service: String, lines: Vec<String> },
+    /// Events of `of` were dropped because the client read too slowly;
+    /// fetch the current state again.
+    Lagged { of: String },
+}
+
+/// A message without an id. The daemon sends only [`method::EVENT`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Notification {
+    pub jsonrpc: String,
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+}
+
+impl Notification {
+    pub fn event(event: &Event) -> Result<Self, serde_json::Error> {
+        Ok(Self {
+            jsonrpc: "2.0".into(),
+            method: method::EVENT.into(),
+            params: serde_json::to_value(event)?,
+        })
+    }
+}
+
 fn default_server() -> String {
     "nginx".to_owned()
 }
@@ -516,6 +625,24 @@ pub struct HostsStatus {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn events_are_tagged_by_topic() {
+        let e = Event::Log {
+            service: "nginx".into(),
+            lines: vec!["a".into()],
+        };
+        let n = Notification::event(&e).expect("encode");
+        let v = serde_json::to_value(&n).expect("value");
+        assert_eq!(
+            v,
+            json!({"jsonrpc": "2.0", "method": "event",
+                   "params": {"topic": "log", "service": "nginx", "lines": ["a"]}})
+        );
+        assert!(v.get("id").is_none());
+        let back: Event = serde_json::from_value(n.params).expect("decode");
+        assert_eq!(back, e);
+    }
 
     #[test]
     fn request_round_trip() {

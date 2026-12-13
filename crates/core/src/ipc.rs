@@ -6,6 +6,7 @@
 //!
 //! Messages are newline-delimited JSON (see [`crate::rpc`]).
 
+use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -16,7 +17,11 @@ use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::paths::Paths;
-use crate::rpc::{Request, Response, RpcError};
+use crate::rpc::{Event, Notification, Request, Response, RpcError, method};
+
+/// Events a client keeps while waiting for replies; older ones are
+/// dropped (and reported as [`Event::Lagged`]) beyond this.
+pub const MAX_PENDING_EVENTS: usize = 1024;
 
 /// Largest accepted message, to keep a misbehaving client from exhausting memory.
 pub const MAX_MESSAGE_BYTES: u64 = 1024 * 1024;
@@ -145,6 +150,28 @@ where
 pub struct Client<S> {
     stream: BufReader<S>,
     next_id: AtomicU64,
+    /// Events that arrived while waiting for a reply.
+    events: VecDeque<Event>,
+}
+
+/// One message from the daemon: a reply or a pushed event.
+enum Incoming {
+    Reply(Response),
+    Event(Event),
+    Other,
+}
+
+fn classify(v: Value) -> Result<Incoming, IpcError> {
+    if v.get("id").is_none() && v.get("method").is_some() {
+        let n: Notification = serde_json::from_value(v)?;
+        if n.method != method::EVENT {
+            return Ok(Incoming::Other);
+        }
+        // An event kind this client does not know yet is skipped, so older
+        // clients keep working against a newer daemon.
+        return Ok(serde_json::from_value(n.params).map_or(Incoming::Other, Incoming::Event));
+    }
+    Ok(Incoming::Reply(serde_json::from_value(v)?))
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
@@ -152,17 +179,64 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         Self {
             stream: BufReader::new(stream),
             next_id: AtomicU64::new(1),
+            events: VecDeque::new(),
         }
     }
 
-    /// Call a method and wait for its result.
+    async fn read_incoming(&mut self) -> Result<Incoming, IpcError> {
+        let v: Value = read_message(&mut self.stream)
+            .await?
+            .ok_or(IpcError::Closed)?;
+        classify(v)
+    }
+
+    /// Call a method and wait for its result. Events that arrive first are
+    /// kept for [`Client::next_event`].
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value, IpcError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         write_message(self.stream.get_mut(), &Request::new(id, method, params)).await?;
-        let resp: Response = read_message(&mut self.stream)
-            .await?
-            .ok_or(IpcError::Closed)?;
-        Ok(resp.into_result()?)
+        loop {
+            match self.read_incoming().await? {
+                Incoming::Reply(resp) => return Ok(resp.into_result()?),
+                Incoming::Event(e) => self.keep(e),
+                Incoming::Other => {}
+            }
+        }
+    }
+
+    fn keep(&mut self, e: Event) {
+        if self.events.len() >= MAX_PENDING_EVENTS {
+            // Drop the oldest real events; one `lagged` marker at the front
+            // tells the reader to fetch state again.
+            if matches!(self.events.front(), Some(Event::Lagged { .. })) {
+                self.events.remove(1);
+            } else {
+                self.events.pop_front();
+                self.events.pop_front();
+                self.events.push_front(Event::Lagged {
+                    of: "client".into(),
+                });
+            }
+        }
+        self.events.push_back(e);
+    }
+
+    /// Wait for the next pushed event (after `events.subscribe`).
+    ///
+    /// Not cancel-safe: if the future is dropped while a message is half
+    /// read (for example in `select!`), that message is lost. Give the
+    /// client its own task when it must wait for other things too.
+    pub async fn next_event(&mut self) -> Result<Event, IpcError> {
+        if let Some(e) = self.events.pop_front() {
+            return Ok(e);
+        }
+        loop {
+            match self.read_incoming().await? {
+                Incoming::Event(e) => return Ok(e),
+                // A reply with no call waiting for it: nothing to deliver.
+                Incoming::Reply(_) | Incoming::Other => {}
+            }
+        }
     }
 
     /// Call a method and decode its result.
@@ -660,6 +734,76 @@ mod tests {
         drop(writer);
         let eof: Option<Request> = read_message(&mut reader).await.expect("eof");
         assert!(eof.is_none());
+    }
+
+    #[tokio::test]
+    async fn client_keeps_events_that_arrive_before_a_reply() {
+        let (a, b) = tokio::io::duplex(4096);
+        let mut client = Client::new(a);
+        let server = tokio::spawn(async move {
+            let mut reader = BufReader::new(b);
+            let req: Request = read_message(&mut reader)
+                .await
+                .expect("read")
+                .expect("request");
+            let w = reader.get_mut();
+            let ev = Event::Log {
+                service: "nginx".into(),
+                lines: vec!["one".into()],
+            };
+            write_message(w, &Notification::event(&ev).expect("encode"))
+                .await
+                .expect("event");
+            // An unknown event kind is skipped.
+            let odd = serde_json::json!({"jsonrpc": "2.0", "method": "event",
+                                         "params": {"topic": "future"}});
+            write_message(w, &odd).await.expect("odd");
+            write_message(w, &Response::ok(req.id, serde_json::json!("pong")))
+                .await
+                .expect("reply");
+            let ev2 = Event::Lagged {
+                of: "metrics".into(),
+            };
+            write_message(w, &Notification::event(&ev2).expect("encode"))
+                .await
+                .expect("event2");
+        });
+        let got = client.call("daemon.ping", Value::Null).await.expect("call");
+        assert_eq!(got, serde_json::json!("pong"));
+        let first = client.next_event().await.expect("first");
+        assert!(matches!(first, Event::Log { ref service, .. } if service == "nginx"));
+        let second = client.next_event().await.expect("second");
+        assert_eq!(
+            second,
+            Event::Lagged {
+                of: "metrics".into()
+            }
+        );
+        server.await.expect("server");
+    }
+
+    #[test]
+    fn pending_events_are_capped_with_one_lagged_marker() {
+        let (a, _b) = tokio::io::duplex(64);
+        let mut client = Client::new(a);
+        for i in 0..(MAX_PENDING_EVENTS + 10) {
+            client.keep(Event::Log {
+                service: "nginx".into(),
+                lines: vec![i.to_string()],
+            });
+        }
+        assert_eq!(client.events.len(), MAX_PENDING_EVENTS);
+        assert_eq!(
+            client.events[0],
+            Event::Lagged {
+                of: "client".into()
+            }
+        );
+        assert!(!matches!(client.events[1], Event::Lagged { .. }));
+        let Some(Event::Log { lines, .. }) = client.events.back() else {
+            panic!("last is a log event");
+        };
+        assert_eq!(lines[0], (MAX_PENDING_EVENTS + 9).to_string());
     }
 
     #[tokio::test]

@@ -938,6 +938,14 @@ pub fn map_supervise(e: SuperviseError) -> InstallError {
 
 /// Last lines of a service's log.
 pub fn logs(paths: &Paths, name: &str, lines: usize) -> Result<Vec<String>> {
+    check_log_name(name)?;
+    let path = log_path(paths, name);
+    tail(&path, lines.min(5000))
+        .map_err(|e| InstallError::Failed(format!("reading {}: {e}", path.display())))
+}
+
+/// Whether `name` is a service (or PHP pool) that has a log.
+pub fn check_log_name(name: &str) -> Result<()> {
     if is_pool(name) {
         if !name
             .strip_prefix(POOL_PREFIX)
@@ -950,9 +958,7 @@ pub fn logs(paths: &Paths, name: &str, lines: usize) -> Result<Vec<String>> {
         let catalog = catalog()?;
         lookup(&catalog, name)?;
     }
-    let path = log_path(paths, name);
-    tail(&path, lines.min(5000))
-        .map_err(|e| InstallError::Failed(format!("reading {}: {e}", path.display())))
+    Ok(())
 }
 
 /// Services that belong to module `id`.
