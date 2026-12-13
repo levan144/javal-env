@@ -2,31 +2,43 @@
 #
 # Needs an elevated session (GitHub's Windows runners are). It installs the
 # JavalEnvHelper service through the same path users take (`jve helper
-# install`), checks that site names reach the hosts file and resolve, sends
-# the helper a forbidden name directly, then uninstalls and checks that the
-# hosts file is back to its original lines.
+# install`), checks that site names reach the hosts file and resolve, runs a
+# second daemon as a standard (non-admin) user, re-installs while the service
+# runs, sends the helper forbidden requests directly, then uninstalls and
+# checks that the hosts file is back to its original lines.
 #
 # Usage: scripts/windows-e2e.ps1 [-Bin target\release]
 
 param([string]$Bin = "target\release")
 
 $ErrorActionPreference = "Stop"
-$jve = (Resolve-Path (Join-Path $Bin "jve.exe")).Path
+$bin = (Resolve-Path $Bin).Path
+$jve = Join-Path $bin "jve.exe"
 $hosts = Join-Path $env:SystemRoot "System32\drivers\etc\hosts"
-$home_ = Join-Path $env:RUNNER_TEMP "javal-env-e2e"
-if (-not $env:RUNNER_TEMP) { $home_ = Join-Path $env:TEMP "javal-env-e2e" }
-Remove-Item -Recurse -Force $home_ -ErrorAction SilentlyContinue
-New-Item -ItemType Directory -Force (Join-Path $home_ "www\shop") | Out-Null
-Set-Content (Join-Path $home_ "www\shop\index.html") "shop ok"
+$root = "C:\javal-env-e2e"
+$home_ = Join-Path $root "admin"
+Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force (Join-Path $home_ "www") | Out-Null
+Set-Content (Join-Path $home_ "www\index.html") "ok"
 $env:JAVAL_ENV_HOME = $home_
+$helperDir = Join-Path $env:ProgramFiles "Javal\Env\helper"
 
 function Step($name) { Write-Host "`n=== $name" -ForegroundColor Cyan }
 function Fail($msg) { Write-Host "FAIL: $msg" -ForegroundColor Red; exit 1 }
+
+# Run jve with a time limit, output to files (never hangs the script).
 function Jve {
-    $out = & $jve @args 2>&1 | Out-String
-    Write-Host $out.TrimEnd()
-    if ($LASTEXITCODE -ne 0) { Fail "jve $args exited $LASTEXITCODE" }
-    return $out
+    $out = Join-Path $root "out.txt"
+    $err = Join-Path $root "err.txt"
+    $p = Start-Process -FilePath $jve -ArgumentList $args -NoNewWindow -PassThru `
+        -RedirectStandardOutput $out -RedirectStandardError $err
+    $null = $p.Handle # keeps ExitCode readable after exit
+    if (-not $p.WaitForExit(120000)) { $p.Kill(); Fail "jve $args timed out" }
+    $text = ((Get-Content $out -Raw) + (Get-Content $err -Raw))
+    Write-Host "> jve $args"
+    Write-Host $text
+    if ($p.ExitCode -ne 0) { Fail "jve $args exited $($p.ExitCode)" }
+    return $text
 }
 function Lines($path) {
     Get-Content $path | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" }
@@ -38,35 +50,45 @@ function Resolves($name) {
         return ($a -contains "127.0.0.1")
     } catch { return $false }
 }
+function HostsText { Get-Content $hosts -Raw }
 
 $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $original = @(Lines $hosts)
 # An unmanaged line that must survive every write.
 Add-Content $hosts "`r`n10.9.8.7 keep-me.example"
 $before = @(Lines $hosts)
+$user = "jvetest"
 
 try {
-    Step "status before install"
-    $s = Jve helper status
+    Step "a captured 'jve' call returns even though it starts the daemon"
+    # The daemon must not inherit the caller's output pipe.
+    $job = Start-Job -ScriptBlock {
+        param($jve, $h)
+        $env:JAVAL_ENV_HOME = $h
+        & $jve helper status 2>&1 | Out-String
+    } -ArgumentList $jve, $home_
+    if (-not (Wait-Job $job -Timeout 60)) { Fail "captured jve call hung (daemon kept the pipe)" }
+    $s = Receive-Job $job
+    Write-Host $s
     if ($s -notmatch "not running") { Fail "helper should not be running yet" }
 
     Step "add a site before the helper exists (warns, does not fail)"
-    $s = Jve site add shop (Join-Path $home_ "www\shop")
+    $s = Jve site add shop (Join-Path $home_ "www")
     if ($s -notmatch "will not resolve") { Fail "expected a 'will not resolve' warning" }
 
-    Step "install through the daemon (PowerShell RunAs path)"
+    Step "install through the daemon (ShellExecuteEx runas)"
     Jve helper install | Out-Null
     $svc = Get-CimInstance Win32_Service -Filter "Name='JavalEnvHelper'"
     if (-not $svc) { Fail "service not registered" }
     Write-Host "service: $($svc.State), $($svc.StartMode), $($svc.StartName), $($svc.PathName)"
     if ($svc.State -ne "Running") { Fail "service not running" }
     if ($svc.StartName -ne "LocalSystem") { Fail "service account is $($svc.StartName)" }
-    if ($svc.PathName -notlike "*$env:ProgramFiles\Javal\Env\helper\javal-env-helper.exe*") {
+    if ($svc.PathName -notlike "*$helperDir\javal-env-helper.exe*") {
         Fail "unexpected service path $($svc.PathName)"
     }
 
     Step "install synced the existing site"
-    $text = Get-Content $hosts -Raw
+    $text = HostsText
     Write-Host $text
     if ($text -notmatch "# BEGIN javal-env $sid") { Fail "no block for $sid" }
     if ($text -notmatch "127\.0\.0\.1\s+shop\.test") { Fail "shop.test missing" }
@@ -75,16 +97,68 @@ try {
     $s = Jve helper status
     if ($s -notmatch "running" -or $s -notmatch "shop\.test") { Fail "status does not show shop.test" }
 
+    Step "re-install while the service runs (upgrade)"
+    Jve helper install | Out-Null
+    $svc = Get-CimInstance Win32_Service -Filter "Name='JavalEnvHelper'"
+    if ($svc.State -ne "Running") { Fail "service not running after re-install" }
+    $left = Get-ChildItem $helperDir | ForEach-Object { $_.Name }
+    Write-Host "helper folder: $left"
+    if ($left -contains "javal-env-helper.new.exe") { Fail "staged exe left behind" }
+    if (-not (Resolves "shop.test")) { Fail "shop.test lost after re-install" }
+
     Step "add and remove more sites"
-    Jve site add blog (Join-Path $home_ "www\shop") | Out-Null
+    Jve site add blog (Join-Path $home_ "www") | Out-Null
     if (-not (Resolves "blog.test")) { Fail "blog.test does not resolve" }
     Jve site rm shop | Out-Null
-    $text = Get-Content $hosts -Raw
+    $text = HostsText
     if ($text -match "shop\.test") { Fail "shop.test still in hosts after removal" }
     if ($text -notmatch "blog\.test") { Fail "blog.test lost" }
 
-    Step "helper refuses names outside .test/.localhost and other users' blocks"
-    $pipe = New-Object System.IO.Pipes.NamedPipeClientStream(".", "javal-env-helper", [System.IO.Pipes.PipeDirection]::InOut)
+    Step "a read-only hosts file is still updated and stays read-only"
+    Set-ItemProperty $hosts -Name IsReadOnly -Value $true
+    Jve site add shop (Join-Path $home_ "www") | Out-Null
+    if (-not (Resolves "shop.test")) { Fail "shop.test not added to a read-only hosts file" }
+    if (-not (Get-Item $hosts).IsReadOnly) { Fail "hosts file lost its read-only flag" }
+    Set-ItemProperty $hosts -Name IsReadOnly -Value $false
+
+    Step "a standard (non-admin) user gets their own block"
+    $pw = "Jv!" + [guid]::NewGuid().ToString("N").Substring(0, 20) + "aA1"
+    net user $user $pw /add | Out-Null
+    $usid = (New-Object System.Security.Principal.NTAccount($user)).Translate(
+        [System.Security.Principal.SecurityIdentifier]).Value
+    $ubin = Join-Path $root "bin"
+    $uhome = Join-Path $root "user"
+    New-Item -ItemType Directory -Force $ubin, (Join-Path $uhome "www") | Out-Null
+    Copy-Item (Join-Path $bin "jve.exe"), (Join-Path $bin "javal-envd.exe") $ubin
+    icacls $uhome /grant "${user}:(OI)(CI)F" | Out-Null
+    icacls $ubin /grant "${user}:(OI)(CI)RX" | Out-Null
+    $log = Join-Path $uhome "run.log"
+    Set-Content (Join-Path $ubin "run.cmd") @"
+@echo off
+set JAVAL_ENV_HOME=$uhome
+"$ubin\jve.exe" site add mine "$uhome\www" > "$log" 2>&1
+"$ubin\jve.exe" helper status >> "$log" 2>&1
+"$ubin\jve.exe" daemon stop >> "$log" 2>&1
+"@
+    $cred = New-Object System.Management.Automation.PSCredential(
+        "$env:COMPUTERNAME\$user", (ConvertTo-SecureString $pw -AsPlainText -Force))
+    $p = Start-Process cmd.exe -ArgumentList "/c `"$ubin\run.cmd`"" -Credential $cred `
+        -LoadUserProfile -WorkingDirectory $ubin -WindowStyle Hidden -PassThru
+    $null = $p.Handle
+    if (-not $p.WaitForExit(120000)) { $p.Kill(); Fail "standard user run timed out" }
+    Write-Host (Get-Content $log -Raw)
+    $text = HostsText
+    Write-Host $text
+    if ($text -notmatch "# BEGIN javal-env $usid") { Fail "no block for the standard user $usid" }
+    if ($text -notmatch "127\.0\.0\.1\s+mine\.test") { Fail "mine.test missing" }
+    if ((Get-Content $log -Raw) -match "will not resolve") { Fail "standard user could not reach the helper" }
+    $s = Jve helper status
+    if ($s -match "mine\.test") { Fail "admin status shows the other user's name" }
+    if ($s -notmatch "blog\.test") { Fail "admin block damaged by the other user" }
+
+    Step "helper refuses names outside .test/.localhost and injected lines"
+    $pipe = New-Object System.IO.Pipes.NamedPipeClientStream(".", "javal-env-helper",
+        [System.IO.Pipes.PipeDirection]::InOut)
     $pipe.Connect(5000)
     $w = New-Object System.IO.StreamWriter($pipe); $w.AutoFlush = $true
     $r = New-Object System.IO.StreamReader($pipe)
@@ -97,22 +171,29 @@ try {
     Write-Host "reply: $reply"
     if ($reply -notmatch '"error"') { Fail "helper accepted an injected line" }
     $pipe.Dispose()
-    $text = Get-Content $hosts -Raw
-    if ($text -match "evil\.com|bank\.example") { Fail "forbidden name written" }
+    if ((HostsText) -match "evil\.com|bank\.example") { Fail "forbidden name written" }
+
+    Step "connect-and-close storm does not wedge the helper"
+    for ($i = 0; $i -lt 200; $i++) {
+        $c = New-Object System.IO.Pipes.NamedPipeClientStream(".", "javal-env-helper",
+            [System.IO.Pipes.PipeDirection]::InOut)
+        try { $c.Connect(1000) } catch {}
+        $c.Dispose()
+    }
+    $s = Jve helper sync
+    if ($s -notmatch "running") { Fail "helper unreachable after the storm" }
+    $cpu = (Get-Process -Id $svc.ProcessId -ErrorAction SilentlyContinue).CPU
+    Write-Host "helper CPU seconds: $cpu"
 
     Step "unmanaged lines survived"
     foreach ($l in $before) {
         if (-not ((Lines $hosts) -contains $l)) { Fail "lost unmanaged line: $l" }
     }
 
-    Step "service restart keeps working"
-    Restart-Service JavalEnvHelper
-    Jve site add shop (Join-Path $home_ "www\shop") | Out-Null
-    if (-not (Resolves "shop.test")) { Fail "shop.test does not resolve after service restart" }
-
     Step "uninstall"
     Jve helper uninstall | Out-Null
     if (Get-CimInstance Win32_Service -Filter "Name='JavalEnvHelper'") { Fail "service still registered" }
+    if (Test-Path $helperDir) { Fail "$helperDir still exists" }
     $after = @(Lines $hosts)
     if (Compare-Object $before $after) {
         Compare-Object $before $after | Format-Table | Out-String | Write-Host
@@ -127,5 +208,7 @@ finally {
     & $jve daemon stop 2>&1 | Out-Null
     Stop-Service JavalEnvHelper -ErrorAction SilentlyContinue
     & sc.exe delete JavalEnvHelper 2>&1 | Out-Null
+    net user $user /delete 2>&1 | Out-Null
+    Set-ItemProperty $hosts -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
     Set-Content $hosts ($original -join "`r`n")
 }

@@ -217,29 +217,41 @@ the running Nginx listens on, and `services.list` shows the ports really in use.
 Only administrators may write the hosts file, so a small Windows service does it:
 `javal-env-helper` (crate `javal-env-helper`, service `JavalEnvHelper`, LocalSystem).
 
-- **Install:** `helper.install` runs `javal-env-helper install` through
-  `Start-Process -Verb RunAs`, so Windows shows the UAC prompt once. The installer copies
-  the binary to `%ProgramFiles%\Javal\Env\helper\` (admin-only, so no user process can
-  swap the program that runs as SYSTEM), registers an auto-start service and starts it.
-  `helper.uninstall` stops and deletes it and removes every Javal Env hosts block.
-- **Protocol:** JSON-RPC on `\\.\pipe\javal-env-helper`. The pipe DACL allows SYSTEM and
-  administrators full access; interactive users may read and write data but not create
-  pipe instances (`0x12018b`, no `FILE_CREATE_PIPE_INSTANCE`), so no user can serve the
-  name. Remote clients are rejected. Methods: `helper.ping`, `helper.get_hosts`, `helper.set_hosts {names}`.
+- **Install:** `helper.install` starts `javal-env-helper install --report <file>` with
+  `ShellExecuteEx("runas")` (no shell, no command string), so Windows shows the UAC prompt
+  once; only `ERROR_CANCELLED` counts as "cancelled", and the installer writes its error
+  to the report file because its console is hidden. It copies the binary to
+  `%ProgramFiles%\Javal\Env\helper\` (admin-only, so no user process can swap the program
+  that runs as SYSTEM), registers an auto-start service, starts it and waits until it
+  reports Running, which the service does only after opening its pipe. Installing again
+  upgrades in place: the new copy is staged first and the running (locked) exe is renamed
+  aside, so a failed copy never leaves the machine without a service.
+  `helper.uninstall` stops and deletes it, removes every Javal Env hosts block, the exe
+  and the folder (and `Javal\Env`, `Javal` when empty).
+- **Protocol:** JSON-RPC on `\\.\pipe\javal-env-helper`, SDDL
+  `O:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12018b;;;IU)`. Interactive users may read and
+  write data but not create pipe instances (`0x12018b`; `FILE_CREATE_PIPE_INSTANCE` is the
+  `FILE_APPEND_DATA` bit), so clients open it with `GENERIC_READ | FILE_WRITE_DATA` only
+  (`ipc::connect_restricted`, which also limits the server to identification-level
+  impersonation). The daemon refuses a pipe not owned by SYSTEM: a user process that grabbed
+  the name while the service was down cannot pose as the helper. Remote clients are
+  rejected. A broken pipe instance is replaced, so a client that connects and vanishes
+  cannot wedge the accept loop. Methods: `helper.ping`, `helper.get_hosts`,
+  `helper.set_hosts {names}`.
 - **Scope:** the helper only ever writes `127.0.0.1 <name>` and `::1 <name>` lines, for
   lowercase names under `.test` or `.localhost` (checked by `javal_env_core::hosts`), at
   most 1000 per user. It cannot point any name at another address or touch other lines.
 - **Per user:** each caller gets its own block, `# BEGIN javal-env <SID>` ...
-  `# END javal-env <SID>`. The SID comes from the client process token
-  (`GetNamedPipeClientProcessId`), never from the request, so one user cannot change
-  another's names. The SID is read from the pipe's client token
+  `# END javal-env <SID>`. The SID comes from the pipe, never from the request, so one
+  user cannot change another's names. It is read from the pipe's client token
   (`ImpersonateNamedPipeClient` at identification level, reverted at once), not from a
   process id that could be reused.
 - **Writes:** only when something changed: the previous file is copied to
   `hosts.javal-env.bak`, the new text is written to a temporary file in `etc` and renamed
   over `hosts`, so a crash never leaves it half written. A BEGIN marker without its END
   covers only its own line, so a damaged block never swallows the rest of the file. A
-  hosts file that is not UTF-8 is left alone with an error.
+  hosts file that is not UTF-8 is left alone with an error. A read-only hosts file is
+  updated and stays read-only; a file briefly locked by another program is retried.
 - **Paths** come from Windows (`SHGetKnownFolderPath`, `GetSystemDirectoryW`), never from
   `%ProgramFiles%` or `%SystemRoot%`, which the elevated installer inherits from the user.
 - **Daemon side:** syncs all site domains on start and after `sites.add` / `sites.remove`
@@ -248,6 +260,10 @@ Only administrators may write the hosts file, so a small Windows service does it
   is (a partial list would drop names). A helper that answers with an error still counts
   as running. A declined admin prompt is reported as cancelled. If the helper is missing, adding a `.test` site
   returns a warning; `.localhost` names need no helper in most browsers.
+- **Tested on real Windows:** CI job `windows-e2e` (`scripts/windows-e2e.ps1`) installs the
+  service through `jve helper install`, checks resolution, re-installs while running, runs a
+  second daemon as a standard non-admin user, sends forbidden requests and a
+  connect-and-close storm, then uninstalls and compares the hosts file.
 - macOS and Linux: no helper yet; `hosts.*` explain how to add the lines by hand.
 
 ## Phase plan

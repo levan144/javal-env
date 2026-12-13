@@ -1,9 +1,10 @@
 //! The `javal-env` command line (also installed as `jve`).
 
-#![forbid(unsafe_code)]
+// Unsafe only in `detached` (Windows process creation).
+#![deny(unsafe_code)]
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
@@ -526,7 +527,10 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 && matches!(action, HelperCmd::Install | HelperCmd::Uninstall)
                 && !cli.json
             {
-                println!("approve the Windows admin prompt to continue...");
+                println!(
+                    "approve the Windows admin prompt to continue (if it does not appear, check \
+                     the taskbar)..."
+                );
             }
             let st: HostsStatus = c.call_as(m, Value::Null).await?;
             if cli.json {
@@ -820,28 +824,124 @@ fn print_status(s: &StatusResult, json: bool) {
 /// from this console.
 fn spawn_daemon(endpoint: &Endpoint) -> anyhow::Result<()> {
     let exe = daemon_path()?;
-    let mut cmd = Command::new(&exe);
-    cmd.arg("--endpoint")
-        .arg(endpoint.as_str())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        detached::spawn(&exe, &["--endpoint", endpoint.as_str()])
+            .with_context(|| format!("starting {}", exe.display()))
     }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("--endpoint")
+            .arg(endpoint.as_str())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0);
+        cmd.spawn()
+            .with_context(|| format!("starting {}", exe.display()))?;
+        Ok(())
     }
-    cmd.spawn()
-        .with_context(|| format!("starting {}", exe.display()))?;
-    Ok(())
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod detached {
+    //! Start the daemon without inheriting any handle. `std::process`
+    //! passes every inheritable handle to the child, including the pipe a
+    //! caller reads our output from (`jve ... | findstr`, a script, an IDE
+    //! task); the long-lived daemon would hold it open and the caller would
+    //! wait forever.
+
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CreateProcessW, DETACHED_PROCESS,
+        PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    /// Quote one argument the way `CommandLineToArgvW` reads it back.
+    pub(crate) fn quote(arg: &str, out: &mut String) {
+        out.push('"');
+        let mut backslashes = 0;
+        for c in arg.chars() {
+            match c {
+                '\\' => backslashes += 1,
+                '"' => {
+                    out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                    out.push('"');
+                    backslashes = 0;
+                    continue;
+                }
+                _ => {}
+            }
+            if c != '\\' {
+                out.extend(std::iter::repeat_n('\\', backslashes));
+                backslashes = 0;
+                out.push(c);
+            }
+        }
+        out.extend(std::iter::repeat_n('\\', backslashes * 2));
+        out.push('"');
+    }
+
+    pub fn spawn(exe: &Path, args: &[&str]) -> std::io::Result<()> {
+        let app: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut line = String::new();
+        quote(&exe.to_string_lossy(), &mut line);
+        for a in args {
+            line.push(' ');
+            quote(a, &mut line);
+        }
+        let mut line: Vec<u16> = line.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: plain-data structs (all-zero is valid); `app` and `line`
+        // are NUL-terminated and outlive the call (`line` must be mutable);
+        // both returned handles are closed.
+        unsafe {
+            let mut si: STARTUPINFOW = std::mem::zeroed();
+            si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+            let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+            let ok = CreateProcessW(
+                app.as_ptr(),
+                line.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0, // inherit no handles
+                DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+                std::ptr::null(),
+                std::ptr::null(),
+                &si,
+                &mut pi,
+            );
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        fn q(s: &str) -> String {
+            let mut out = String::new();
+            super::quote(s, &mut out);
+            out
+        }
+
+        #[test]
+        fn quoting_round_trips_backslashes_and_quotes() {
+            assert_eq!(q(r"C:\Program Files\x.exe"), r#""C:\Program Files\x.exe""#);
+            assert_eq!(q(r"\\.\pipe\a"), r#""\\.\pipe\a""#);
+            assert_eq!(q(r"dir\"), r#""dir\\""#);
+            assert_eq!(q(r#"a"b"#), r#""a\"b""#);
+            assert_eq!(q(r#"a\"b"#), r#""a\\\"b""#);
+        }
+    }
 }
 
 fn daemon_path() -> anyhow::Result<PathBuf> {

@@ -31,27 +31,63 @@ pub fn hosts_path(system_dir: &Path) -> PathBuf {
     system_dir.join("drivers").join("etc").join("hosts")
 }
 
-fn read(path: &Path) -> Result<String, String> {
+/// Why a hosts change failed.
+#[derive(Debug, thiserror::Error)]
+pub enum HelperError {
+    /// The request asked for something the helper never does.
+    #[error(transparent)]
+    Refused(#[from] HostsError),
+    #[error("{} is not UTF-8 text; leaving it alone", .0.display())]
+    NotUtf8(PathBuf),
+    #[error("{what} {}: {source}", path.display())]
+    Io {
+        what: &'static str,
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}
+
+impl HelperError {
+    fn io(what: &'static str, path: &Path) -> impl FnOnce(std::io::Error) -> Self {
+        let path = path.to_path_buf();
+        move |source| Self::Io { what, path, source }
+    }
+
+    /// JSON-RPC code: the caller's fault or the helper's.
+    pub fn code(&self) -> i64 {
+        match self {
+            Self::Refused(_) => code::INVALID_PARAMS,
+            Self::NotUtf8(_) | Self::Io { .. } => code::INTERNAL_ERROR,
+        }
+    }
+}
+
+fn read(path: &Path) -> Result<String, HelperError> {
     match fs::read(path) {
-        Ok(bytes) => String::from_utf8(bytes)
-            .map_err(|_| format!("{} is not UTF-8 text; leaving it alone", path.display())),
+        Ok(bytes) => String::from_utf8(bytes).map_err(|_| HelperError::NotUtf8(path.into())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(e) => Err(format!("reading {}: {e}", path.display())),
+        Err(e) => Err(HelperError::io("reading", path)(e)),
     }
 }
 
 /// Replace `path` with `text` without ever leaving it half written: the
 /// new text goes to a temporary file in the same folder (so it inherits the
 /// folder's permissions, like the stock hosts file) and is renamed over the
-/// original. The previous content is kept as `hosts.javal-env.bak`.
-fn write(path: &Path, old: &str, text: &str) -> Result<(), String> {
+/// original. The previous content is kept as `hosts.javal-env.bak`. A
+/// read-only hosts file stays read-only, and a file briefly held open by
+/// another program (antivirus) is retried.
+fn write(path: &Path, old: &str, text: &str) -> Result<(), HelperError> {
     if old == text {
         return Ok(());
     }
     let backup = path.with_extension("javal-env.bak");
-    if path.exists() {
-        fs::copy(path, &backup).map_err(|e| format!("backing up {}: {e}", path.display()))?;
-    }
+    let read_only = match fs::metadata(path) {
+        Ok(m) => {
+            fs::copy(path, &backup).map_err(HelperError::io("backing up", path))?;
+            m.permissions().readonly()
+        }
+        Err(_) => false,
+    };
     let tmp = path.with_extension("javal-env.tmp");
     let written = fs::File::create(&tmp).and_then(|mut f| {
         f.write_all(text.as_bytes())?;
@@ -59,26 +95,53 @@ fn write(path: &Path, old: &str, text: &str) -> Result<(), String> {
     });
     if let Err(e) = written {
         let _ = fs::remove_file(&tmp);
-        return Err(format!("writing {}: {e}", tmp.display()));
+        return Err(HelperError::io("writing", &tmp)(e));
     }
-    fs::rename(&tmp, path).map_err(|e| {
+    if read_only {
+        // Replacing a read-only file is refused; put the flag back after.
+        let _ = set_read_only(path, false);
+    }
+    let mut result = fs::rename(&tmp, path);
+    for _ in 0..10 {
+        match &result {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    || e.raw_os_error() == Some(32) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                result = fs::rename(&tmp, path);
+            }
+            _ => break,
+        }
+    }
+    if read_only {
+        let _ = set_read_only(path, true);
+    }
+    result.map_err(|e| {
         let _ = fs::remove_file(&tmp);
-        format!("replacing {}: {e}", path.display())
+        HelperError::io("replacing", path)(e)
     })
 }
 
+fn set_read_only(path: &Path, on: bool) -> std::io::Result<()> {
+    let mut perms = fs::metadata(path)?.permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(on);
+    fs::set_permissions(path, perms)
+}
+
 /// Replace `owner`'s block with `names`. Returns the names now mapped.
-pub fn set_names(path: &Path, owner: &str, names: &[String]) -> Result<Vec<String>, String> {
-    let names = hosts::check_names(names).map_err(|e| e.to_string())?;
+pub fn set_names(path: &Path, owner: &str, names: &[String]) -> Result<Vec<String>, HelperError> {
+    let names = hosts::check_names(names)?;
     let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let old = read(path)?;
-    let new = hosts::with_block(&old, owner, &names).map_err(|e: HostsError| e.to_string())?;
+    let new = hosts::with_block(&old, owner, &names)?;
     write(path, &old, &new)?;
     Ok(names)
 }
 
 /// Remove every Javal Env block (uninstall).
-pub fn remove_all(path: &Path) -> Result<(), String> {
+pub fn remove_all(path: &Path) -> Result<(), HelperError> {
     let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let old = read(path)?;
     write(path, &old, &hosts::without_any_block(&old))
@@ -86,18 +149,19 @@ pub fn remove_all(path: &Path) -> Result<(), String> {
 
 /// Answer one request from the user `owner` (a SID taken from the pipe).
 pub fn handle(req: Request, owner: &str, path: &Path) -> Response {
+    let fail = |e: HelperError| RpcError::new(e.code(), e.to_string());
     let result = match req.method.as_str() {
         method::HELPER_PING => Ok(serde_json::json!({ "version": javal_env_core::VERSION })),
         method::HELPER_GET_HOSTS => read(path)
             .map(|text| HostNames {
                 names: hosts::names_of(&text, owner),
             })
-            .map_err(|m| RpcError::new(code::INTERNAL_ERROR, m))
+            .map_err(fail)
             .and_then(to_value),
         method::HELPER_SET_HOSTS => match serde_json::from_value::<HostNames>(req.params) {
             Ok(p) => set_names(path, owner, &p.names)
                 .map(|names| HostNames { names })
-                .map_err(|m| RpcError::new(code::INVALID_PARAMS, m))
+                .map_err(fail)
                 .and_then(to_value),
             Err(e) => Err(RpcError::new(code::INVALID_PARAMS, e.to_string())),
         },

@@ -175,13 +175,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
     }
 }
 
-#[cfg(windows)]
-pub use platform::client_sid;
 pub use platform::{Listener, ServerStream, connect};
+#[cfg(windows)]
+pub use platform::{client_sid, connect_restricted, current_user_sid};
 
 /// Pipe of the helper service that edits the hosts file (machine-wide).
 #[cfg(windows)]
 pub const HELPER_PIPE: &str = r"\\.\pipe\javal-env-helper";
+
+/// Security of the helper pipe. Owner SYSTEM, so clients can tell the real
+/// service from a user process that grabbed the name. SYSTEM and
+/// administrators get full access. Signed-in (interactive) users may read
+/// and write data but not create pipe instances: 0x12018b = FILE_GENERIC_READ |
+/// FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES, without FILE_CREATE_PIPE_INSTANCE
+/// (which is the FILE_APPEND_DATA bit, so clients must not ask for
+/// GENERIC_WRITE; see [`connect_restricted`]).
+#[cfg(windows)]
+pub const HELPER_PIPE_SDDL: &str = "O:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12018b;;;IU)";
+
+/// SID of the LocalSystem account, the owner of the real helper pipe.
+pub const LOCAL_SYSTEM_SID: &str = "S-1-5-18";
 
 #[cfg(unix)]
 mod platform {
@@ -266,6 +279,36 @@ mod platform {
 
     pub type ServerStream = NamedPipeServer;
 
+    /// Connect to a pipe asking only for GENERIC_READ | FILE_WRITE_DATA, at
+    /// identification level (the server learns who we are but cannot act as
+    /// us). Returns the client and the SID that owns the pipe, so the caller
+    /// can refuse a pipe that the expected server did not create.
+    pub async fn connect_restricted(
+        endpoint: &Endpoint,
+    ) -> Result<(Client<NamedPipeClient>, String), IpcError> {
+        for _ in 0..50 {
+            match security::open_restricted(endpoint.as_str()) {
+                Ok(c) => {
+                    let owner = security::owner_sid(&c)?;
+                    return Ok((Client::new(c), owner));
+                }
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => {
+                    return Err(IpcError::NotRunning(endpoint.to_string()));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(std::io::Error::from_raw_os_error(ERROR_PIPE_BUSY as i32).into())
+    }
+
+    /// SID of the user running this process.
+    pub fn current_user_sid() -> std::io::Result<String> {
+        security::current_user_sid()
+    }
+
     /// Connect to a running daemon.
     pub async fn connect(endpoint: &Endpoint) -> Result<Client<NamedPipeClient>, IpcError> {
         for _ in 0..50 {
@@ -297,17 +340,17 @@ mod platform {
             Self::bind_secured(endpoint, security::PipeSecurity::current_user_only()?)
         }
 
-        /// The helper service's pipe: SYSTEM and administrators get full
-        /// access; signed-in (interactive) users may read and write data
-        /// but not create pipe instances (0x12018b = FILE_GENERIC_READ |
-        /// FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES, without
-        /// FILE_CREATE_PIPE_INSTANCE), so no user can serve the name. The
-        /// helper checks who is calling with [`client_sid`].
+        /// The helper service's pipe, secured by [`super::HELPER_PIPE_SDDL`].
+        /// The helper checks who is calling with [`client_sid`].
         pub async fn bind_for_interactive_users(endpoint: &Endpoint) -> Result<Self, IpcError> {
-            Self::bind_secured(
-                endpoint,
-                security::PipeSecurity::from_sddl("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12018b;;;IU)")?,
-            )
+            Self::bind_with_sddl(endpoint, super::HELPER_PIPE_SDDL).await
+        }
+
+        /// Create the first pipe instance with a security descriptor in
+        /// SDDL form (tests use the helper's rules without its owner, which
+        /// only SYSTEM may set).
+        pub async fn bind_with_sddl(endpoint: &Endpoint, sddl: &str) -> Result<Self, IpcError> {
+            Self::bind_secured(endpoint, security::PipeSecurity::from_sddl(sddl)?)
         }
 
         fn bind_secured(
@@ -329,7 +372,13 @@ mod platform {
         }
 
         pub async fn accept(&mut self) -> std::io::Result<NamedPipeServer> {
-            self.next.connect().await?;
+            if let Err(e) = self.next.connect().await {
+                // A failed instance (say, a client that closed before we
+                // connected) never recovers: replace it, or every later
+                // accept fails the same way.
+                self.next = create(&self.endpoint, &self.security, false)?;
+                return Err(e);
+            }
             let fresh = create(&self.endpoint, &self.security, false)?;
             Ok(std::mem::replace(&mut self.next, fresh))
         }
@@ -359,7 +408,7 @@ mod platform {
         use std::ffi::c_void;
         use std::ptr;
 
-        use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+        use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOptions};
         use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
         use windows_sys::Win32::Security::Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -435,7 +484,7 @@ mod platform {
             }
         }
 
-        fn current_user_sid() -> std::io::Result<String> {
+        pub fn current_user_sid() -> std::io::Result<String> {
             // SAFETY: the pseudo handle of the current process needs no closing.
             unsafe { process_user_sid(GetCurrentProcess()) }
         }
@@ -466,6 +515,88 @@ mod platform {
                     return Err(open_error);
                 }
                 token_user_sid(token)
+            }
+        }
+
+        /// Open a pipe client with GENERIC_READ | FILE_WRITE_DATA only, at
+        /// identification level, for overlapped I/O (as tokio needs).
+        pub fn open_restricted(name: &str) -> std::io::Result<NamedPipeClient> {
+            use std::os::windows::io::RawHandle;
+            use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+            use windows_sys::Win32::Storage::FileSystem::{
+                CreateFileW, FILE_FLAG_OVERLAPPED, FILE_WRITE_DATA, OPEN_EXISTING,
+                SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+            };
+            let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+            // SAFETY: `wide` is NUL-terminated; on success we own the handle
+            // and hand it to tokio, which closes it; on failure nothing is open.
+            unsafe {
+                let handle = CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_READ | FILE_WRITE_DATA,
+                    0,
+                    ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                    ptr::null_mut(),
+                );
+                if handle == INVALID_HANDLE_VALUE {
+                    return Err(std::io::Error::last_os_error());
+                }
+                NamedPipeClient::from_raw_handle(handle as RawHandle).inspect_err(|_| {
+                    CloseHandle(handle);
+                })
+            }
+        }
+
+        /// SID string of the owner of a pipe (or any kernel object handle).
+        pub fn owner_sid(
+            object: &impl std::os::windows::io::AsRawHandle,
+        ) -> std::io::Result<String> {
+            use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
+            use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+            use windows_sys::Win32::Security::{OWNER_SECURITY_INFORMATION, PSID};
+            let mut owner: PSID = ptr::null_mut();
+            let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+            // SAFETY: the handle is open for READ_CONTROL (GENERIC_READ);
+            // `owner` points into `descriptor`, which we free after copying.
+            unsafe {
+                let rc = GetSecurityInfo(
+                    object.as_raw_handle() as HANDLE,
+                    SE_KERNEL_OBJECT,
+                    OWNER_SECURITY_INFORMATION,
+                    &mut owner,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut descriptor,
+                );
+                if rc != ERROR_SUCCESS {
+                    return Err(std::io::Error::from_raw_os_error(rc as i32));
+                }
+                let sid = sid_string(owner);
+                LocalFree(descriptor as HLOCAL);
+                sid
+            }
+        }
+
+        /// # Safety
+        /// `sid` must point to a valid SID.
+        unsafe fn sid_string(sid: windows_sys::Win32::Security::PSID) -> std::io::Result<String> {
+            // SAFETY: the caller guarantees `sid`; the string Windows
+            // allocates is NUL-terminated and freed after copying.
+            unsafe {
+                let mut wide: *mut u16 = ptr::null_mut();
+                if ConvertSidToStringSidW(sid, &mut wide) == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let mut n = 0;
+                while *wide.add(n) != 0 {
+                    n += 1;
+                }
+                let s = String::from_utf16_lossy(std::slice::from_raw_parts(wide, n));
+                LocalFree(wide as HLOCAL);
+                Ok(s)
             }
         }
 
@@ -503,17 +634,7 @@ mod platform {
                     return Err(error);
                 }
                 let user = &*(buf.as_ptr().cast::<TOKEN_USER>());
-                let mut wide: *mut u16 = ptr::null_mut();
-                if ConvertSidToStringSidW(user.User.Sid, &mut wide) == 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                let mut n = 0;
-                while *wide.add(n) != 0 {
-                    n += 1;
-                }
-                let sid = String::from_utf16_lossy(std::slice::from_raw_parts(wide, n));
-                LocalFree(wide as HLOCAL);
-                Ok(sid)
+                sid_string(user.User.Sid)
             }
         }
     }

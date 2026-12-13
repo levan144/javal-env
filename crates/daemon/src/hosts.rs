@@ -80,7 +80,7 @@ mod platform {
         m: &str,
         names: Option<Vec<String>>,
     ) -> Result<Vec<String>, HelperError> {
-        let mut client = ipc::connect(&Endpoint::new(pipe))
+        let (mut client, owner) = ipc::connect_restricted(&Endpoint::new(pipe))
             .await
             .map_err(|e| match e {
                 IpcError::NotRunning(_) => super::not_installed(),
@@ -88,6 +88,15 @@ mod platform {
                     HelperError::unreachable(format!("connecting to the helper service: {other}"))
                 }
             })?;
+        // Only the real service (LocalSystem) can create a pipe owned by
+        // SYSTEM; anything else took the name while the service was down.
+        if owner != ipc::LOCAL_SYSTEM_SID {
+            return Err(HelperError::unreachable(format!(
+                "{pipe} is owned by {owner}, not by the helper service; another program holds \
+                 its name, so Javal Env will not send it anything. Restart Windows, then run \
+                 `jve helper install`"
+            )));
+        }
         let params = match names {
             Some(names) => serde_json::to_value(HostNames { names })
                 .map_err(|e| HelperError::unreachable(e.to_string()))?,
@@ -214,22 +223,47 @@ pub fn site_warning(st: &HostsStatus, domain: &str) -> Option<String> {
 }
 
 /// Install or remove the helper service. Windows shows the UAC prompt; the
-/// call returns once the elevated installer exits.
-pub fn run_installer(install: bool) -> Result<(), InstallError> {
-    platform_install::run(install)
+/// call returns once the elevated installer exits (at most 5 minutes). The
+/// installer writes why it failed to a file under the daemon's runtime
+/// folder, since its own console is hidden.
+pub fn run_installer(paths: &Paths, install: bool) -> Result<(), InstallError> {
+    let report = paths.runtime_dir().join("helper-installer.txt");
+    platform_install::run(install, &report)
 }
 
-#[cfg(windows)]
-mod platform_install {
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
+/// Longest wait for the user to answer the admin prompt and the installer
+/// to finish.
+#[cfg_attr(not(windows), allow(dead_code))]
+const INSTALLER_TIMEOUT_MS: u32 = 5 * 60 * 1000;
 
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod platform_install {
+    //! Elevation through ShellExecuteEx("runas") directly: no shell and no
+    //! command string, and "cancelled" only when Windows says the user
+    //! declined (ERROR_CANCELLED).
+
+    use std::path::Path;
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_CANCELLED, GetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+        ShellExecuteExW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    use super::INSTALLER_TIMEOUT_MS;
     use crate::installer::InstallError;
 
-    /// Exit code the script uses when the admin prompt is declined.
-    const CANCELLED: i32 = 1223;
+    fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        s.encode_wide().chain(Some(0)).collect()
+    }
 
-    pub fn run(install: bool) -> Result<(), InstallError> {
+    pub fn run(install: bool, report: &Path) -> Result<(), InstallError> {
         let exe = std::env::current_exe()
             .map_err(|e| InstallError::Failed(format!("finding the daemon: {e}")))?;
         let helper = exe.with_file_name("javal-env-helper.exe");
@@ -239,40 +273,73 @@ mod platform_install {
                 helper.display()
             )));
         }
-        // PowerShell single-quoted string: only `'` needs escaping.
-        let path = helper.display().to_string().replace('\'', "''");
         let verb = if install { "install" } else { "uninstall" };
-        // A declined prompt throws; without the catch `$p` stays null and
-        // the script would exit 0.
-        let script = format!(
-            "$ErrorActionPreference = 'Stop'; \
-             try {{ $p = Start-Process -FilePath '{path}' -ArgumentList '{verb}' -Verb RunAs \
-             -WindowStyle Hidden -Wait -PassThru }} catch {{ exit {CANCELLED} }}; \
-             if ($null -eq $p) {{ exit 1 }}; exit $p.ExitCode"
-        );
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-        let powershell = std::path::PathBuf::from(root)
-            .join("System32")
-            .join("WindowsPowerShell")
-            .join("v1.0")
-            .join("powershell.exe");
-        let out = Command::new(powershell)
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .stdin(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| InstallError::Failed(format!("running PowerShell: {e}")))?;
-        match out.status.code() {
-            Some(0) => Ok(()),
-            Some(CANCELLED) => Err(InstallError::Failed(format!(
-                "the helper {verb} was cancelled at the admin prompt"
-            ))),
-            code => Err(InstallError::Failed(format!(
-                "the helper {verb} failed (exit code {})",
-                code.map_or_else(|| "none".to_owned(), |c| c.to_string())
-            ))),
+        // The installer only overwrites this file; it never creates it.
+        if let Some(dir) = report.parent() {
+            let _ = std::fs::create_dir_all(dir);
         }
+        std::fs::write(report, "")
+            .map_err(|e| InstallError::Failed(format!("creating {}: {e}", report.display())))?;
+        // Windows paths cannot contain `"`, so quoting is enough.
+        let params = format!("{verb} --report \"{}\"", report.display());
+        let (runas, file, params) = (
+            wide("runas".as_ref()),
+            wide(helper.as_os_str()),
+            wide(params.as_ref()),
+        );
+        // SAFETY: SHELLEXECUTEINFOW is plain data (all-zero is valid); the
+        // strings outlive the call; the process handle we asked for is
+        // closed on every path below.
+        unsafe {
+            let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+            info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+            info.lpVerb = runas.as_ptr();
+            info.lpFile = file.as_ptr();
+            info.lpParameters = params.as_ptr();
+            info.nShow = SW_HIDE;
+            if ShellExecuteExW(&mut info) == 0 {
+                let err = GetLastError();
+                return Err(InstallError::Failed(if err == ERROR_CANCELLED {
+                    format!("the helper {verb} was cancelled at the admin prompt")
+                } else {
+                    format!(
+                        "starting the helper {verb}: {}",
+                        std::io::Error::from_raw_os_error(err as i32)
+                    )
+                }));
+            }
+            if info.hProcess.is_null() {
+                return Err(InstallError::Failed(format!(
+                    "starting the helper {verb}: Windows returned no process"
+                )));
+            }
+            let waited = WaitForSingleObject(info.hProcess, INSTALLER_TIMEOUT_MS);
+            let mut code = 1u32;
+            let got = waited == WAIT_OBJECT_0 && GetExitCodeProcess(info.hProcess, &mut code) != 0;
+            CloseHandle(info.hProcess);
+            if waited == WAIT_TIMEOUT {
+                return Err(InstallError::Failed(format!(
+                    "the helper {verb} did not finish within 5 minutes"
+                )));
+            }
+            if !got {
+                return Err(InstallError::Failed(format!(
+                    "waiting for the helper {verb}: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            if code == 0 {
+                return Ok(());
+            }
+        }
+        let why = std::fs::read_to_string(report).unwrap_or_default();
+        let why = why.trim();
+        Err(InstallError::Failed(if why.is_empty() {
+            format!("the helper {verb} failed")
+        } else {
+            format!("the helper {verb} failed: {why}")
+        }))
     }
 }
 
@@ -280,7 +347,7 @@ mod platform_install {
 mod platform_install {
     use crate::installer::InstallError;
 
-    pub fn run(_install: bool) -> Result<(), InstallError> {
+    pub fn run(_install: bool, _report: &std::path::Path) -> Result<(), InstallError> {
         Err(InstallError::Failed(
             "the hosts helper is Windows only for now; add `127.0.0.1 <domain>` lines to \
              /etc/hosts yourself"

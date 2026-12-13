@@ -370,7 +370,8 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
         method::HELPER_INSTALL | method::HELPER_UNINSTALL => {
             let install = req.method == method::HELPER_INSTALL;
             // Waits for the user to answer the admin prompt.
-            match blocking(move || hosts::run_installer(install)).await {
+            let paths = state.paths.clone();
+            match blocking(move || hosts::run_installer(&paths, install)).await {
                 Ok(()) if install => {
                     // The service needs a moment to open its pipe.
                     let _guard = state.changes.lock().await;

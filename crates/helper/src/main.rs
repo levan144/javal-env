@@ -4,9 +4,13 @@
 //! - `javal-env-helper install` (as administrator): copy this program to
 //!   `%ProgramFiles%\Javal\Env\helper\`, where only administrators can
 //!   change it, register it as the `JavalEnvHelper` service and start it.
+//!   Installing again upgrades in place.
 //! - `javal-env-helper uninstall` (as administrator): stop and remove the
 //!   service and every Javal Env block in the hosts file.
 //! - `javal-env-helper run`: the service entry point (started by Windows).
+//!
+//! `--report <file>` after install/uninstall writes the error there too:
+//! the daemon starts us elevated with a hidden console, so stderr is lost.
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
@@ -44,23 +48,49 @@ mod windows {
     use windows_service::{define_windows_service, service_dispatcher};
 
     pub fn main() -> ExitCode {
-        let arg = std::env::args().nth(1).unwrap_or_default();
-        let result = match arg.as_str() {
-            "run" => service_dispatcher::start(SERVICE_NAME, ffi_service_main)
-                .context("this command is started by Windows, not by hand"),
-            "install" => install(),
-            "uninstall" => uninstall(),
-            _ => {
-                eprintln!("usage: javal-env-helper install | uninstall");
-                return ExitCode::from(2);
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let report = match args.get(1..) {
+            Some([flag, file]) if flag == "--report" => Some(PathBuf::from(file)),
+            Some([]) | None => None,
+            Some(_) => return usage(),
+        };
+        let result = match args.first().map(String::as_str) {
+            Some("run") if report.is_none() => {
+                service_dispatcher::start(SERVICE_NAME, ffi_service_main)
+                    .context("this command is started by Windows, not by hand")
             }
+            Some("install") => install(),
+            Some("uninstall") => uninstall(),
+            _ => return usage(),
         };
         match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("error: {e:#}");
+                let message = format!("{e:#}");
+                eprintln!("error: {message}");
+                if let Some(report) = report {
+                    write_report(&report, &message);
+                }
                 ExitCode::FAILURE
             }
+        }
+    }
+
+    fn usage() -> ExitCode {
+        eprintln!("usage: javal-env-helper install | uninstall [--report <file>]");
+        ExitCode::from(2)
+    }
+
+    /// Overwrite the daemon's report file. It must already exist: we run
+    /// elevated and never create files where the user points us.
+    fn write_report(path: &std::path::Path, message: &str) {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)
+        {
+            let _ = f.write_all(message.as_bytes());
         }
     }
 
@@ -166,17 +196,44 @@ mod windows {
         Ok(())
     }
 
+    const EXE: &str = "javal-env-helper.exe";
+    const OLD_EXE: &str = "javal-env-helper.old.exe";
+
+    /// Put this program into `dir`. A running service keeps its exe
+    /// locked, but a locked exe can still be renamed: move it aside, then
+    /// move the new copy in. Nothing changes if the copy fails.
+    fn place_binary(dir: &std::path::Path) -> anyhow::Result<PathBuf> {
+        let target = dir.join(EXE);
+        let me = std::env::current_exe().context("finding this program")?;
+        if me == target {
+            return Ok(target);
+        }
+        let staged = dir.join("javal-env-helper.new.exe");
+        std::fs::copy(&me, &staged)
+            .with_context(|| format!("copying the helper to {}", staged.display()))?;
+        let old = dir.join(OLD_EXE);
+        let _ = std::fs::remove_file(&old);
+        if target.exists() {
+            std::fs::rename(&target, &old).with_context(|| {
+                let _ = std::fs::remove_file(&staged);
+                format!("moving the old helper {} aside", target.display())
+            })?;
+        }
+        if let Err(e) = std::fs::rename(&staged, &target) {
+            // Put the old one back so the existing service still works.
+            let _ = std::fs::rename(&old, &target);
+            let _ = std::fs::remove_file(&staged);
+            return Err(e).with_context(|| format!("placing the helper at {}", target.display()));
+        }
+        Ok(target)
+    }
+
     fn install() -> anyhow::Result<()> {
         let manager = manager()?;
-        remove_service(&manager)?;
         let dir = install_dir()?;
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        let target = dir.join("javal-env-helper.exe");
-        let me = std::env::current_exe().context("finding this program")?;
-        if me != target {
-            std::fs::copy(&me, &target)
-                .with_context(|| format!("copying the helper to {}", target.display()))?;
-        }
+        let target = place_binary(&dir)?;
+        remove_service(&manager)?;
         let info = ServiceInfo {
             name: OsString::from(SERVICE_NAME),
             display_name: OsString::from(SERVICE_DISPLAY_NAME),
@@ -199,6 +256,31 @@ mod windows {
         service
             .start::<&str>(&[])
             .context("starting the helper service")?;
+        // The service reports Running only once its pipe is open.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let st = service.query_status()?;
+            match st.current_state {
+                ServiceState::Running => break,
+                ServiceState::Stopped => {
+                    let code = match st.exit_code {
+                        ServiceExitCode::Win32(c) | ServiceExitCode::ServiceSpecific(c) => c,
+                    };
+                    if code == BIND_FAILED {
+                        bail!(
+                            "the helper service could not open {HELPER_PIPE}: another program \
+                             is using that name. Restart Windows and install again"
+                        );
+                    }
+                    bail!("the helper service stopped right after starting (exit code {code})");
+                }
+                _ if Instant::now() > deadline => {
+                    bail!("the helper service did not start within 15 s")
+                }
+                _ => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+        let _ = std::fs::remove_file(dir.join(OLD_EXE));
         println!("installed and started {SERVICE_DISPLAY_NAME}");
         Ok(())
     }
@@ -206,10 +288,34 @@ mod windows {
     fn uninstall() -> anyhow::Result<()> {
         let manager = manager()?;
         remove_service(&manager)?;
-        remove_all(&hosts()?).map_err(anyhow::Error::msg)?;
+        remove_all(&hosts()?)?;
         let dir = install_dir()?;
-        let _ = std::fs::remove_file(dir.join("javal-env-helper.exe"));
+        // The stopped service's process may take a moment to let go of its exe.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for name in [EXE, OLD_EXE] {
+            let path = dir.join(name);
+            while path.exists() {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => break,
+                    Err(_) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(200))
+                    }
+                    Err(e) => bail!(
+                        "removed the service and hosts entries, but not {}: {e}; delete it \
+                         after restarting Windows",
+                        path.display()
+                    ),
+                }
+            }
+        }
+        // Empty folders only: Javal\Env may hold other products' files.
         let _ = std::fs::remove_dir(&dir);
+        if let Some(env) = dir.parent() {
+            let _ = std::fs::remove_dir(env);
+            if let Some(javal) = env.parent() {
+                let _ = std::fs::remove_dir(javal);
+            }
+        }
         println!("removed {SERVICE_DISPLAY_NAME} and its hosts entries");
         Ok(())
     }
@@ -237,6 +343,9 @@ mod windows {
         }
     }
 
+    /// Exit code when the pipe name is taken (ERROR_ALREADY_EXISTS).
+    const BIND_FAILED: u32 = 183;
+
     fn run_service() -> anyhow::Result<()> {
         let (stop_tx, stop_rx) = watch::channel(false);
         let handle =
@@ -248,28 +357,49 @@ mod windows {
                 ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
                 _ => ServiceControlHandlerResult::NotImplemented,
             })?;
-        handle.set_service_status(status(ServiceState::Running, 0))?;
-        let result = tokio::runtime::Builder::new_current_thread()
+        let rt = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .context("starting the runtime")
-            .and_then(|rt| rt.block_on(serve(stop_rx)));
+        {
+            Ok(rt) => rt,
+            Err(e) => {
+                handle.set_service_status(status(ServiceState::Stopped, 1))?;
+                return Err(e).context("starting the runtime");
+            }
+        };
+        // Open the pipe before reporting Running, so install can tell a
+        // working service from one that lost its pipe name.
+        let endpoint = Endpoint::new(HELPER_PIPE);
+        let listener = match rt.block_on(Listener::bind_for_interactive_users(&endpoint)) {
+            Ok(l) => l,
+            Err(e) => {
+                let code = if matches!(e, ipc::IpcError::AlreadyRunning(_)) {
+                    BIND_FAILED
+                } else {
+                    1
+                };
+                handle.set_service_status(status(ServiceState::Stopped, code))?;
+                return Err(e).context("creating the helper pipe");
+            }
+        };
+        handle.set_service_status(status(ServiceState::Running, 0))?;
+        let result = rt.block_on(serve(listener, stop_rx));
         let code = if result.is_ok() { 0 } else { 1 };
         handle.set_service_status(status(ServiceState::Stopped, code))?;
         result
     }
 
     /// Answer requests until the service is asked to stop.
-    async fn serve(mut stop: watch::Receiver<bool>) -> anyhow::Result<()> {
-        let endpoint = Endpoint::new(HELPER_PIPE);
-        let mut listener = Listener::bind_for_interactive_users(&endpoint)
-            .await
-            .context("creating the helper pipe")?;
+    async fn serve(mut listener: Listener, mut stop: watch::Receiver<bool>) -> anyhow::Result<()> {
         let hosts = Arc::new(hosts()?);
         loop {
             tokio::select! {
                 accepted = listener.accept() => {
-                    let Ok(pipe) = accepted else { continue };
+                    let Ok(pipe) = accepted else {
+                        // A client that vanished mid-connect; don't spin.
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    };
                     let hosts = hosts.clone();
                     tokio::spawn(async move { connection(pipe, &hosts).await });
                 }
