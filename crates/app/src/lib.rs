@@ -16,6 +16,7 @@
 //!   `daemon://log-error`: `{service, message}` when the daemon refuses one.
 
 pub mod bridge;
+pub mod tray;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,7 +30,9 @@ use javal_env_core::rpc::{Event, topic};
 use serde::Serialize;
 use serde_json::Value;
 use tauri::async_runtime::JoinHandle;
-use tauri::{AppHandle, Emitter};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 use tauri_plugin_opener::OpenerExt;
 use tracing::warn;
 
@@ -235,7 +238,9 @@ fn connection_state(conn: tauri::State<'_, Arc<Connection>>) -> Option<Connectio
 
 /// Follow status and metrics for as long as the app runs, reconnecting
 /// (and starting the daemon) when the connection drops.
-async fn pump_events(app: AppHandle, conn: Arc<Connection>, target: Target) {
+async fn pump_events(app: AppHandle, conn: Arc<Connection>, bridge: Arc<Bridge>) {
+    let target = bridge.target().clone();
+    let tray_services = app.state::<Arc<tray::Services>>().inner().clone();
     let mut attempt = 0;
     loop {
         let error = match target.connect().await {
@@ -255,8 +260,18 @@ async fn pump_events(app: AppHandle, conn: Arc<Connection>, target: Target) {
                                 error: None,
                             },
                         );
+                        load_tray(app.clone(), bridge.clone());
                     },
                     |ev| {
+                        match &ev {
+                            Event::Service { service } => {
+                                if tray_services.update(service) {
+                                    refresh_tray(&app);
+                                }
+                            }
+                            Event::Lagged { .. } => load_tray(app.clone(), bridge.clone()),
+                            _ => {}
+                        }
                         let _ = app.emit("daemon://event", ev);
                     },
                 )
@@ -272,8 +287,156 @@ async fn pump_events(app: AppHandle, conn: Arc<Connection>, target: Target) {
                 error: Some(error),
             },
         );
+        tray_services.disconnected();
+        refresh_tray(&app);
         tokio::time::sleep(backoff(attempt)).await;
         attempt += 1;
+    }
+}
+
+/// Fill the tray's service list from `services.list`.
+fn load_tray(app: AppHandle, bridge: Arc<Bridge>) {
+    tauri::async_runtime::spawn(async move {
+        match bridge.call("services.list", Value::Null).await {
+            Ok(v) => match serde_json::from_value::<javal_env_core::rpc::ServicesResult>(v) {
+                Ok(r) => {
+                    app.state::<Arc<tray::Services>>().set_all(&r.services);
+                    refresh_tray(&app);
+                }
+                Err(e) => warn!(error = %e, "unexpected services.list reply"),
+            },
+            Err(e) => warn!(error = %e, "tray could not list services"),
+        }
+    });
+}
+
+const TRAY_ID: &str = "main";
+
+/// Rebuild the tray menu from the current service list.
+fn refresh_tray(app: &AppHandle) {
+    let Some(icon) = app.tray_by_id(TRAY_ID) else {
+        return;
+    };
+    match build_menu(app) {
+        Ok(menu) => {
+            if let Err(e) = icon.set_menu(Some(menu)) {
+                warn!(error = %e, "updating the tray menu");
+            }
+        }
+        Err(e) => warn!(error = %e, "building the tray menu"),
+    }
+}
+
+fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let menu = Menu::new(app)?;
+    for entry in app.state::<Arc<tray::Services>>().entries() {
+        match entry {
+            tray::Entry::Item { action, label } => menu.append(&MenuItem::with_id(
+                app,
+                action.id(),
+                label,
+                true,
+                None::<&str>,
+            )?)?,
+            tray::Entry::Note(text) => {
+                menu.append(&MenuItem::new(app, text, false, None::<&str>)?)?
+            }
+            tray::Entry::Separator => menu.append(&PredefinedMenuItem::separator(app)?)?,
+        }
+    }
+    Ok(menu)
+}
+
+fn show_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct Notice {
+    kind: &'static str,
+    text: String,
+}
+
+fn on_tray_action(app: &AppHandle, action: tray::Action) {
+    use tray::Action;
+    let (method, params, what) = match action {
+        Action::Open => return show_window(app),
+        Action::Quit => return app.exit(0),
+        Action::StartDaemon => {
+            let bridge = app.state::<Arc<Bridge>>().inner().clone();
+            bridge.target().allow_start();
+            (
+                "daemon.ping",
+                Value::Null,
+                "starting the Javal Env service".to_string(),
+            )
+        }
+        Action::Start(s) => (
+            "services.start",
+            serde_json::json!({ "service": s }),
+            format!("starting {}", tray::service_label(&s)),
+        ),
+        Action::Stop(s) => (
+            "services.stop",
+            serde_json::json!({ "service": s }),
+            format!("stopping {}", tray::service_label(&s)),
+        ),
+    };
+    let app = app.clone();
+    let bridge = app.state::<Arc<Bridge>>().inner().clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = bridge.call(method, params).await {
+            // The window shows it; the menu follows the status events.
+            let _ = app.emit(
+                "app://notice",
+                Notice {
+                    kind: "error",
+                    text: format!("{what}: {}", e.message),
+                },
+            );
+        }
+    });
+}
+
+/// Create the tray icon. Returns whether there is one (some Linux
+/// desktops have no tray).
+fn create_tray(app: &tauri::App) -> bool {
+    let handle = app.handle();
+    let built = build_menu(handle).and_then(|menu| {
+        let mut b = TrayIconBuilder::with_id(TRAY_ID)
+            .tooltip("Javal Env")
+            .menu(&menu)
+            .show_menu_on_left_click(false)
+            .on_menu_event(|app, ev| {
+                if let Some(action) = tray::Action::parse(ev.id().as_ref()) {
+                    on_tray_action(app, action);
+                }
+            })
+            .on_tray_icon_event(|icon, ev| {
+                if let TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } = ev
+                {
+                    show_window(icon.app_handle());
+                }
+            });
+        if let Some(icon) = handle.default_window_icon() {
+            b = b.icon(icon.clone());
+        }
+        b.build(handle)
+    });
+    match built {
+        Ok(_) => true,
+        Err(e) => {
+            warn!(error = %e, "no tray icon; closing the window quits the app");
+            false
+        }
     }
 }
 
@@ -300,12 +463,25 @@ pub fn run() {
         }
     };
     let conn = Arc::new(Connection::default());
+    let bridge = Arc::new(Bridge::new(target));
+    let has_tray = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tray_flag = has_tray.clone();
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .manage(Arc::new(Bridge::new(target.clone())))
+        .manage(bridge.clone())
         .manage(Logs::default())
         .manage(conn.clone())
+        .manage(Arc::new(tray::Services::default()))
+        .on_window_event(move |window, event| {
+            // With a tray, closing only hides the window; quit from the tray.
+            if let WindowEvent::CloseRequested { api, .. } = event
+                && tray_flag.load(Ordering::Relaxed)
+            {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             rpc,
             follow_log,
@@ -315,8 +491,9 @@ pub fn run() {
             open_url
         ])
         .setup(move |app| {
+            has_tray.store(create_tray(app), Ordering::Relaxed);
             let handle = app.handle().clone();
-            tauri::async_runtime::spawn(pump_events(handle, conn, target));
+            tauri::async_runtime::spawn(pump_events(handle, conn, bridge));
             Ok(())
         })
         .run(tauri::generate_context!());

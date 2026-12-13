@@ -75,6 +75,7 @@ export async function start(): Promise<void> {
     // Anything may have changed while disconnected.
     if (c.connected) void refreshAll();
   });
+  await d.onNotice((n) => toast(n.kind, n.text));
   await d.onEvent((ev) => {
     if (ev.topic === "service") {
       statusSeen.set(ev.service.name, (statusSeen.get(ev.service.name) ?? 0) + 1);

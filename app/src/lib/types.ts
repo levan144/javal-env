@@ -74,3 +74,63 @@ export interface RpcFailure {
 }
 
 export const METRICS_INTERVAL_MS = 2000;
+
+export interface ModuleInfo {
+  id: string;
+  name: string;
+  tool: string;
+  /** `language`, `web-server`, `database`, `web-app` or `tool`. */
+  category: string;
+  description: string;
+  enabled: boolean;
+  binaries: string[];
+  /** Installed versions, highest first. */
+  installed: string[];
+}
+
+export interface AvailableTool {
+  tool: string;
+  /** Highest first. */
+  versions: string[];
+}
+
+export interface AvailableResult {
+  platform: string;
+  registry: string;
+  serial: number;
+  tools: AvailableTool[];
+}
+
+export interface InstallResult extends InstalledVersion {
+  downloaded: boolean;
+}
+
+export interface DbCredentials {
+  service: string;
+  host: string;
+  port: number;
+  user: string;
+  password?: string;
+  database?: string;
+  url: string;
+  note?: string;
+}
+
+export interface TlsStatus {
+  ca_cert: string;
+  exists: boolean;
+  fingerprint?: string;
+  /** Unix seconds. */
+  expires?: number;
+  trusted?: boolean;
+  permitted: string[];
+  warnings?: string[];
+}
+
+export interface HostsStatus {
+  supported: boolean;
+  helper: boolean;
+  wanted: string[];
+  mapped: string[];
+  warnings?: string[];
+}

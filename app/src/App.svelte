@@ -6,9 +6,19 @@
   import { app, errorText, start, startDaemon, toast } from "./lib/state.svelte";
   import Dashboard from "./pages/Dashboard.svelte";
   import Services from "./pages/Services.svelte";
+  import Databases from "./pages/Databases.svelte";
+  import Modules from "./pages/Modules.svelte";
+  import Settings from "./pages/Settings.svelte";
   import Sites from "./pages/Sites.svelte";
 
-  const pages = { dashboard: Dashboard, services: Services, sites: Sites } as const;
+  const pages = {
+    dashboard: Dashboard,
+    services: Services,
+    sites: Sites,
+    databases: Databases,
+    modules: Modules,
+    settings: Settings,
+  } as const;
   type Page = keyof typeof pages;
 
   function fromHash(): Page {
@@ -53,7 +63,8 @@
     {/if}
     <!-- While disconnected the figures are stale: dim them and block actions. -->
     <div class="flex min-h-0 flex-1 flex-col {app.connected ? '' : 'opacity-50'}" inert={!app.connected}>
-      <Current />
+      <!-- Keyed so each visit reloads the page's data. -->
+      {#key page}<Current />{/key}
     </div>
   </main>
 </div>

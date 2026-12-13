@@ -497,10 +497,21 @@ TypeScript). The app is one more daemon client: it holds no state of its own.
   the pipe; it can only call the allowlisted methods.
 - **Without Tauri** (`pnpm dev` in a browser), `app/src/lib/mock.ts` stands in for the
   daemon so pages can be designed and screenshotted without services.
-- **Pages (3b):** dashboard (running count, CPU, RAM, sites, per-service sparklines from
+- **Pages:** dashboard (running count, CPU, RAM, sites, per-service sparklines from
   `metrics.history` plus live samples), services (start/stop/restart, live log panel),
-  sites (add with folder picker, PHP version and server; remove). 3c adds modules and
-  versions, databases, settings and the tray.
+  sites (add with folder picker, PHP version and server; remove), modules (the
+  first-party marketplace: on/off per module, install a registry version, remove an
+  installed one), databases (shown only while MariaDB or PostgreSQL is on: connection
+  details, change a password, create a database with its own user), settings (HTTPS
+  trust, hosts helper, theme, daemon info). All of it uses existing RPC methods.
+- **Tray:** open the window, start or stop each service of an enabled module, quit.
+  The menu is rebuilt from the same `services` events the window gets (and from
+  `services.list` after a reconnect or `lagged`), so it costs nothing while nothing
+  changes. With a tray, closing the window hides it; quitting the app leaves the
+  daemon and services running. Without a tray (some Linux desktops) closing quits.
+  Tray failures reach the window as `app://notice` `{kind, text}`.
+- **Theme:** system, light or dark, kept in the page's local storage (a window
+  preference, not daemon state) and applied as `data-theme` on `<html>`.
 
 ## Phase plan
 

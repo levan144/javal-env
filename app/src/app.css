@@ -20,8 +20,9 @@
   color-scheme: light;
 }
 
+/* Dark follows the system unless Settings picks a theme (data-theme on <html>). */
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     --bg: #101216;
     --panel: #171a20;
     --panel-2: #1e222a;
@@ -37,6 +38,23 @@
     --chart-mem: #2dd4bf;
     color-scheme: dark;
   }
+}
+
+:root[data-theme="dark"] {
+  --bg: #101216;
+  --panel: #171a20;
+  --panel-2: #1e222a;
+  --border: #2a2f38;
+  --text: #e8eaee;
+  --muted: #9aa1ad;
+  --accent: #818cf8;
+  --accent-soft: #23264a;
+  --ok: #4ade80;
+  --warn: #fbbf24;
+  --err: #f87171;
+  --chart-cpu: #818cf8;
+  --chart-mem: #2dd4bf;
+  color-scheme: dark;
 }
 
 @theme inline {
