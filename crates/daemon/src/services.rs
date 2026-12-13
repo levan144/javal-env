@@ -600,14 +600,24 @@ fn init_mariadb(version_dir: &Path, state: &Path, logs: &Path, port: u16) -> Res
     let tmp = state.join("data.tmp");
     let args = db_platform::install_args(version_dir, &tmp, port);
     let log = logs.join("mariadb-install.log");
-    init_data(&tool, &args, state, &log, "MariaDB", |tmp| {
+    let boot_log = logs.join("mariadb-bootstrap.log");
+    crate::dbauth::forget(state);
+    init_data(&tool, &args, state, &log, "MariaDB", |tmp, deadline| {
         let password = crate::dbauth::generate()?;
         let args = db_platform::bootstrap_args(version_dir, tmp);
         let sql = crate::dbauth::mariadb_bootstrap_sql(&password);
-        run_bounded(&server, &args, state, &log, Some(sql.as_bytes()), true).map_err(|reason| {
+        run_bounded(
+            &server,
+            &args,
+            state,
+            &boot_log,
+            Some(sql.as_bytes()),
+            deadline,
+        )
+        .map_err(|reason| {
             InstallError::Failed(format!(
                 "setting the MariaDB root password failed ({reason}); see {}",
-                log.display()
+                boot_log.display()
             ))
         })?;
         crate::dbauth::store(state, &password)
@@ -627,6 +637,7 @@ fn init_postgres(version_dir: &Path, state: &Path, logs: &Path) -> Result<()> {
     })?;
     let tmp = state.join("data.tmp");
     // initdb reads the password from a file, never from the command line.
+    crate::dbauth::forget(state);
     let password = crate::dbauth::generate()?;
     let pwfile = state.join(".initdb-password");
     crate::tls::write_atomic(&pwfile, format!("{password}\n").as_bytes(), true)?;
@@ -646,7 +657,7 @@ fn init_postgres(version_dir: &Path, state: &Path, logs: &Path) -> Result<()> {
         state,
         &logs.join("postgresql-init.log"),
         "PostgreSQL",
-        |_| crate::dbauth::store(state, &password),
+        |_, _| crate::dbauth::store(state, &password),
     );
     let _ = fs::remove_file(&pwfile);
     r
@@ -655,25 +666,27 @@ fn init_postgres(version_dir: &Path, state: &Path, logs: &Path) -> Result<()> {
 /// Run a database's setup tool into `<state>/data.tmp`, then `finish` on
 /// that folder, and rename it to `data` only when both succeed, so a failed
 /// first start never leaves a half-made database behind. The tool's output
-/// goes to `log`.
+/// goes to `log`. Both steps share one [`INIT_TIMEOUT`]; `finish` gets the
+/// deadline.
 fn init_data(
     tool: &Path,
     args: &[String],
     state: &Path,
     log: &Path,
     what: &str,
-    finish: impl FnOnce(&Path) -> Result<()>,
+    finish: impl FnOnce(&Path, std::time::Instant) -> Result<()>,
 ) -> Result<()> {
     let tmp = state.join("data.tmp");
     let _ = fs::remove_dir_all(&tmp);
-    if let Err(reason) = run_bounded(tool, args, state, log, None, false) {
+    let deadline = std::time::Instant::now() + INIT_TIMEOUT;
+    if let Err(reason) = run_bounded(tool, args, state, log, None, deadline) {
         let _ = fs::remove_dir_all(&tmp);
         return Err(InstallError::Failed(format!(
             "creating the {what} data folder failed ({reason}); see {}",
             log.display()
         )));
     }
-    if let Err(e) = finish(&tmp) {
+    if let Err(e) = finish(&tmp, deadline) {
         let _ = fs::remove_dir_all(&tmp);
         return Err(e);
     }
@@ -681,28 +694,27 @@ fn init_data(
         .map_err(|e| InstallError::Failed(format!("moving {} into place: {e}", tmp.display())))
 }
 
-/// Run `tool` with output to `log` (appended when `append`), `stdin` fed
-/// from `input`, for at most [`INIT_TIMEOUT`]. On failure returns why: the
-/// timeout, or the log's last two lines.
+/// Why a [`run_bounded`] step failed: the deadline, or the log's last lines.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct StepFailed(String);
+
+/// Run `tool` with output to `log` (replaced), `stdin` fed from `input`,
+/// until `deadline` at most.
 fn run_bounded(
     tool: &Path,
     args: &[String],
     cwd: &Path,
     log: &Path,
     input: Option<&[u8]>,
-    append: bool,
-) -> std::result::Result<(), String> {
+    deadline: std::time::Instant,
+) -> std::result::Result<(), StepFailed> {
     use std::io::Write as _;
-    let out = fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .append(append)
-        .truncate(!append)
-        .open(log)
-        .map_err(|e| format!("opening {}: {e}", log.display()))?;
+    let out = fs::File::create(log)
+        .map_err(|e| StepFailed(format!("creating {}: {e}", log.display())))?;
     let err = out
         .try_clone()
-        .map_err(|e| format!("opening {}: {e}", log.display()))?;
+        .map_err(|e| StepFailed(format!("opening {}: {e}", log.display())))?;
     let mut cmd = std::process::Command::new(tool);
     cmd.args(args)
         .current_dir(cwd)
@@ -716,17 +728,16 @@ fn run_bounded(
     db_platform::hide_window(&mut cmd);
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("running {}: {e}", tool.display()))?;
+        .map_err(|e| StepFailed(format!("running {}: {e}", tool.display())))?;
     if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
         // Small input; closing stdin tells the tool it has everything.
         let _ = stdin.write_all(input);
     }
     // Bounded wait: this runs while the daemon holds its change lock.
-    let started = std::time::Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if started.elapsed() < INIT_TIMEOUT => {
+            Ok(None) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             Ok(None) | Err(_) => {
@@ -738,10 +749,10 @@ fn run_bounded(
     };
     match status {
         Some(s) if s.success() => Ok(()),
-        None => Err(format!(
-            "it did not finish within {} s",
+        None => Err(StepFailed(format!(
+            "setup did not finish within {} s",
             INIT_TIMEOUT.as_secs()
-        )),
+        ))),
         Some(_) => {
             let text = fs::read_to_string(log).unwrap_or_default();
             let last: Vec<&str> = text
@@ -751,7 +762,9 @@ fn run_bounded(
                 .rev()
                 .take(2)
                 .collect();
-            Err(last.into_iter().rev().collect::<Vec<_>>().join(" / "))
+            Err(StepFailed(
+                last.into_iter().rev().collect::<Vec<_>>().join(" / "),
+            ))
         }
     }
 }

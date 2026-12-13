@@ -58,24 +58,27 @@ pub fn read(state: &Path) -> Option<String> {
 }
 
 /// SQL that MariaDB runs once in `--bootstrap` mode right after
-/// `mariadb-install-db`: give every loopback `root` the password and drop
-/// accounts that would allow other ways in (root at the machine's own name,
-/// anonymous users). `password` is letters and digits only.
+/// `mariadb-install-db`: drop accounts that would allow other ways in
+/// (`root` at the machine's own name, however install-db escaped it, and
+/// anonymous users), then give every loopback `root` the password.
+/// `password` is letters and digits only.
 pub fn mariadb_bootstrap_sql(password: &str) -> String {
     debug_assert!(password.chars().all(|c| c.is_ascii_alphanumeric()));
     format!(
         "FLUSH PRIVILEGES;\n\
+         DELETE FROM mysql.global_priv WHERE User = '' \
+         OR (User = 'root' AND Host NOT IN ('localhost', '127.0.0.1', '::1'));\n\
+         FLUSH PRIVILEGES;\n\
          ALTER USER IF EXISTS 'root'@'localhost' IDENTIFIED BY '{password}', \
          'root'@'127.0.0.1' IDENTIFIED BY '{password}', \
-         'root'@'::1' IDENTIFIED BY '{password}';\n\
-         DROP USER IF EXISTS ''@'localhost';\n\
-         SET @h = @@hostname;\n\
-         SET @s = IF(@h IN ('localhost', '127.0.0.1', '::1'), 'DO 0', \
-         CONCAT('DROP USER IF EXISTS ''root''@''', @h, ''', ''''@''', @h, ''''));\n\
-         PREPARE st FROM @s;\n\
-         EXECUTE st;\n\
-         DEALLOCATE PREPARE st;\n"
+         'root'@'::1' IDENTIFIED BY '{password}';\n"
     )
+}
+
+/// Forget the saved password before a new data folder is made, so a
+/// failed attempt never leaves one that belongs to no database.
+pub fn forget(state: &Path) {
+    let _ = std::fs::remove_file(state.join(PASSWORD_FILE));
 }
 
 /// Connection details for a database service (`db.credentials`).
@@ -98,10 +101,12 @@ pub fn credentials(paths: &Paths, service: &str) -> Result<DbCredentials> {
             InstallError::Failed(format!("the `{service}` manifest lists no port"))
         })?;
     let state = state_dir(paths, service);
-    let password = read(&state);
+    let has_data = state.join("data").exists();
+    // A password only counts with the data folder it was made for.
+    let password = read(&state).filter(|_| has_data);
     let note = if password.is_some() {
         None
-    } else if state.join("data").exists() {
+    } else if has_data {
         Some(format!(
             "this data folder was made before Javal Env set passwords, so `{user}` keeps \
              the password it had (none unless you set one)"
@@ -147,6 +152,15 @@ mod tests {
     fn store_and_read() {
         let dir = tempfile::tempdir().expect("tmp");
         assert_eq!(read(dir.path()), None);
+        // A stale temp file with wide permissions does not leak its mode.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let stale = dir.path().join(".password.tmp");
+            std::fs::write(&stale, "old").expect("stale");
+            std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod");
+        }
         store(dir.path(), "Secret123").expect("store");
         assert_eq!(read(dir.path()).as_deref(), Some("Secret123"));
         #[cfg(unix)]
@@ -170,6 +184,8 @@ mod tests {
             );
         }
         assert!(sql.starts_with("FLUSH PRIVILEGES;"));
+        // Accounts are removed before the password is set.
+        assert!(sql.find("DELETE FROM mysql.global_priv") < sql.find("ALTER USER"));
     }
 
     #[test]
@@ -181,6 +197,14 @@ mod tests {
         assert!(c.password.is_none() && c.note.is_some());
         let state = state_dir(&paths, "postgresql");
         store(&state, "Pw9").expect("store");
+        // No data folder: the file is not reported.
+        assert!(
+            credentials(&paths, "postgresql")
+                .expect("pg")
+                .password
+                .is_none()
+        );
+        std::fs::create_dir_all(state.join("data")).expect("data");
         let c = credentials(&paths, "postgresql").expect("pg");
         assert_eq!(c.password.as_deref(), Some("Pw9"));
         assert_eq!(c.url, "postgresql://postgres:Pw9@127.0.0.1:5432/");

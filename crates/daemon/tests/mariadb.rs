@@ -116,6 +116,7 @@ async fn first_start_creates_data_and_waits_for_port() {
         .error
         .expect("bootstrap fails");
     assert!(e.message.contains("root password"), "{}", e.message);
+    assert!(e.message.contains("mariadb-bootstrap.log"), "{}", e.message);
     assert!(!svc.join("data").exists() && !svc.join("data.tmp").exists());
     assert!(!svc.join("password").exists());
     std::fs::remove_file(svc.join("fail-bootstrap")).expect("unmark");

@@ -144,7 +144,8 @@ only on success, so a failed first start leaves nothing half made; its output go
 `logs/mariadb-install.log`. Before the rename, `mariadbd --bootstrap` runs on the new folder
 with SQL on stdin that gives `root` at `localhost`, `127.0.0.1` and `::1` a generated
 password and drops `root` at the machine's name and anonymous users (see "Database
-passwords"). A failed step removes the folder like a failed install.
+passwords"). Its output goes to `logs/mariadb-bootstrap.log`; both steps together get the 180 s, and a
+failed step removes the folder like a failed install.
 
 Clean stop: on Windows the manifest's `stop_event = "MySQLShutdown{pid}"` names the event
 mariadbd waits on, so the daemon sets it instead of killing the process; on Unix it gets
@@ -223,7 +224,9 @@ connection URL. Any client of the local API can read it, which is the same user 
 read the file; the MCP server must redact it (Phase 4). FlyEnv, by comparison, sets the
 fixed password `root` for MySQL/MariaDB and uses trust authentication for PostgreSQL.
 
-Data folders made before this keep their superuser as it was (no password unless the user
+A new first start deletes any old password file before it begins, and `db.credentials`
+reports a password only while the `data` folder exists, so a stale file never shows. Data
+folders made before this keep their superuser as it was (no password unless the user
 set one); `db.credentials` says so in `note`. A password the user changes later (for
 example in phpMyAdmin) is not tracked: the file keeps the generated one.
 
