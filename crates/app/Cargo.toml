@@ -18,6 +18,13 @@ path = "src/lib.rs"
 name = "javal-env-app"
 path = "src/main.rs"
 
+[features]
+# Serve the built page (`app/dist`) from inside the binary. On by default so a
+# plain `cargo build --release` gives a working app; `pnpm tauri dev` turns
+# default features off and loads the Vite dev server instead.
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2.6", features = [] }
 
@@ -30,6 +37,7 @@ tokio.workspace = true
 tracing.workspace = true
 tauri = { version = "2.11", features = [] }
 tauri-plugin-dialog = "2.7"
+tauri-plugin-opener = "2"
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -475,17 +475,23 @@ TypeScript). The app is one more daemon client: it holds no state of its own.
 
   | Kind | Name | What |
   | --- | --- | --- |
-  | command | `rpc {method, params}` | Forwards one JSON-RPC call. Only an allowlist of method areas passes (`bridge::check_method`): no `daemon.stop`, no registry writes, `helper.*` only install/uninstall. One retry when the pipe dropped. |
-  | command | `follow_log {service, lines}` / `unfollow_log {service}` | One subscription task per followed log. |
+  | command | `rpc {method, params}` | Forwards one JSON-RPC call. Only an allowlist passes (`bridge::check_method`): `daemon.*` only status and ping, `helper.*` only install/uninstall, no `events.*`. Calls use a small connection pool, so a long install does not block others. Only read-only methods are retried after a dropped connection; a change is never sent twice. |
+  | command | `follow_log {service, lines}` -> id / `unfollow_log {service, id}` | One subscription task per followed log; a late unfollow of an old id leaves a newer follow running. |
   | command | `connection_state` | Current connection, for a page that loaded after the first event. |
+  | command | `start_daemon` | Starts the daemon again after it was stopped. |
+  | command | `open_url {url}` | Opens a local site (`.test`, `.localhost`, loopback) in the default browser; links with `target=_blank` go through it. |
   | event | `daemon://event` | Every pushed `services` and `metrics` event, as the daemon sent it. |
-  | event | `daemon://log` | Log events of followed services. |
+  | event | `daemon://log` / `daemon://log-error` | Log lines of followed services; the reason when the daemon refuses a log (the task then stops instead of retrying). |
   | event | `daemon://connection` | `{connected, error?}` on every change. |
 
-- **Reconnect:** a background task keeps one subscription to `services` and `metrics`.
-  When the pipe closes it reports disconnected and reconnects with backoff (0.5 s
-  doubling, 10 s cap). Metrics sampling in the daemon therefore runs only while a
-  window exists.
+- **Reconnect:** a background task keeps one subscription to `services` and (where the
+  platform has readings) `metrics`. When the pipe closes it reports disconnected and
+  reconnects with backoff (0.5 s doubling, 10 s cap). The daemon is started only when
+  the app opens or the user presses "Start service": a daemon stopped on purpose
+  stays stopped. Metrics sampling in the daemon runs only while a window exists.
+- **Build:** the `custom-protocol` feature (default) embeds `app/dist` in the binary,
+  so `pnpm --dir app build` must run before `cargo build`. `pnpm tauri dev` turns
+  default features off and loads the Vite dev server instead.
 - **Security:** strict CSP (`default-src 'self'`, no remote code), frozen prototype,
   capabilities limited to events, app info and the folder picker. The page never sees
   the pipe; it can only call the allowlisted methods.

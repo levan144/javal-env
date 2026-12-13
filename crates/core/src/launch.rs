@@ -49,7 +49,15 @@ pub fn spawn_daemon(exe: &Path, endpoint: &Endpoint) -> io::Result<()> {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .process_group(0);
-        cmd.spawn().map(|_| ())
+        let mut child = cmd.spawn()?;
+        // Reap it when it exits, so a long-running caller (the app) leaves
+        // no zombie behind. The thread only waits.
+        std::thread::Builder::new()
+            .name("javal-envd-reaper".into())
+            .spawn(move || {
+                let _ = child.wait();
+            })?;
+        Ok(())
     }
 }
 

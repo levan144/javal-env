@@ -1,13 +1,16 @@
 //! The app's link to the daemon, kept free of Tauri types so it is tested
 //! like any other crate.
 //!
-//! - One connection answers the window's calls (`rpc`), reconnecting (and
-//!   starting the daemon) when it drops.
+//! - A small pool of connections answers the window's calls (`rpc`), so a
+//!   slow call (an install, a UAC prompt) does not hold up the others.
 //! - One more connection per followed stream (status and metrics; each
 //!   open log) forwards pushed events. Event connections never carry calls,
 //!   so a call can never steal an event or the other way round.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use javal_env_core::ipc::{Client, Endpoint, IpcError, connect};
@@ -16,7 +19,6 @@ use javal_env_core::rpc::{Event, RpcError, TopicsParams, code, method};
 use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::Mutex;
 
 /// An error as the window sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
@@ -51,13 +53,15 @@ impl From<IpcError> for UiError {
 }
 
 /// Areas whose methods the window may call. `events.*` belong to the
-/// bridge's own connections, and `helper.*` methods other than install and
-/// uninstall are for the hosts helper's pipe, not the daemon.
+/// bridge's own connections, `daemon.*` only reads (the window never stops
+/// the daemon), and `helper.*` methods other than install and uninstall are
+/// for the hosts helper's pipe, not the daemon.
 pub fn check_method(m: &str) -> Result<(), UiError> {
-    const AREAS: [&str; 9] = [
-        "daemon", "versions", "modules", "services", "db", "sites", "tls", "hosts", "metrics",
+    const AREAS: [&str; 8] = [
+        "versions", "modules", "services", "db", "sites", "tls", "hosts", "metrics",
     ];
     let allowed = match m.split_once('.') {
+        Some(("daemon", action)) => matches!(action, "status" | "ping"),
         Some(("helper", action)) => matches!(action, "install" | "uninstall"),
         Some((area, action)) => AREAS.contains(&area) && !action.is_empty(),
         None => false,
@@ -72,35 +76,77 @@ pub fn check_method(m: &str) -> Result<(), UiError> {
     }
 }
 
+/// Methods that only read, so sending one twice is harmless.
+pub fn is_read_only(m: &str) -> bool {
+    m.rsplit_once('.').is_some_and(|(_, action)| {
+        matches!(
+            action,
+            "list"
+                | "status"
+                | "ping"
+                | "installed"
+                | "available"
+                | "history"
+                | "logs"
+                | "credentials"
+        )
+    })
+}
+
 /// Where the daemon lives and how to start it.
 #[derive(Debug, Clone)]
 pub struct Target {
     pub endpoint: Endpoint,
     /// `javal-envd` to start when none runs; `None` only connects.
     pub daemon: Option<PathBuf>,
+    /// Whether a missing daemon may be started. True until the first
+    /// connection, then only after the user asks ([`Target::allow_start`]):
+    /// a daemon someone stopped on purpose stays stopped.
+    autostart: Arc<AtomicBool>,
 }
 
 impl Target {
-    pub async fn connect(&self) -> Result<DaemonClient, IpcError> {
-        match &self.daemon {
-            Some(exe) => launch::connect_or_start(&self.endpoint, exe).await,
-            None => connect(&self.endpoint).await,
+    pub fn new(endpoint: Endpoint, daemon: Option<PathBuf>) -> Self {
+        Self {
+            endpoint,
+            daemon,
+            autostart: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    /// Let the next connection start the daemon again.
+    pub fn allow_start(&self) {
+        self.autostart.store(true, Ordering::SeqCst);
+    }
+
+    pub async fn connect(&self) -> Result<DaemonClient, IpcError> {
+        let client = match &self.daemon {
+            Some(exe) if self.autostart.load(Ordering::SeqCst) => {
+                launch::connect_or_start(&self.endpoint, exe).await
+            }
+            _ => connect(&self.endpoint).await,
+        }?;
+        self.autostart.store(false, Ordering::SeqCst);
+        Ok(client)
     }
 }
 
-/// The calls connection.
+/// Idle call connections kept for reuse.
+const POOL_MAX: usize = 4;
+
+/// The calls connections. Each call takes its own connection out of the
+/// pool (or opens one), so calls never wait on each other.
 #[derive(Debug)]
 pub struct Bridge {
     target: Target,
-    conn: Mutex<Option<DaemonClient>>,
+    idle: StdMutex<Vec<DaemonClient>>,
 }
 
 impl Bridge {
     pub fn new(target: Target) -> Self {
         Self {
             target,
-            conn: Mutex::new(None),
+            idle: StdMutex::new(Vec::new()),
         }
     }
 
@@ -108,24 +154,41 @@ impl Bridge {
         &self.target
     }
 
-    /// Call a daemon method. A dropped connection is replaced once, so a
-    /// daemon restart between calls goes unnoticed.
+    fn take(&self) -> Option<DaemonClient> {
+        self.idle.lock().unwrap_or_else(|e| e.into_inner()).pop()
+    }
+
+    fn give_back(&self, c: DaemonClient) {
+        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        if idle.len() < POOL_MAX {
+            idle.push(c);
+        }
+    }
+
+    /// Call a daemon method. A read-only call that fails on a dropped
+    /// connection is sent once more on a fresh one; a call that changes
+    /// something is never sent twice, because the daemon may have carried
+    /// it out before the connection dropped.
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, UiError> {
         check_method(method)?;
-        let mut conn = self.conn.lock().await;
+        let tries = if is_read_only(method) { 2 } else { 1 };
         let mut last = None;
-        for _ in 0..2 {
-            if conn.is_none() {
-                *conn = Some(self.target.connect().await?);
-            }
-            let Some(c) = conn.as_mut() else { break };
+        for _ in 0..tries {
+            let mut c = match self.take() {
+                Some(c) => c,
+                None => self.target.connect().await?,
+            };
             match c.call(method, params.clone()).await {
-                Ok(v) => return Ok(v),
-                Err(IpcError::Rpc(e)) => return Err(e.into()),
-                Err(e) => {
-                    *conn = None;
-                    last = Some(e);
+                Ok(v) => {
+                    self.give_back(c);
+                    return Ok(v);
                 }
+                Err(IpcError::Rpc(e)) => {
+                    self.give_back(c);
+                    return Err(e.into());
+                }
+                // The connection is dropped with `c`.
+                Err(e) => last = Some(e),
             }
         }
         Err(last.map_or_else(
@@ -138,31 +201,66 @@ impl Bridge {
     }
 }
 
+/// How a followed stream ended.
+#[derive(Debug)]
+pub enum StreamEnd {
+    /// The connection failed; worth reconnecting.
+    Lost(IpcError),
+    /// The daemon refused the subscription; reconnecting would not help.
+    Refused(RpcError),
+}
+
+impl std::fmt::Display for StreamEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Lost(e) => e.fmt(f),
+            Self::Refused(e) => e.message.fmt(f),
+        }
+    }
+}
+
 /// Subscribe on `client` and hand every event to `emit` until the
-/// connection fails. Returns why it ended.
+/// connection fails. `optional` topics are subscribed in a second call
+/// whose refusal is ignored (metrics where the platform has none).
+/// Returns why it ended.
 pub async fn forward<S>(
     client: &mut Client<S>,
     topics: Vec<String>,
+    optional: Vec<String>,
     log_lines: Option<usize>,
     mut subscribed: impl FnMut(),
     mut emit: impl FnMut(Event),
-) -> IpcError
+) -> StreamEnd
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let params = TopicsParams { topics, log_lines };
-    let params = match serde_json::to_value(params) {
-        Ok(p) => p,
-        Err(e) => return e.into(),
-    };
-    if let Err(e) = client.call(method::EVENTS_SUBSCRIBE, params).await {
-        return e;
+    async fn subscribe<S: AsyncRead + AsyncWrite + Unpin>(
+        client: &mut Client<S>,
+        topics: Vec<String>,
+        log_lines: Option<usize>,
+    ) -> Result<(), StreamEnd> {
+        let params = serde_json::to_value(TopicsParams { topics, log_lines })
+            .map_err(|e| StreamEnd::Lost(e.into()))?;
+        match client.call(method::EVENTS_SUBSCRIBE, params).await {
+            Ok(_) => Ok(()),
+            Err(IpcError::Rpc(e)) => Err(StreamEnd::Refused(e)),
+            Err(e) => Err(StreamEnd::Lost(e)),
+        }
+    }
+    if let Err(end) = subscribe(client, topics, log_lines).await {
+        return end;
+    }
+    if !optional.is_empty() {
+        match subscribe(client, optional, None).await {
+            Ok(()) | Err(StreamEnd::Refused(_)) => {}
+            Err(end) => return end,
+        }
     }
     subscribed();
     loop {
         match client.next_event().await {
             Ok(ev) => emit(ev),
-            Err(e) => return e,
+            Err(e) => return StreamEnd::Lost(e),
         }
     }
 }
@@ -188,6 +286,7 @@ mod tests {
             "metrics.history",
             "helper.install",
             "daemon.status",
+            "daemon.ping",
         ] {
             assert!(check_method(ok).is_ok(), "{ok}");
         }
@@ -195,6 +294,8 @@ mod tests {
             "events.subscribe",
             "helper.set_hosts",
             "helper.ping",
+            "daemon.shutdown",
+            "daemon.anything",
             "nope.x",
             "services",
             "services.",
@@ -202,6 +303,27 @@ mod tests {
         ] {
             let e = check_method(bad).expect_err(bad);
             assert_eq!(e.code, code::METHOD_NOT_FOUND);
+        }
+    }
+
+    #[test]
+    fn only_reads_are_retried() {
+        for m in [
+            "services.list",
+            "daemon.status",
+            "metrics.history",
+            "db.credentials",
+        ] {
+            assert!(is_read_only(m), "{m}");
+        }
+        for m in [
+            "sites.add",
+            "services.restart",
+            "db.create",
+            "versions.install",
+            "list",
+        ] {
+            assert!(!is_read_only(m), "{m}");
         }
     }
 
@@ -259,14 +381,80 @@ mod tests {
         let end = forward(
             &mut client,
             vec!["logs:nginx".into()],
+            Vec::new(),
             Some(5),
             || ready = true,
             |ev| got.push(ev),
         )
         .await;
         assert!(ready);
-        assert!(matches!(end, IpcError::Closed | IpcError::Io(_)), "{end:?}");
+        assert!(
+            matches!(end, StreamEnd::Lost(IpcError::Closed | IpcError::Io(_))),
+            "{end:?}"
+        );
         assert_eq!(got.len(), 2);
+        server.await.expect("server");
+    }
+
+    /// Answer subscribe requests in order with `replies` (`None` = refuse),
+    /// then end the connection.
+    async fn subscribe_server(b: tokio::io::DuplexStream, replies: Vec<bool>) -> Vec<Value> {
+        let mut r = BufReader::new(b);
+        let mut seen = Vec::new();
+        for ok in replies {
+            let req: Request = read_message(&mut r).await.expect("read").expect("request");
+            seen.push(req.params.clone());
+            let resp = if ok {
+                Response::ok(req.id, json!({}))
+            } else {
+                Response::err(
+                    Some(req.id),
+                    RpcError::new(code::INTERNAL_ERROR, "not here"),
+                )
+            };
+            write_message(r.get_mut(), &resp).await.expect("reply");
+        }
+        seen
+    }
+
+    #[tokio::test]
+    async fn a_refused_optional_topic_still_streams() {
+        let (a, b) = tokio::io::duplex(4096);
+        let server = tokio::spawn(subscribe_server(b, vec![true, false]));
+        let mut client = Client::new(a);
+        let mut ready = false;
+        let end = forward(
+            &mut client,
+            vec!["services".into()],
+            vec!["metrics".into()],
+            None,
+            || ready = true,
+            |_| {},
+        )
+        .await;
+        assert!(ready, "metrics refusal must not stop the stream");
+        assert!(matches!(end, StreamEnd::Lost(_)), "{end:?}");
+        let seen = server.await.expect("server");
+        assert_eq!(seen[1]["topics"], json!(["metrics"]));
+    }
+
+    #[tokio::test]
+    async fn a_refused_subscription_is_not_a_lost_connection() {
+        let (a, b) = tokio::io::duplex(4096);
+        let server = tokio::spawn(subscribe_server(b, vec![false]));
+        let mut client = Client::new(a);
+        let mut ready = false;
+        let end = forward(
+            &mut client,
+            vec!["logs:gone".into()],
+            Vec::new(),
+            Some(5),
+            || ready = true,
+            |_| {},
+        )
+        .await;
+        assert!(!ready);
+        assert!(matches!(end, StreamEnd::Refused(_)), "{end:?}");
         server.await.expect("server");
     }
 
@@ -274,10 +462,7 @@ mod tests {
     async fn calls_report_a_missing_daemon() {
         let dir = tempfile::tempdir().expect("tmp");
         let paths = javal_env_core::paths::Paths::under(dir.path());
-        let bridge = Bridge::new(Target {
-            endpoint: Endpoint::for_paths(&paths),
-            daemon: None,
-        });
+        let bridge = Bridge::new(Target::new(Endpoint::for_paths(&paths), None));
         let e = bridge
             .call("daemon.status", Value::Null)
             .await

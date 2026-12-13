@@ -43,6 +43,18 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: app/pnpm-lock.yaml
+      - name: Build the app page (embedded by javal-env-app)
+        run: |
+          pnpm --dir app install --frozen-lockfile
+          pnpm --dir app build
       - name: Desktop app system libraries (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -69,7 +81,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Release build
-        run: cargo build --workspace --release --locked
+        # The desktop app is built in the test job.
+        run: cargo build --workspace --release --locked --exclude javal-env-app
       - name: Hosts helper end-to-end
         timeout-minutes: 10
         shell: pwsh
@@ -103,6 +116,18 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.89
       - uses: Swatinem/rust-cache@v2
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: app/pnpm-lock.yaml
+      - name: Build the app page (embedded by javal-env-app)
+        run: |
+          pnpm --dir app install --frozen-lockfile
+          pnpm --dir app build
       - name: Desktop app system libraries
         run: |
           sudo apt-get update

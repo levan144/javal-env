@@ -5,6 +5,9 @@ Javal Env is built mostly by AI agents. These rules keep the codebase consistent
 ## Commands
 
 ```sh
+# The desktop app embeds the built page, so build it once (and after page changes):
+pnpm --dir app install && pnpm --dir app build
+pnpm --dir app check && pnpm --dir app test
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace

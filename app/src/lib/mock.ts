@@ -171,7 +171,7 @@ export function mockTransport(): Transport {
       setTimeout(() => h({ connected: true }), 50);
       return () => {};
     },
-    async followLog(svc: string, lines: number, h: (b: LogBatch) => void) {
+    async followLog(svc: string, lines: number, h: (b: LogBatch) => void, _onError: (m: string) => void) {
       h({ service: svc, lines: fakeLog(svc, lines) });
       const id = setInterval(() => h({ service: svc, lines: [logLine(svc, Date.now())] }), 3000);
       return () => clearInterval(id);
@@ -179,6 +179,10 @@ export function mockTransport(): Transport {
     async pickFolder() {
       return "C:\\www\\new-project";
     },
+    async openUrl(url: string) {
+      window.open(url, "_blank", "noreferrer");
+    },
+    async startDaemon() {},
   };
 }
 

@@ -18,9 +18,21 @@ export interface Transport {
   call<T>(method: string, params?: unknown): Promise<T>;
   onEvent(handler: (ev: DaemonEvent) => void): Promise<() => void>;
   onConnection(handler: (c: Connection) => void): Promise<() => void>;
-  /** Last `lines` lines of a log, then new ones as written. */
-  followLog(service: string, lines: number, handler: (b: LogBatch) => void): Promise<() => void>;
+  /**
+   * Last `lines` lines of a log, then new ones as written. `onError` gets
+   * the reason when the daemon refuses the log (no such service any more).
+   */
+  followLog(
+    service: string,
+    lines: number,
+    handler: (b: LogBatch) => void,
+    onError: (message: string) => void,
+  ): Promise<() => void>;
   pickFolder(): Promise<string | null>;
+  /** Open a local site in the default browser. */
+  openUrl(url: string): Promise<void>;
+  /** Start the daemon after it was stopped. */
+  startDaemon(): Promise<void>;
 }
 
 export class DaemonError extends Error {
@@ -56,15 +68,34 @@ async function tauriTransport(): Promise<Transport> {
       if (now) h(now);
       return stop;
     },
-    async followLog(service, lines, h) {
-      const stop = await listen<LogBatch>("daemon://log", (e) => {
+    async followLog(service, lines, h, onError) {
+      const stopLines = await listen<LogBatch>("daemon://log", (e) => {
         if (e.payload.service === service) h(e.payload);
       });
-      await invoke("follow_log", { service, lines });
+      const stopErrors = await listen<{ service: string; message: string }>(
+        "daemon://log-error",
+        (e) => {
+          if (e.payload.service === service) onError(e.payload.message);
+        },
+      );
+      const id = await invoke<number>("follow_log", { service, lines });
       return () => {
-        stop();
-        void invoke("unfollow_log", { service });
+        stopLines();
+        stopErrors();
+        // Ends this follow only; a newer one of the same log keeps running.
+        void invoke("unfollow_log", { service, id });
       };
+    },
+    async openUrl(url) {
+      await invoke("open_url", { url });
+    },
+    async startDaemon() {
+      try {
+        await invoke("start_daemon");
+      } catch (e) {
+        const f = e as Partial<RpcFailure>;
+        throw new DaemonError({ code: f.code ?? -1, message: f.message ?? String(e) });
+      }
     },
     async pickFolder() {
       const { open } = await import("@tauri-apps/plugin-dialog");

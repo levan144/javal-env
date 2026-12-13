@@ -21,10 +21,15 @@
     let gone = false;
     daemon()
       .then((d) =>
-        d.followLog(name, 200, (b) => {
-          lines.push(...b.lines);
-          if (lines.length > KEEP) lines.splice(0, lines.length - KEEP);
-        }),
+        d.followLog(
+          name,
+          200,
+          (b) => {
+            lines.push(...b.lines);
+            if (lines.length > KEEP) lines.splice(0, lines.length - KEEP);
+          },
+          (message) => (error = message),
+        ),
       )
       .then((s) => (gone ? s() : (stop = s)))
       .catch((e) => (error = errorText(e)));

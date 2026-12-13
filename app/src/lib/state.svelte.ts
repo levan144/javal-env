@@ -55,6 +55,13 @@ async function refreshAll(): Promise<void> {
   }
 }
 
+/**
+ * Pushed status changes seen per service. An action's reply is applied only
+ * when none arrived meanwhile: events and replies use different
+ * connections, so a reply can be older than the last event.
+ */
+const statusSeen = new Map<string, number>();
+
 let started = false;
 
 /** Connect once: follow connection changes and events, load everything. */
@@ -69,6 +76,9 @@ export async function start(): Promise<void> {
     if (c.connected) void refreshAll();
   });
   await d.onEvent((ev) => {
+    if (ev.topic === "service") {
+      statusSeen.set(ev.service.name, (statusSeen.get(ev.service.name) ?? 0) + 1);
+    }
     const again = applyEvent(app, ev);
     if (again === "services") {
       void refreshServices().catch(() => {});
@@ -80,15 +90,26 @@ export async function start(): Promise<void> {
   });
 }
 
+/** Start the daemon again after it was stopped. */
+export async function startDaemon(): Promise<void> {
+  try {
+    await (await daemon()).startDaemon();
+  } catch (e) {
+    toast("error", errorText(e));
+  }
+}
+
 /** Run a service action and report the outcome. */
 export async function serviceAction(
   action: "start" | "stop" | "restart",
   name: string,
 ): Promise<void> {
   const d = await daemon();
+  const seen = statusSeen.get(name) ?? 0;
   try {
     const info = await d.call<ServiceInfo>(`services.${action}`, { service: name });
-    // The event usually got here first; this covers a missed one.
+    // Covers a missed event, but never overrides a newer one.
+    if ((statusSeen.get(name) ?? 0) !== seen) return;
     const i = app.services.findIndex((s) => s.name === info.name);
     if (i >= 0) app.services[i] = info;
   } catch (e) {
