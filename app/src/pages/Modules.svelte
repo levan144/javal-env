@@ -98,7 +98,7 @@
     const picked = pick[m.tool];
     const version = picked && choices.includes(picked) ? picked : choices[0];
     // The installed version leaves the menu; start from the newest again.
-    delete pick[m.tool];
+    pick[m.tool] = "";
     void run(m, "Installing", async () => {
       const d = await daemon();
       const r = await d.call<InstallResult>("versions.install", { tool: m.tool, version });
