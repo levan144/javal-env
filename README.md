@@ -98,7 +98,8 @@ names resolve once the hosts helper lands (Phase 2d); until then use
 ### HTTPS
 
 Every site is also served on `https://<domain>/` with a certificate from Javal Env's own
-local certificate authority, created on the first Nginx start.
+local certificate authority, created on the first Nginx start. If another program already
+uses port 443, Nginx still starts and serves HTTP, and `jve start nginx` tells you.
 
 ```sh
 jve tls trust     # trust the CA for your user; Windows asks you to confirm

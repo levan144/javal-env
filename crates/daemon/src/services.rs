@@ -18,6 +18,19 @@ use crate::supervisor::{ServiceSpec, Status, SuperviseError, Supervisor, tail};
 type Result<T> = std::result::Result<T, InstallError>;
 
 const NGINX_TEMPLATE: &str = include_str!("../templates/nginx.conf");
+/// Default HTTPS server, added to `nginx.conf` when Nginx serves 443.
+const NGINX_HTTPS_DEFAULT: &str = "\
+    # HTTPS for names without a site. Certificates come from the local CA;
+    # trust it once with `jve tls trust`.
+    server {
+        listen       127.0.0.1:443 ssl default_server;
+        server_name  localhost;
+        root         \"{state}/html\";
+        index        index.html;
+        ssl_certificate      \"{cert}\";
+        ssl_certificate_key  \"{key}\";
+    }
+";
 const MARIADB_TEMPLATE: &str = include_str!("../templates/my.ini");
 const WELCOME_PAGE: &str = "<!doctype html><meta charset=\"utf-8\"><title>Javal Env</title>\
 <h1>Javal Env is running</h1><p>Nginx is serving this page. Add a site to get started.</p>\n";
@@ -66,9 +79,12 @@ async fn info(
 ) -> Result<ServiceInfo> {
     let status = sup.status(&t.name).await;
     // Report the version that runs, not just the newest one installed.
-    let running = sup
-        .active_spec(&t.name)
-        .await
+    let active = sup.active_spec(&t.name).await;
+    // Ports it really listens on (Nginx drops 443 when it is taken).
+    let ports = active
+        .as_ref()
+        .map_or_else(|| t.ports.clone(), |s| s.ports.clone());
+    let running = active
         .and_then(|s| s.version_dir)
         .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()));
     let (pid, since, message) = match &status {
@@ -87,7 +103,7 @@ async fn info(
             Some(v) => Some(v),
             None => highest_version(paths, &m.tool)?,
         },
-        ports: t.ports.clone(),
+        ports,
         message,
         log: log_path(paths, &t.name).display().to_string(),
     })
@@ -242,6 +258,12 @@ pub async fn get(paths: &Paths, sup: &Supervisor, name: &str) -> Result<ServiceI
 /// Build the spec for `name`: checks the module is on, a version is
 /// installed and its binary exists, and writes the service's config.
 pub fn prepare(paths: &Paths, name: &str) -> Result<ServiceSpec> {
+    prepare_with_notes(paths, name).map(|(spec, _)| spec)
+}
+
+/// [`prepare`], plus problems that do not stop the service (Nginx without
+/// HTTPS because port 443 is taken, for example).
+pub fn prepare_with_notes(paths: &Paths, name: &str) -> Result<(ServiceSpec, Vec<String>)> {
     let catalog = catalog()?;
     let (m, t) = lookup(&catalog, name)?;
     if !enabled(paths)?.contains(&m.id) {
@@ -270,30 +292,46 @@ pub fn prepare(paths: &Paths, name: &str) -> Result<ServiceSpec> {
         fs::create_dir_all(&dir)
             .map_err(|e| InstallError::Failed(format!("creating {}: {e}", dir.display())))?;
     }
-    if let Some(config) = &t.config {
-        render_config(paths, t, config, &version_dir, &state, &logs)?;
-    }
+    let mut ports = t.ports.clone();
+    let notes = match &t.config {
+        Some(config) => render_config(paths, t, config, &version_dir, &state, &logs, &mut ports)?,
+        None => Vec::new(),
+    };
     let expand = |args: &[String]| -> Vec<String> {
         args.iter()
             .map(|a| expand_arg(a, &version_dir, &state, &logs))
             .collect()
     };
-    Ok(ServiceSpec {
+    let spec = ServiceSpec {
         name: t.name.clone(),
         args: expand(&t.args),
         stop: t.stop_args.as_ref().map(|a| (program.clone(), expand(a))),
         program,
         env: Vec::new(),
         cwd: state,
-        ports: t.ports.clone(),
+        ports,
         log: log_path(paths, &t.name),
         version_dir: Some(version_dir),
         stop_event: t.stop_event.clone(),
         stop_timeout: t.stop_timeout_secs.map(std::time::Duration::from_secs),
-    })
+    };
+    Ok((spec, notes))
 }
 
-/// Write the built-in config `name` for a service.
+/// Port Nginx serves HTTPS on; optional, unlike 80.
+pub const HTTPS_PORT: u16 = 443;
+
+/// False only when another program holds the port; other bind errors
+/// (no permission for low ports on Unix) are left to the supervisor's check.
+fn port_free(port: u16) -> bool {
+    !matches!(
+        std::net::TcpListener::bind(("127.0.0.1", port)),
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse
+    )
+}
+
+/// Write the built-in config `name` for a service. May drop optional
+/// `ports` it cannot serve; returns problems that do not stop the service.
 fn render_config(
     paths: &Paths,
     t: &ServiceTemplate,
@@ -301,7 +339,8 @@ fn render_config(
     version_dir: &Path,
     state: &Path,
     logs: &Path,
-) -> Result<()> {
+    ports: &mut Vec<u16>,
+) -> Result<Vec<String>> {
     let write = |path: PathBuf, text: String| -> Result<()> {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)
@@ -317,18 +356,45 @@ fn render_config(
                 fs::create_dir_all(&d)
                     .map_err(|e| InstallError::Failed(format!("creating {}: {e}", d.display())))?;
             }
-            sites::render_nginx(paths, state, version_dir)?;
+            // Something else on 443 (IIS, another stack) costs HTTPS only.
+            let mut notes = Vec::new();
+            let mut https = ports.contains(&HTTPS_PORT);
+            if https && !port_free(HTTPS_PORT) {
+                notes.push(format!(
+                    "port {HTTPS_PORT} is in use by another program, so sites are served over \
+                     HTTP only"
+                ));
+                https = false;
+            }
+            let site_notes = sites::render_nginx(paths, state, version_dir, https)?;
+            // render_nginx turns HTTPS off when certificates fail.
+            https = https && site_notes.is_empty();
+            notes.extend(site_notes);
+            if !https {
+                ports.retain(|p| *p != HTTPS_PORT);
+            }
             rotate(&logs.join("nginx-access.log"));
-            let text = expand_arg(NGINX_TEMPLATE, version_dir, state, logs).replace(
-                "{tls}",
-                &javal_env_core::site::slashes(&crate::tls::tls_dir(paths).to_string_lossy()),
+            let default_https = if https {
+                let (crt, key) = crate::tls::default_cert_files(paths);
+                let slash = |p: &Path| javal_env_core::site::slashes(&p.to_string_lossy());
+                NGINX_HTTPS_DEFAULT
+                    .replace("{cert}", &slash(&crt))
+                    .replace("{key}", &slash(&key))
+            } else {
+                String::new()
+            };
+            let text = expand_arg(
+                &NGINX_TEMPLATE.replace("{https_default}", &default_https),
+                version_dir,
+                state,
+                logs,
             );
             write(state.join("conf").join("nginx.conf"), text)?;
             let index = state.join("html").join("index.html");
             if !index.exists() {
                 write(index, WELCOME_PAGE.to_owned())?;
             }
-            Ok(())
+            Ok(notes)
         }
         "mariadb" => {
             let port = t.ports.first().copied().unwrap_or(3307);
@@ -348,7 +414,7 @@ fn render_config(
             if !state.join("data").is_dir() {
                 init_mariadb(version_dir, state, logs, port)?;
             }
-            Ok(())
+            Ok(Vec::new())
         }
         other => Err(InstallError::Failed(format!(
             "no built-in config named `{other}`"
@@ -637,7 +703,7 @@ mod tests {
         )
         .expect("exe");
         let spec = prepare(&paths, "nginx").expect("spec");
-        assert_eq!(spec.ports, vec![80, 443]);
+        assert_eq!(spec.ports[0], 80);
         assert!(spec.args.contains(&"daemon off;".to_owned()));
         assert!(
             spec.stop
@@ -649,13 +715,16 @@ mod tests {
         let conf =
             fs::read_to_string(state_dir(&paths, "nginx").join("conf/nginx.conf")).expect("conf");
         assert!(conf.contains("listen       127.0.0.1:80"), "{conf}");
-        assert!(conf.contains("listen       127.0.0.1:443 ssl default_server"));
-        assert!(!conf.contains("{tls}"));
-        assert!(
-            crate::tls::cert_files(&paths, crate::tls::DEFAULT_CERT)
-                .0
-                .is_file()
+        assert!(!conf.contains("{https_default}"));
+        // 443 is optional: served when free, dropped when another program has it.
+        let https = spec.ports.contains(&HTTPS_PORT);
+        assert_eq!(
+            conf.contains("listen       127.0.0.1:443 ssl default_server"),
+            https
         );
+        if https {
+            assert!(crate::tls::default_cert_files(&paths).0.is_file());
+        }
         assert!(!conf.contains("{state}") && !conf.contains("{version}"));
         assert!(!conf.contains('\\'), "paths use forward slashes");
         assert!(state_dir(&paths, "nginx").join("html/index.html").is_file());

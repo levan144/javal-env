@@ -340,7 +340,7 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
             let paths = state.paths.clone();
             let add = req.method == method::TLS_TRUST;
             // certutil waits for the user to answer Windows' dialog.
-            blocking(move || {
+            match blocking(move || {
                 if add {
                     tls::trust(&paths)
                 } else {
@@ -348,7 +348,18 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
                 }
             })
             .await
-            .and_then(to_value)
+            {
+                Ok(mut st) => {
+                    if add {
+                        // trust may have created or renewed the CA: reissue
+                        // site certificates and reload a running server.
+                        let _guard = state.changes.lock().await;
+                        st.warnings.extend(apply_sites(state).await);
+                    }
+                    to_value(st)
+                }
+                Err(e) => Err(e),
+            }
         }
         other => Err(RpcError::new(
             code::METHOD_NOT_FOUND,
@@ -403,14 +414,13 @@ async fn service_action(
         if action != method::SERVICES_STOP && !running {
             let paths = state.paths.clone();
             let owned = name.to_owned();
-            let spec = blocking(move || services::prepare(&paths, &owned)).await?;
+            let (spec, mut problems) =
+                blocking(move || services::prepare_with_notes(&paths, &owned)).await?;
             // PHP first, so the first request already finds it. A broken
             // pool must not keep the web server (and static sites) down.
-            let problems = if serves_sites {
-                sync_pools(state).await
-            } else {
-                Vec::new()
-            };
+            if serves_sites {
+                problems.extend(sync_pools(state).await);
+            }
             let targets: Vec<(String, u16)> =
                 spec.ports.iter().map(|p| (spec.name.clone(), *p)).collect();
             state
@@ -557,11 +567,15 @@ async fn apply_sites(state: &State) -> Vec<String> {
         };
         let paths = state.paths.clone();
         let nginx_state = services::state_dir(&paths, server);
-        if let Err(e) =
-            blocking(move || sites::render_nginx(&paths, &nginx_state, &version_dir)).await
+        // Keep what the running server listens on: HTTPS only if it has 443.
+        let https = spec.ports.contains(&services::HTTPS_PORT);
+        match blocking(move || sites::render_nginx(&paths, &nginx_state, &version_dir, https)).await
         {
-            problems.push(format!("{server} config not written: {}", e.message));
-            continue;
+            Ok(notes) => problems.extend(notes),
+            Err(e) => {
+                problems.push(format!("{server} config not written: {}", e.message));
+                continue;
+            }
         }
         problems.extend(sync_pools(state).await);
         if let Err(e) = services::reload(&spec, &state.paths).await {

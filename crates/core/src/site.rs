@@ -234,26 +234,32 @@ pub struct TlsFiles {
     pub key: String,
 }
 
-/// Nginx `server` block for `site`, on port 80 and on 443 with `tls`.
-/// `pool` is the PHP pool when the site uses PHP; `fastcgi_params` is the
-/// path of Nginx's own params file.
+/// Nginx `server` block for `site` on port 80, and on 443 when `tls` is
+/// given. `pool` is the PHP pool when the site uses PHP; `fastcgi_params` is
+/// the path of Nginx's own params file.
 pub fn nginx_server(
     site: &Site,
     pool: Option<&str>,
     fastcgi_params: &str,
-    tls: &TlsFiles,
+    tls: Option<&TlsFiles>,
 ) -> String {
     let root = slashes(&site.root.to_string_lossy());
     let mut s = format!(
         "# Site `{name}`. Written by Javal Env from sites/{name}.toml; edits are lost.\n\
-         server {{\n    listen       127.0.0.1:80;\n    listen       127.0.0.1:443 ssl;\n    \
-         server_name  {domain};\n    root         \"{root}\";\n\n    \
-         ssl_certificate      \"{cert}\";\n    ssl_certificate_key  \"{key}\";\n\n",
+         server {{\n    listen       127.0.0.1:80;\n",
         name = site.name,
-        domain = site.domain(),
-        cert = tls.cert,
-        key = tls.key,
     );
+    if let Some(tls) = tls {
+        s.push_str(&format!(
+            "    listen       127.0.0.1:443 ssl;\n    \
+             ssl_certificate      \"{}\";\n    ssl_certificate_key  \"{}\";\n",
+            tls.cert, tls.key
+        ));
+    }
+    s.push_str(&format!(
+        "    server_name  {domain};\n    root         \"{root}\";\n",
+        domain = site.domain(),
+    ));
     match pool {
         Some(pool) => {
             s.push_str(&format!(
@@ -367,7 +373,12 @@ mod tests {
             cert: "C:/env/tls/sites/shop.crt".into(),
             key: "C:/env/tls/sites/shop.key".into(),
         };
-        let conf = nginx_server(&s, Some("php-8.3"), "C:/nginx/conf/fastcgi_params", &tls);
+        let conf = nginx_server(
+            &s,
+            Some("php-8.3"),
+            "C:/nginx/conf/fastcgi_params",
+            Some(&tls),
+        );
         assert!(conf.contains("server_name  shop.test;"));
         assert!(conf.contains("listen       127.0.0.1:80;"));
         assert!(conf.contains("listen       127.0.0.1:443 ssl;"));
@@ -375,7 +386,8 @@ mod tests {
         assert!(conf.contains("ssl_certificate_key  \"C:/env/tls/sites/shop.key\";"));
         assert!(conf.contains("fastcgi_pass javal_env_php_8_3;"));
         assert!(conf.contains("include \"C:/nginx/conf/fastcgi_params\";"));
-        let missing_php = nginx_server(&s, None, "x", &tls);
+        let missing_php = nginx_server(&s, None, "x", None);
+        assert!(!missing_php.contains("443"), "HTTP only without TLS files");
         assert!(!missing_php.contains("fastcgi"));
         assert!(missing_php.contains("return 503;"));
         let static_only = nginx_server(
@@ -385,7 +397,7 @@ mod tests {
             },
             None,
             "x",
-            &tls,
+            Some(&tls),
         );
         assert!(!static_only.contains(".php"));
         let up = nginx_upstream("php-8.3", &[20830, 20831]);

@@ -389,6 +389,10 @@ pub struct TlsStatus {
     /// Name suffixes the CA can sign for (`.test`, `.localhost`).
     #[serde(default)]
     pub permitted: Vec<String>,
+    /// Problems, such as damaged CA files or a web server that could not be
+    /// updated after `tls.trust`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[cfg(test)]

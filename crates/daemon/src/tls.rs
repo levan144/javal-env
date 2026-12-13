@@ -6,7 +6,10 @@
 //! - Site certificates (`<data>/tls/sites/<site>.crt` + `.key`) cover the
 //!   site's domain for 397 days. They are reissued when
 //!   missing, within 30 days of expiry, after a domain change or when the CA
-//!   changed. `localhost.crt` backs Nginx's default HTTPS server.
+//!   changed. `default.crt` (for `localhost`) backs Nginx's default HTTPS
+//!   server.
+//! - Damaged CA files are never replaced silently: the user may trust that CA,
+//!   so HTTPS stays off with an error until they remove the folder.
 //! - Trusting the CA is an explicit step (`jve tls trust`). On Windows it goes
 //!   into the current user's Root store through `certutil`, which shows the
 //!   Windows confirmation dialog; nothing here needs admin rights.
@@ -42,8 +45,8 @@ const SITE_DAYS: u64 = 397;
 const RENEW_DAYS: u64 = 30;
 /// DNS names the CA may sign for (RFC 5280: the name and every subdomain).
 pub const PERMITTED: &[&str] = &["test", "localhost"];
-/// Certificate for Nginx's default HTTPS server.
-pub const DEFAULT_CERT: &str = "localhost";
+/// Name served by Nginx's default HTTPS server.
+const DEFAULT_DOMAIN: &str = "localhost";
 
 /// One render at a time, so two callers never create two CAs.
 static LOCK: Mutex<()> = Mutex::new(());
@@ -68,17 +71,19 @@ fn sites_dir(paths: &Paths) -> PathBuf {
     tls_dir(paths).join("sites")
 }
 
-/// Certificate and key files for `name` (a site name or [`DEFAULT_CERT`]).
+/// Certificate and key files of site `name`.
 pub fn cert_files(paths: &Paths, name: &str) -> (PathBuf, PathBuf) {
-    let dir = if name == DEFAULT_CERT {
-        tls_dir(paths)
-    } else {
-        sites_dir(paths)
-    };
+    let dir = sites_dir(paths);
     (
         dir.join(format!("{name}.crt")),
         dir.join(format!("{name}.key")),
     )
+}
+
+/// Certificate and key of Nginx's default HTTPS server (`localhost`).
+pub fn default_cert_files(paths: &Paths) -> (PathBuf, PathBuf) {
+    let dir = tls_dir(paths);
+    (dir.join("default.crt"), dir.join("default.key"))
 }
 
 fn now() -> u64 {
@@ -187,14 +192,30 @@ impl Ca {
     }
 }
 
-fn load_ca(paths: &Paths) -> Option<Ca> {
+const CA_FILES: [&str; 3] = ["ca.json", "ca.key", "ca.crt"];
+
+/// The CA, `None` when none was created yet. Damaged or partial files are
+/// an error, never silently replaced: the user may trust that CA.
+fn load_ca(paths: &Paths) -> Result<Option<Ca>> {
     let dir = tls_dir(paths);
-    let record: CaRecord = read_json(&dir.join("ca.json"))?;
-    if !dir.join("ca.crt").is_file() {
-        return None;
+    if CA_FILES.iter().all(|f| !dir.join(f).exists()) {
+        return Ok(None);
     }
-    let key = KeyPair::from_pem(&fs::read_to_string(dir.join("ca.key")).ok()?).ok()?;
-    Some(Ca { key, record })
+    let damaged = || {
+        InstallError::Failed(format!(
+            "the local CA files in {} are damaged; to start over, remove the old CA with \
+             `jve tls untrust` (or Windows' certificate manager), delete that folder and run \
+             `jve tls trust`",
+            dir.display()
+        ))
+    };
+    let record: CaRecord = read_json(&dir.join("ca.json")).ok_or_else(damaged)?;
+    if !dir.join("ca.crt").is_file() {
+        return Err(damaged());
+    }
+    let pem = fs::read_to_string(dir.join("ca.key")).map_err(|_| damaged())?;
+    let key = KeyPair::from_pem(&pem).map_err(|_| damaged())?;
+    Ok(Some(Ca { key, record }))
 }
 
 fn create_ca(paths: &Paths) -> Result<Ca> {
@@ -215,6 +236,9 @@ fn create_ca(paths: &Paths) -> Result<Ca> {
         fingerprint: hex::encode(Sha256::digest(cert.der())),
         not_after,
     };
+    // The record goes last: until it is written the files count as damaged,
+    // so an interrupted write is never mistaken for a working CA.
+    remove_if_present(&dir.join("ca.json"))?;
     write_atomic(&dir.join("ca.key"), key.serialize_pem().as_bytes(), true)?;
     write_atomic(&dir.join("ca.crt"), cert.pem().as_bytes(), false)?;
     let json =
@@ -224,17 +248,24 @@ fn create_ca(paths: &Paths) -> Result<Ca> {
     Ok(Ca { key, record })
 }
 
+fn remove_if_present(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(fail(path)(e)),
+        _ => Ok(()),
+    }
+}
+
 /// The CA, created (or replaced, when it is close to expiry) if needed.
 fn ensure_ca(paths: &Paths) -> Result<Ca> {
-    match load_ca(paths) {
+    match load_ca(paths)? {
         Some(ca) if ca.record.not_after > now() + RENEW_DAYS * DAY => Ok(ca),
         _ => create_ca(paths),
     }
 }
 
-/// Issue (or keep) the certificate `name` for `domain`.
-fn ensure_cert(paths: &Paths, ca: &Ca, name: &str, domain: &str) -> Result<()> {
-    let (crt, key_path) = cert_files(paths, name);
+/// Issue (or keep) the certificate in `files` for `domain`.
+fn ensure_cert(paths: &Paths, ca: &Ca, files: (PathBuf, PathBuf), domain: &str) -> Result<()> {
+    let (crt, key_path) = files;
     let meta = crt.with_extension("json");
     if let Some(r) = read_json::<CertRecord>(&meta)
         && r.domain == domain
@@ -264,6 +295,8 @@ fn ensure_cert(paths: &Paths, ca: &Ca, name: &str, domain: &str) -> Result<()> {
         .map_err(rc("signing a site certificate"))?;
     // Chain: leaf then CA, so clients that only trust the CA can build it.
     let ca_pem = fs::read_to_string(ca_cert_path(paths)).map_err(fail(&ca_cert_path(paths)))?;
+    // Record first out, last in: a half-written pair is reissued next time.
+    remove_if_present(&meta)?;
     write_atomic(&key_path, key.serialize_pem().as_bytes(), true)?;
     write_atomic(&crt, format!("{}{ca_pem}", cert.pem()).as_bytes(), false)?;
     let record = CertRecord {
@@ -274,7 +307,7 @@ fn ensure_cert(paths: &Paths, ca: &Ca, name: &str, domain: &str) -> Result<()> {
     let json =
         serde_json::to_vec_pretty(&record).map_err(|e| InstallError::Failed(e.to_string()))?;
     write_atomic(&meta, &json, false)?;
-    tracing::info!(%name, %domain, "issued a site certificate");
+    tracing::info!(%domain, "issued a certificate");
     Ok(())
 }
 
@@ -284,9 +317,9 @@ fn ensure_cert(paths: &Paths, ca: &Ca, name: &str, domain: &str) -> Result<()> {
 pub fn ensure(paths: &Paths, sites: &[(String, String)]) -> Result<()> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let ca = ensure_ca(paths)?;
-    ensure_cert(paths, &ca, DEFAULT_CERT, DEFAULT_CERT)?;
+    ensure_cert(paths, &ca, default_cert_files(paths), DEFAULT_DOMAIN)?;
     for (name, domain) in sites {
-        ensure_cert(paths, &ca, name, domain)?;
+        ensure_cert(paths, &ca, cert_files(paths, name), domain)?;
     }
     let dir = sites_dir(paths);
     if let Ok(entries) = fs::read_dir(&dir) {
@@ -304,15 +337,19 @@ pub fn ensure(paths: &Paths, sites: &[(String, String)]) -> Result<()> {
 /// Where the CA is and whether it is trusted. Never creates anything.
 pub fn status(paths: &Paths) -> TlsStatus {
     let ca_cert = ca_cert_path(paths);
-    let record = load_ca(paths).map(|ca| ca.record);
+    let (record, problem) = match load_ca(paths) {
+        Ok(ca) => (ca.map(|ca| ca.record), None),
+        Err(e) => (None, Some(e.to_string())),
+    };
     let trusted = record.as_ref().and_then(|r| trust::is_trusted(&r.serial));
     TlsStatus {
         ca_cert: ca_cert.display().to_string(),
-        exists: record.is_some(),
+        exists: record.is_some() || problem.is_some(),
         fingerprint: record.as_ref().map(|r| r.fingerprint.clone()),
         expires: record.as_ref().map(|r| r.not_after),
         trusted,
         permitted: PERMITTED.iter().map(|d| format!(".{d}")).collect(),
+        warnings: problem.into_iter().collect(),
     }
 }
 
@@ -328,7 +365,7 @@ pub fn trust(paths: &Paths) -> Result<TlsStatus> {
 
 /// Remove the CA from the user's trust store. The files stay.
 pub fn untrust(paths: &Paths) -> Result<TlsStatus> {
-    let record = load_ca(paths)
+    let record = load_ca(paths)?
         .ok_or_else(|| InstallError::NotFound("there is no local CA yet".into()))?
         .record;
     trust::remove(&record.serial)?;
@@ -351,9 +388,13 @@ mod trust {
     }
 
     fn run(args: &[&std::ffi::OsStr]) -> Result<std::process::Output, InstallError> {
+        use std::os::windows::process::CommandExt;
+        // The daemon has no console; without this a console window flashes.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         Command::new(certutil())
             .args(args)
             .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|e| InstallError::Failed(format!("running certutil: {e}")))
     }
@@ -435,6 +476,52 @@ mod trust {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_site_named_localhost_does_not_clash_with_the_default() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let paths = Paths::under(dir.path());
+        let sites = [("localhost".to_owned(), "localhost.test".to_owned())];
+        ensure(&paths, &sites).expect("ensure");
+        let default = fs::read(default_cert_files(&paths).0).expect("default");
+        let site = fs::read(cert_files(&paths, "localhost").0).expect("site");
+        ensure(&paths, &sites).expect("ensure");
+        assert_eq!(fs::read(default_cert_files(&paths).0).expect("d"), default);
+        assert_eq!(
+            fs::read(cert_files(&paths, "localhost").0).expect("s"),
+            site
+        );
+    }
+
+    #[test]
+    fn damaged_ca_is_reported_not_replaced() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let paths = Paths::under(dir.path());
+        ensure(&paths, &[]).expect("ensure");
+        let ca = fs::read(ca_cert_path(&paths)).expect("ca");
+        fs::write(tls_dir(&paths).join("ca.json"), b"{").expect("damage");
+        let e = ensure(&paths, &[]).expect_err("damaged");
+        assert!(e.to_string().contains("damaged"), "{e}");
+        assert_eq!(fs::read(ca_cert_path(&paths)).expect("ca"), ca, "kept");
+        let st = status(&paths);
+        assert!(st.exists && st.fingerprint.is_none());
+        assert_eq!(st.warnings.len(), 1);
+    }
+
+    #[test]
+    fn interrupted_reissue_is_retried() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let paths = Paths::under(dir.path());
+        let sites = [("shop".to_owned(), "shop.test".to_owned())];
+        ensure(&paths, &sites).expect("ensure");
+        let (crt, key) = cert_files(&paths, "shop");
+        // As if a write died after the key: record gone, new key, old cert.
+        fs::remove_file(crt.with_extension("json")).expect("rm");
+        fs::write(&key, b"new key").expect("key");
+        ensure(&paths, &sites).expect("ensure");
+        assert_ne!(fs::read(&key).expect("key"), b"new key");
+        assert!(crt.with_extension("json").is_file());
+    }
+
     fn record(paths: &Paths, name: &str) -> CertRecord {
         read_json(&cert_files(paths, name).0.with_extension("json")).expect("record")
     }
@@ -456,7 +543,7 @@ mod tests {
         let pem = fs::read_to_string(&crt).expect("crt");
         assert_eq!(pem.matches("BEGIN CERTIFICATE").count(), 2, "leaf + CA");
         assert!(key.is_file());
-        assert!(cert_files(&paths, DEFAULT_CERT).0.is_file());
+        assert!(default_cert_files(&paths).0.is_file());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -518,10 +605,7 @@ mod tests {
         assert!(cert_files(&paths, "a").0.is_file());
         assert!(!cert_files(&paths, "b").0.exists());
         assert!(!cert_files(&paths, "b").1.exists());
-        assert!(
-            cert_files(&paths, DEFAULT_CERT).0.is_file(),
-            "default stays"
-        );
+        assert!(default_cert_files(&paths).0.is_file(), "default stays");
     }
 
     #[test]
