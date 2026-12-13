@@ -63,6 +63,12 @@ async fn info(
     enabled: &[String],
 ) -> Result<ServiceInfo> {
     let status = sup.status(&t.name).await;
+    // Report the version that runs, not just the newest one installed.
+    let running = sup
+        .active_spec(&t.name)
+        .await
+        .and_then(|s| s.version_dir)
+        .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()));
     let (pid, since, message) = match &status {
         Status::Running { pid, since } => (Some(*pid), Some(*since), None),
         Status::Failed { message } => (None, None, Some(message.clone())),
@@ -75,7 +81,10 @@ async fn info(
         status: status.label().to_owned(),
         pid,
         since,
-        version: highest_version(paths, &m.tool)?,
+        version: match running {
+            Some(v) => Some(v),
+            None => highest_version(paths, &m.tool)?,
+        },
         ports: t.ports.clone(),
         message,
         log: log_path(paths, &t.name).display().to_string(),
@@ -151,6 +160,7 @@ pub fn prepare(paths: &Paths, name: &str) -> Result<ServiceSpec> {
         cwd: state,
         ports: t.ports.clone(),
         log: log_path(paths, &t.name),
+        version_dir: Some(version_dir),
     })
 }
 
@@ -174,6 +184,7 @@ fn render_config(name: &str, version_dir: &Path, state: &Path, logs: &Path) -> R
             fs::create_dir_all(state.join("sites")).map_err(|e| {
                 InstallError::Failed(format!("creating {}: {e}", state.join("sites").display()))
             })?;
+            rotate(&logs.join("nginx-access.log"));
             let text = expand_arg(NGINX_TEMPLATE, version_dir, state, logs);
             write(state.join("conf").join("nginx.conf"), text)?;
             let index = state.join("html").join("index.html");
@@ -188,10 +199,22 @@ fn render_config(name: &str, version_dir: &Path, state: &Path, logs: &Path) -> R
     }
 }
 
+/// Move a log over 10 MiB to `<name>.1` (services keep their own logs open,
+/// so this runs only before a start).
+fn rotate(path: &Path) {
+    if fs::metadata(path).is_ok_and(|m| m.len() > 10 * 1024 * 1024) {
+        let mut old = path.as_os_str().to_owned();
+        old.push(".1");
+        let _ = fs::rename(path, PathBuf::from(old));
+    }
+}
+
 pub fn map_supervise(e: SuperviseError) -> InstallError {
     match e {
         SuperviseError::PortInUse { .. } => InstallError::PortInUse(e.to_string()),
-        SuperviseError::Spawn { .. } => InstallError::Failed(e.to_string()),
+        SuperviseError::PortDenied { .. } | SuperviseError::Spawn { .. } => {
+            InstallError::Failed(e.to_string())
+        }
     }
 }
 

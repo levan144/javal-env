@@ -19,7 +19,7 @@ use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use crate::process::{Group, prepare};
+use crate::process::{Group, prepare, prepare_service};
 
 /// Crashes allowed within [`CRASH_WINDOW`] before giving up.
 pub const MAX_CRASHES: u32 = 5;
@@ -41,6 +41,9 @@ pub struct ServiceSpec {
     pub stop: Option<(PathBuf, Vec<String>)>,
     pub ports: Vec<u16>,
     pub log: PathBuf,
+    /// Version folder the program runs from (for display and for refusing
+    /// to delete a version in use).
+    pub version_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +53,8 @@ pub enum Status {
         pid: u32,
         since: u64,
     },
+    /// Asked to stop; waiting for the processes to exit.
+    Stopping,
     /// Crashed; waiting before the next start.
     Restarting {
         crashes: u32,
@@ -64,6 +69,7 @@ impl Status {
         match self {
             Self::Stopped => "stopped",
             Self::Running { .. } => "running",
+            Self::Stopping => "stopping",
             Self::Restarting { .. } => "restarting",
             Self::Failed { .. } => "failed",
         }
@@ -72,15 +78,22 @@ impl Status {
 
 #[derive(Debug)]
 struct Entry {
+    spec: ServiceSpec,
     status: Arc<StdMutex<Status>>,
     stop: watch::Sender<bool>,
-    task: JoinHandle<()>,
+    task: Option<JoinHandle<()>>,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum SuperviseError {
     #[error("port {port} is already in use, so {service} cannot start")]
     PortInUse { service: String, port: u16 },
+    #[error("{service} cannot use port {port}: {message}")]
+    PortDenied {
+        service: String,
+        port: u16,
+        message: String,
+    },
     #[error("cannot start {service}: {message}")]
     Spawn { service: String, message: String },
 }
@@ -136,15 +149,26 @@ impl Supervisor {
         let mut entries = self.entries.lock().await;
         if let Some(e) = entries.get(&spec.name) {
             let current = lock(&e.status).clone();
-            if matches!(current, Status::Running { .. } | Status::Restarting { .. }) {
+            if matches!(
+                current,
+                Status::Running { .. } | Status::Restarting { .. } | Status::Stopping
+            ) {
                 return Ok(current);
             }
         }
         for port in &spec.ports {
-            if std::net::TcpListener::bind(("127.0.0.1", *port)).is_err() {
-                return Err(SuperviseError::PortInUse {
-                    service: spec.name.clone(),
-                    port: *port,
+            if let Err(e) = std::net::TcpListener::bind(("127.0.0.1", *port)) {
+                return Err(if e.kind() == std::io::ErrorKind::AddrInUse {
+                    SuperviseError::PortInUse {
+                        service: spec.name.clone(),
+                        port: *port,
+                    }
+                } else {
+                    SuperviseError::PortDenied {
+                        service: spec.name.clone(),
+                        port: *port,
+                        message: e.to_string(),
+                    }
                 });
             }
         }
@@ -159,27 +183,68 @@ impl Supervisor {
         let (stop_tx, stop_rx) = watch::channel(false);
         let name = spec.name.clone();
         let timings = (self.backoff_base, self.stop_timeout);
-        let task = tokio::spawn(run(spec, first, status.clone(), stop_rx, timings));
+        let task = tokio::spawn(run(spec.clone(), first, status.clone(), stop_rx, timings));
         let now = lock(&status).clone();
         entries.insert(
             name,
             Entry {
+                spec,
                 status,
                 stop: stop_tx,
-                task,
+                task: Some(task),
             },
         );
         Ok(now)
     }
 
-    /// Stop a service and wait until its processes are gone.
+    /// Stop a service and wait until its processes are gone. While this
+    /// runs the service reports `stopping`.
     pub async fn stop(&self, name: &str) {
-        let entry = self.entries.lock().await.remove(name);
-        if let Some(e) = entry {
+        let task = {
+            let mut entries = self.entries.lock().await;
+            let Some(e) = entries.get_mut(name) else {
+                return;
+            };
+            if !matches!(*lock(&e.status), Status::Failed { .. } | Status::Stopped) {
+                *lock(&e.status) = Status::Stopping;
+            }
             let _ = e.stop.send(true);
-            // The task itself kills after STOP_TIMEOUT; this is a backstop.
-            let _ = tokio::time::timeout(self.stop_timeout * 3, e.task).await;
+            e.task.take()
+        };
+        if let Some(mut task) = task {
+            // The task kills the tree after `stop_timeout`; this is a backstop.
+            if tokio::time::timeout(self.stop_timeout * 3, &mut task)
+                .await
+                .is_err()
+            {
+                warn!(service = %name, "stop did not finish; aborting supervision");
+                // Dropping the task's Child and Group ends the processes.
+                task.abort();
+                let _ = task.await;
+            }
         }
+        self.entries.lock().await.remove(name);
+    }
+
+    /// The spec of a service that is running, restarting or stopping.
+    pub async fn active_spec(&self, name: &str) -> Option<ServiceSpec> {
+        let entries = self.entries.lock().await;
+        let e = entries.get(name)?;
+        let live = !matches!(*lock(&e.status), Status::Stopped | Status::Failed { .. });
+        live.then(|| e.spec.clone())
+    }
+
+    /// Active services whose program lives under `dir`.
+    pub async fn using_dir(&self, dir: &Path) -> Vec<String> {
+        let entries = self.entries.lock().await;
+        entries
+            .iter()
+            .filter(|(_, e)| !matches!(*lock(&e.status), Status::Stopped | Status::Failed { .. }))
+            .filter(|(_, e)| {
+                e.spec.version_dir.as_deref() == Some(dir) || e.spec.program.starts_with(dir)
+            })
+            .map(|(n, _)| n.clone())
+            .collect()
     }
 
     /// Stop every service (daemon shutdown).
@@ -230,7 +295,7 @@ fn spawn_once(spec: &ServiceSpec) -> Result<Spawned, String> {
     for (k, v) in &spec.env {
         cmd.env(k, v);
     }
-    prepare(&mut cmd);
+    prepare_service(&mut cmd);
     let child = cmd
         .spawn()
         .map_err(|e| format!("running {}: {e}", spec.program.display()))?;
@@ -307,6 +372,7 @@ async fn run(
 }
 
 async fn graceful_stop(spec: &ServiceSpec, current: &mut Spawned, timeout: Duration) {
+    let mut asked = false;
     if let Some((program, args)) = &spec.stop {
         let mut cmd = Command::new(program);
         cmd.args(args)
@@ -315,11 +381,22 @@ async fn graceful_stop(spec: &ServiceSpec, current: &mut Spawned, timeout: Durat
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         prepare(&mut cmd);
-        if let Ok(mut c) = cmd.spawn() {
-            let _ = tokio::time::timeout(timeout, c.wait()).await;
+        match cmd.spawn() {
+            Ok(mut c) => {
+                asked = true;
+                let _ = tokio::time::timeout(timeout, c.wait()).await;
+            }
+            Err(e) => warn!(service = %spec.name, error = %e, "stop command failed"),
         }
-    } else {
-        current.group.terminate();
+    }
+    if !asked {
+        if cfg!(windows) {
+            // No portable stop request on Windows: end the tree now rather
+            // than waiting out the timeout.
+            current.group.kill();
+        } else {
+            current.group.terminate();
+        }
     }
     if tokio::time::timeout(timeout, current.child.wait())
         .await

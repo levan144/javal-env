@@ -211,6 +211,22 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
         method::VERSIONS_REMOVE => match params::<RemoveParams>(req.params) {
             Ok(p) => {
                 let _guard = state.changes.lock().await;
+                let dir = state.paths.versions_dir().join(&p.tool).join(&p.version);
+                let busy = state.supervisor.using_dir(&dir).await;
+                if !busy.is_empty() {
+                    return respond(
+                        req.id,
+                        Err(RpcError::new(
+                            code::INVALID_PARAMS,
+                            format!(
+                                "{} {} is in use by {}; stop it first",
+                                p.tool,
+                                p.version,
+                                busy.join(", ")
+                            ),
+                        )),
+                    );
+                }
                 let paths = state.paths.clone();
                 let shim = state.shim_exe.clone();
                 blocking(move || {
@@ -299,7 +315,10 @@ async fn service_action(
     if action != method::SERVICES_START {
         state.supervisor.stop(name).await;
     }
-    if action != method::SERVICES_STOP {
+    // Starting a running service changes nothing (and must not rewrite its
+    // config under it).
+    let running = state.supervisor.active_spec(name).await.is_some();
+    if action != method::SERVICES_STOP && !running {
         let paths = state.paths.clone();
         let owned = name.to_owned();
         let spec = blocking(move || services::prepare(&paths, &owned)).await?;

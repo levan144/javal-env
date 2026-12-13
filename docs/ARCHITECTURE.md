@@ -103,17 +103,26 @@ the daemon writes before every start). Arguments are a list and never go through
 
 The supervisor runs one tokio task per service that waits on the child; nothing polls.
 Output goes to `<logs>/<name>.log` (rotated at 10 MiB). Ports are checked on 127.0.0.1
-before start. A service that exits by itself restarts after 1, 2, 4 ... 30 s and is marked
-failed after 5 exits in 2 minutes. Stop runs `stop_args` (or SIGTERM on Unix), waits 10 s,
-then kills the whole tree.
+before start: a port taken by another program gives `-32005`, any other bind error (such as
+no permission) fails the start with the OS message. A service that exits by itself restarts
+after 1, 2, 4 ... 30 s and is marked failed after 5 exits in 2 minutes. Stop runs
+`stop_args` (or SIGTERM on Unix; on Windows without `stop_args` the tree is ended at once),
+waits 10 s, then kills the whole tree. A service shows `stopping` until its processes are
+gone. Starting a running service changes nothing and does not rewrite its config.
 
 - Windows: each service has its own Job Object with `KILL_ON_JOB_CLOSE`, so workers and
-  children die with it, and with the daemon. Services start without a console window.
-- Unix: each service leads its own process group.
+  children die with it, and with the daemon. The child starts suspended, is put in the job,
+  then resumed, so nothing it spawns can escape the job. No console window.
+- Unix: each service leads its own process group. The daemon stops services on Ctrl+C,
+  SIGTERM and SIGHUP. Known limit: signals go to the group id, so a group whose leader
+  already exited could in theory be reused by the OS; the window is a few milliseconds.
 
-Turning a module off stops its services. Daemon shutdown stops all services. Nginx is the
-first service: the daemon writes `services/nginx/conf/nginx.conf` (listens on
-`127.0.0.1:80`, includes `services/nginx/sites/*.conf`) and a welcome page.
+Turning a module off stops its services. Daemon shutdown stops all services. A version that
+a running service uses cannot be removed (`versions.remove` answers `-32602`), and
+`services.list` reports the version that is running. Nginx is the first service: the daemon
+writes `services/nginx/conf/nginx.conf` (listens on `127.0.0.1:80`, includes
+`services/nginx/sites/*.conf`, errors to stderr so they show in `jve logs nginx`) and a
+welcome page. The access log rotates at 10 MiB before each start.
 
 ## Phase plan
 

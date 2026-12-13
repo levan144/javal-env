@@ -70,6 +70,21 @@ async fn run(args: Args) -> anyhow::Result<()> {
             signal_state.request_shutdown();
         }
     });
+    // `kill`, logout and service managers send SIGTERM or SIGHUP; stop the
+    // services cleanly then too, so none outlive the daemon.
+    #[cfg(unix)]
+    for kind in [
+        tokio::signal::unix::SignalKind::terminate(),
+        tokio::signal::unix::SignalKind::hangup(),
+    ] {
+        let mut sig = tokio::signal::unix::signal(kind)?;
+        let signal_state = state.clone();
+        tokio::spawn(async move {
+            if sig.recv().await.is_some() {
+                signal_state.request_shutdown();
+            }
+        });
+    }
 
     serve(listener, state).await?;
     Ok(())

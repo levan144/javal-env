@@ -41,6 +41,7 @@ fn spec(dir: &Path, name: &str, mode: &str, ports: Vec<u16>) -> ServiceSpec {
         stop: None,
         ports,
         log: dir.join("logs").join(format!("{name}.log")),
+        version_dir: None,
     }
 }
 
