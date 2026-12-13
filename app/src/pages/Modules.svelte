@@ -75,10 +75,11 @@
     busy[m.tool] = what;
     try {
       toast("ok", await job());
-      await afterChange();
     } catch (e) {
       toast("error", errorText(e));
     } finally {
+      // Also after a failure: the list then shows what really happened.
+      await afterChange();
       delete busy[m.tool];
     }
   }
@@ -93,7 +94,11 @@
   }
 
   function install(m: ModuleInfo) {
-    const version = pick[m.tool] || offered(m)[0];
+    const choices = offered(m);
+    const picked = pick[m.tool];
+    const version = picked && choices.includes(picked) ? picked : choices[0];
+    // The installed version leaves the menu; start from the newest again.
+    delete pick[m.tool];
     void run(m, "Installing", async () => {
       const d = await daemon();
       const r = await d.call<InstallResult>("versions.install", { tool: m.tool, version });
@@ -199,7 +204,11 @@
                   class="peer sr-only"
                   checked={m.enabled}
                   disabled={!!busy[m.tool]}
-                  onchange={() => toggle(m)}
+                  onchange={(e) => {
+                    // Show the real state until the daemon has answered.
+                    e.currentTarget.checked = m.enabled;
+                    toggle(m);
+                  }}
                   aria-label="{m.name} on"
                 />
                 <span

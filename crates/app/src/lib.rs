@@ -248,8 +248,7 @@ async fn pump_events(app: AppHandle, conn: Arc<Connection>, bridge: Arc<Bridge>)
                 let end = forward(
                     &mut c,
                     vec![topic::SERVICES.into()],
-                    // Not every platform has CPU and memory readings.
-                    vec![topic::METRICS.into()],
+                    Vec::new(),
                     None,
                     || {
                         attempt = 0;
@@ -269,7 +268,9 @@ async fn pump_events(app: AppHandle, conn: Arc<Connection>, bridge: Arc<Bridge>)
                                     refresh_tray(&app);
                                 }
                             }
-                            Event::Lagged { .. } => load_tray(app.clone(), bridge.clone()),
+                            Event::Lagged { of } if of != topic::METRICS => {
+                                load_tray(app.clone(), bridge.clone())
+                            }
                             _ => {}
                         }
                         let _ = app.emit("daemon://event", ev);
@@ -287,8 +288,9 @@ async fn pump_events(app: AppHandle, conn: Arc<Connection>, bridge: Arc<Bridge>)
                 error: Some(error),
             },
         );
-        tray_services.disconnected();
-        refresh_tray(&app);
+        if tray_services.disconnected() {
+            refresh_tray(&app);
+        }
         tokio::time::sleep(backoff(attempt)).await;
         attempt += 1;
     }
@@ -296,12 +298,17 @@ async fn pump_events(app: AppHandle, conn: Arc<Connection>, bridge: Arc<Bridge>)
 
 /// Fill the tray's service list from `services.list`.
 fn load_tray(app: AppHandle, bridge: Arc<Bridge>) {
+    let load = app.state::<Arc<tray::Services>>().begin_load();
     tauri::async_runtime::spawn(async move {
         match bridge.call("services.list", Value::Null).await {
             Ok(v) => match serde_json::from_value::<javal_env_core::rpc::ServicesResult>(v) {
                 Ok(r) => {
-                    app.state::<Arc<tray::Services>>().set_all(&r.services);
-                    refresh_tray(&app);
+                    if app
+                        .state::<Arc<tray::Services>>()
+                        .set_all(load, &r.services)
+                    {
+                        refresh_tray(&app);
+                    }
                 }
                 Err(e) => warn!(error = %e, "unexpected services.list reply"),
             },
@@ -353,6 +360,69 @@ fn show_window(app: &AppHandle) {
         let _ = w.show();
         let _ = w.set_focus();
     }
+    app.state::<MetricsFeed>().start(app);
+}
+
+fn hide_window(window: &tauri::Window) {
+    let _ = window.hide();
+    window.app_handle().state::<MetricsFeed>().stop();
+}
+
+/// CPU and memory samples for the window, on their own connection, only
+/// while the window is shown: a window hidden in the tray costs the daemon
+/// no sampling.
+#[derive(Debug, Default)]
+struct MetricsFeed(StdMutex<Option<JoinHandle<()>>>);
+
+impl MetricsFeed {
+    fn start(&self, app: &AppHandle) {
+        let mut task = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if task.is_some() {
+            return;
+        }
+        let app = app.clone();
+        let target = app.state::<Arc<Bridge>>().target().clone();
+        *task = Some(tauri::async_runtime::spawn(async move {
+            let mut attempt = 0;
+            loop {
+                if let Ok(mut c) = target.connect().await {
+                    let end = forward(
+                        &mut c,
+                        vec![topic::METRICS.into()],
+                        Vec::new(),
+                        None,
+                        || {
+                            attempt = 0;
+                            // Samples were missed while hidden or
+                            // disconnected: the page reloads the history.
+                            let _ = app.emit(
+                                "daemon://event",
+                                Event::Lagged {
+                                    of: topic::METRICS.into(),
+                                },
+                            );
+                        },
+                        |ev| {
+                            let _ = app.emit("daemon://event", ev);
+                        },
+                    )
+                    .await;
+                    if let StreamEnd::Refused(_) = end {
+                        // No readings on this platform.
+                        return;
+                    }
+                }
+                tokio::time::sleep(backoff(attempt)).await;
+                attempt += 1;
+            }
+        }));
+    }
+
+    fn stop(&self) {
+        if let Some(task) = self.0.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            task.abort();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -390,7 +460,9 @@ fn on_tray_action(app: &AppHandle, action: tray::Action) {
     let bridge = app.state::<Arc<Bridge>>().inner().clone();
     tauri::async_runtime::spawn(async move {
         if let Err(e) = bridge.call(method, params).await {
-            // The window shows it; the menu follows the status events.
+            // Bring the window up so the reason is seen; the menu follows
+            // the status events.
+            show_window(&app);
             let _ = app.emit(
                 "app://notice",
                 Notice {
@@ -402,8 +474,9 @@ fn on_tray_action(app: &AppHandle, action: tray::Action) {
     });
 }
 
-/// Create the tray icon. Returns whether there is one (some Linux
-/// desktops have no tray).
+/// Create the tray icon. Returns whether closing the window may hide it
+/// there. Not on Linux: the icon is created even on desktops that show no
+/// tray (stock GNOME), where a hidden window could not be brought back.
 fn create_tray(app: &tauri::App) -> bool {
     let handle = app.handle();
     let built = build_menu(handle).and_then(|menu| {
@@ -432,7 +505,7 @@ fn create_tray(app: &tauri::App) -> bool {
         b.build(handle)
     });
     match built {
-        Ok(_) => true,
+        Ok(_) => cfg!(not(target_os = "linux")),
         Err(e) => {
             warn!(error = %e, "no tray icon; closing the window quits the app");
             false
@@ -467,19 +540,24 @@ pub fn run() {
     let has_tray = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let tray_flag = has_tray.clone();
     let result = tauri::Builder::default()
+        // First: a second launch shows this instance's window and exits.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_window(app)
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(bridge.clone())
         .manage(Logs::default())
         .manage(conn.clone())
         .manage(Arc::new(tray::Services::default()))
+        .manage(MetricsFeed::default())
         .on_window_event(move |window, event| {
             // With a tray, closing only hides the window; quit from the tray.
             if let WindowEvent::CloseRequested { api, .. } = event
                 && tray_flag.load(Ordering::Relaxed)
             {
                 api.prevent_close();
-                let _ = window.hide();
+                hide_window(window);
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -492,6 +570,7 @@ pub fn run() {
         ])
         .setup(move |app| {
             has_tray.store(create_tray(app), Ordering::Relaxed);
+            app.state::<MetricsFeed>().start(app.handle());
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(pump_events(handle, conn, bridge));
             Ok(())

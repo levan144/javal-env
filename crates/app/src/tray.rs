@@ -80,50 +80,121 @@ pub fn service_label(name: &str) -> String {
 }
 
 /// Status of each service the tray offers, by name.
+type Statuses = BTreeMap<String, String>;
+
+#[derive(Debug, Default)]
+enum State {
+    #[default]
+    Disconnected,
+    /// `services.list` number `load` is in flight. Events that arrive
+    /// meanwhile wait in `pending` and are applied on top of the list, so a
+    /// list older than an event cannot undo it. `shown` is what the menu
+    /// keeps showing until then.
+    Loading {
+        load: u64,
+        shown: Option<Statuses>,
+        pending: Vec<ServiceInfo>,
+    },
+    Ready(Statuses),
+}
+
+/// What the tray knows about the services.
 #[derive(Debug, Default)]
 pub struct Services {
-    /// `None` while the daemon cannot be reached.
-    known: StdMutex<Option<BTreeMap<String, String>>>,
+    state: StdMutex<State>,
+    loads: std::sync::atomic::AtomicU64,
+}
+
+fn apply(map: &mut Statuses, s: &ServiceInfo) -> bool {
+    if !s.module_enabled {
+        return map.remove(&s.name).is_some();
+    }
+    map.insert(s.name.clone(), s.status.clone()).as_deref() != Some(s.status.as_str())
 }
 
 impl Services {
-    /// Replace everything (after `services.list`).
-    pub fn set_all(&self, list: &[ServiceInfo]) {
-        let map = list
+    /// Start a (re)load; pass the number to [`Services::set_all`].
+    pub fn begin_load(&self) -> u64 {
+        let load = self
+            .loads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let mut state = self.lock();
+        let shown = match std::mem::take(&mut *state) {
+            State::Ready(m) => Some(m),
+            State::Loading { shown, .. } => shown,
+            State::Disconnected => None,
+        };
+        *state = State::Loading {
+            load,
+            shown,
+            pending: Vec::new(),
+        };
+        load
+    }
+
+    /// The reply to load `load`. Ignored when a newer load started or the
+    /// connection dropped since. Returns whether it was used.
+    pub fn set_all(&self, load: u64, list: &[ServiceInfo]) -> bool {
+        let mut state = self.lock();
+        let State::Loading {
+            load: current,
+            pending,
+            ..
+        } = &*state
+        else {
+            return false;
+        };
+        if *current != load {
+            return false;
+        }
+        let mut map: Statuses = list
             .iter()
             .filter(|s| s.module_enabled)
             .map(|s| (s.name.clone(), s.status.clone()))
             .collect();
-        *self.lock() = Some(map);
+        for s in pending {
+            apply(&mut map, s);
+        }
+        *state = State::Ready(map);
+        true
     }
 
     /// Apply one pushed change. Returns whether the menu changes.
     pub fn update(&self, s: &ServiceInfo) -> bool {
-        let mut known = self.lock();
-        let Some(map) = known.as_mut() else {
-            return false;
-        };
-        if !s.module_enabled {
-            return map.remove(&s.name).is_some();
+        match &mut *self.lock() {
+            State::Disconnected => false,
+            State::Loading { pending, .. } => {
+                pending.push(s.clone());
+                false
+            }
+            State::Ready(map) => apply(map, s),
         }
-        map.insert(s.name.clone(), s.status.clone()).as_deref() != Some(s.status.as_str())
     }
 
-    pub fn disconnected(&self) {
-        *self.lock() = None;
+    /// Returns whether the menu changes.
+    pub fn disconnected(&self) -> bool {
+        !matches!(
+            std::mem::replace(&mut *self.lock(), State::Disconnected),
+            State::Disconnected
+        )
     }
 
     pub fn entries(&self) -> Vec<Entry> {
-        entries(self.lock().as_ref())
+        match &*self.lock() {
+            State::Disconnected => entries(None),
+            State::Loading { shown: None, .. } => entries(Some(&Statuses::new())),
+            State::Loading { shown: Some(m), .. } | State::Ready(m) => entries(Some(m)),
+        }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<BTreeMap<String, String>>> {
-        self.known.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
 /// The menu for `services` (`None` = not connected).
-pub fn entries(services: Option<&BTreeMap<String, String>>) -> Vec<Entry> {
+pub fn entries(services: Option<&Statuses>) -> Vec<Entry> {
     let mut out = vec![
         Entry::Item {
             action: Action::Open,
@@ -239,14 +310,18 @@ mod tests {
                 "Quit (services keep running)"
             ]
         );
-        // Changes before the first list are ignored.
+        // Changes while disconnected are ignored.
         assert!(!s.update(&info("nginx", "running", true)));
 
-        s.set_all(&[
-            info("nginx", "running", true),
-            info("mariadb", "failed", true),
-            info("apache", "stopped", false),
-        ]);
+        let load = s.begin_load();
+        assert!(s.set_all(
+            load,
+            &[
+                info("nginx", "running", true),
+                info("mariadb", "failed", true),
+                info("apache", "stopped", false),
+            ]
+        ));
         assert_eq!(
             labels(&s.entries())[2..4],
             ["Start MariaDB (failed)", "Stop Nginx"]
@@ -268,7 +343,38 @@ mod tests {
         };
         assert_eq!(action, &Action::Start("nginx".into()));
 
-        s.disconnected();
+        assert!(s.disconnected());
+        assert!(!s.disconnected(), "already disconnected");
+        assert!(labels(&s.entries()).contains(&"(Not connected)".to_string()));
+    }
+
+    #[test]
+    fn a_list_never_undoes_a_newer_event() {
+        let s = Services::default();
+        let load = s.begin_load();
+        // Arrives after the daemon answered the list, before we read it.
+        assert!(!s.update(&info("nginx", "running", true)));
+        assert!(s.set_all(load, &[info("nginx", "stopped", true)]));
+        assert_eq!(labels(&s.entries())[2], "Stop Nginx");
+    }
+
+    #[test]
+    fn stale_loads_are_ignored() {
+        let s = Services::default();
+        let first = s.begin_load();
+        let second = s.begin_load();
+        assert!(s.set_all(second, &[info("nginx", "running", true)]));
+        assert!(
+            !s.set_all(first, &[info("nginx", "stopped", true)]),
+            "older load"
+        );
+        assert_eq!(labels(&s.entries())[2], "Stop Nginx");
+
+        // A reload keeps showing the old list until its reply.
+        let third = s.begin_load();
+        assert_eq!(labels(&s.entries())[2], "Stop Nginx");
+        assert!(s.disconnected());
+        assert!(!s.set_all(third, &[]), "reply after the connection dropped");
         assert!(labels(&s.entries()).contains(&"(Not connected)".to_string()));
     }
 }

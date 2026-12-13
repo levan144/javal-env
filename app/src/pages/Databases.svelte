@@ -4,6 +4,7 @@
   import Secret from "../lib/components/Secret.svelte";
   import StatusDot from "../lib/components/StatusDot.svelte";
   import { daemon } from "../lib/daemon";
+  import { generatePassword as generate } from "../lib/password";
   import { serviceLabel } from "../lib/format";
   import { app, errorText, toast } from "../lib/state.svelte";
   import type { DbCredentials } from "../lib/types";
@@ -52,13 +53,6 @@
     }
   });
 
-  /** 20 random letters and digits, the same alphabet the daemon uses. */
-  function generate(): string {
-    const abc = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
-    const bytes = crypto.getRandomValues(new Uint8Array(20));
-    return Array.from(bytes, (b) => abc[b % abc.length]).join("");
-  }
-
   function show(service: string, form: "password" | "create") {
     formError[service] = null;
     if (open[service] === form) {
@@ -83,7 +77,8 @@
         user: f.user.trim() || undefined,
         password: f.password,
       });
-      if (!f.user.trim()) creds[service] = r;
+      const shown = creds[service];
+      if (shown && !("error" in shown) && shown.user === r.user) creds[service] = r;
       toast("ok", `Password for ${r.user} changed`);
       if (r.note) toast("ok", r.note);
       open[service] = undefined;

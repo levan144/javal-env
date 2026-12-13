@@ -484,8 +484,8 @@ TypeScript). The app is one more daemon client: it holds no state of its own.
   | event | `daemon://log` / `daemon://log-error` | Log lines of followed services; the reason when the daemon refuses a log (the task then stops instead of retrying). |
   | event | `daemon://connection` | `{connected, error?}` on every change. |
 
-- **Reconnect:** a background task keeps one subscription to `services` and (where the
-  platform has readings) `metrics`. When the pipe closes it reports disconnected and
+- **Reconnect:** a background task keeps one subscription to `services` (and, while the
+  window is shown, a second one to `metrics` where the platform has readings). When the pipe closes it reports disconnected and
   reconnects with backoff (0.5 s doubling, 10 s cap). The daemon is started only when
   the app opens or the user presses "Start service": a daemon stopped on purpose
   stays stopped. Metrics sampling in the daemon runs only while a window exists.
@@ -507,9 +507,16 @@ TypeScript). The app is one more daemon client: it holds no state of its own.
 - **Tray:** open the window, start or stop each service of an enabled module, quit.
   The menu is rebuilt from the same `services` events the window gets (and from
   `services.list` after a reconnect or `lagged`), so it costs nothing while nothing
-  changes. With a tray, closing the window hides it; quitting the app leaves the
-  daemon and services running. Without a tray (some Linux desktops) closing quits.
-  Tray failures reach the window as `app://notice` `{kind, text}`.
+  changes. Events that arrive while a `services.list` reload is in flight are queued
+  and applied on top of it, and replies to older loads are dropped, so the menu never
+  shows a status older than the last event. On Windows and macOS closing the window
+  hides it in the tray; on Linux it quits, because some desktops show no tray. Quitting
+  leaves the daemon and services running. A second launch shows the running instance's
+  window (single instance). A failed tray action brings the window up with the reason
+  (`app://notice` `{kind, text}`).
+- **Idle cost:** CPU and memory samples come over their own connection only while the
+  window is shown; hiding it in the tray ends the subscription, so the daemon stops
+  sampling.
 - **Theme:** system, light or dark, kept in the page's local storage (a window
   preference, not daemon state) and applied as `data-theme` on `<html>`.
 
