@@ -288,5 +288,5 @@ async fn first_start_creates_data_and_waits_for_port() {
     let t = Instant::now();
     call(&state, method::SERVICES_START).await;
     assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
-    state.supervisor().stop_all().await;
+    state.supervisor().stop_all(false).await;
 }

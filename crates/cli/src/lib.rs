@@ -18,8 +18,8 @@ use javal_env_core::rpc::{
     AvailableResult, DbCreateParams, DbCredentials, DbPasswordParams, Event, HostsStatus,
     InstallParams, InstallResult, InstalledResult, LogsParams, LogsResult, ModuleInfo,
     ModuleParams, ModulesResult, RemoveParams, ServiceInfo, ServiceParams, ServicesResult,
-    SiteAddParams, SiteInfo, SiteParams, SiteRemoved, SitesResult, StatusResult, TlsStatus,
-    ToolFilter, TopicsParams, method, topic,
+    Settings, SettingsPatch, SiteAddParams, SiteInfo, SiteParams, SiteRemoved, SitesResult,
+    StatusResult, TlsStatus, ToolFilter, TopicsParams, method, topic,
 };
 use serde_json::Value;
 
@@ -128,6 +128,13 @@ enum Cmd {
         /// superuser passwords, removals, HTTPS trust, hosts helper).
         #[arg(long, default_value = "change", env = "JAVAL_ENV_MCP_ALLOW")]
         allow: javal_env_mcp::Level,
+    },
+    /// Show or change global settings.
+    Settings {
+        /// Leave MariaDB and PostgreSQL running when the daemon exits
+        /// (`on`), or stop every service on exit (`off`, the default).
+        #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
+        keep_databases_running: Option<bool>,
     },
     /// List sites.
     Sites,
@@ -734,6 +741,38 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             registry(action)?;
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Settings {
+            keep_databases_running,
+        } => {
+            let mut c = client(&endpoint).await?;
+            let st: Settings = if keep_databases_running.is_some() {
+                let patch = SettingsPatch {
+                    keep_databases_running,
+                };
+                c.call_as(method::SETTINGS_SET, serde_json::to_value(patch)?)
+                    .await?
+            } else {
+                c.call_as(method::SETTINGS_GET, Value::Null).await?
+            };
+            if cli.json {
+                println!("{}", serde_json::to_string(&st)?);
+            } else {
+                let on_off = |b: bool| if b { "on" } else { "off" };
+                println!(
+                    "keep-databases-running  {}",
+                    on_off(st.keep_databases_running)
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn parse_on_off(s: &str) -> Result<bool, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" => Ok(true),
+        "off" | "false" | "no" => Ok(false),
+        other => Err(format!("`{other}`: use on or off")),
     }
 }
 
@@ -1085,6 +1124,28 @@ mod tests {
         );
         let c = Cli::try_parse_from(["jve", "restart", "nginx"]).expect("restart");
         assert!(matches!(c.command, Cmd::Restart { service } if service == "nginx"));
+    }
+
+    #[test]
+    fn settings_command_parses() {
+        let c = Cli::try_parse_from(["jve", "settings"]).expect("show");
+        assert!(matches!(
+            c.command,
+            Cmd::Settings {
+                keep_databases_running: None
+            }
+        ));
+        let c =
+            Cli::try_parse_from(["jve", "settings", "--keep-databases-running", "on"]).expect("on");
+        assert!(matches!(
+            c.command,
+            Cmd::Settings {
+                keep_databases_running: Some(true)
+            }
+        ));
+        assert!(
+            Cli::try_parse_from(["jve", "settings", "--keep-databases-running", "maybe"]).is_err()
+        );
     }
 
     #[test]

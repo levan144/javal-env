@@ -43,6 +43,7 @@ fn fake_spec(dir: &Path, name: &str, version_dir: Option<&Path>) -> ServiceSpec 
         version_dir: version_dir.map(Path::to_path_buf),
         stop_event: None,
         stop_timeout: None,
+        outlive: None,
     }
 }
 
@@ -132,5 +133,5 @@ async fn version_in_use_cannot_be_removed() {
     assert_eq!(err_code(&r), code::INVALID_PARAMS, "{r:?}");
     assert!(vdir.exists());
 
-    state.supervisor().stop_all().await;
+    state.supervisor().stop_all(false).await;
 }

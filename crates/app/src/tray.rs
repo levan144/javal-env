@@ -238,7 +238,7 @@ pub fn entries(services: Option<&Statuses>) -> Vec<Entry> {
     out.push(Entry::Separator);
     out.push(Entry::Item {
         action: Action::Quit,
-        label: "Quit (services keep running)".into(),
+        label: "Quit Javal Env".into(),
     });
     out
 }
@@ -307,7 +307,7 @@ mod tests {
                 "(Not connected)",
                 "Start service",
                 "-",
-                "Quit (services keep running)"
+                "Quit Javal Env"
             ]
         );
         // Changes while disconnected are ignored.

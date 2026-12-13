@@ -72,6 +72,35 @@ pub fn state_dir(paths: &Paths, service: &str) -> PathBuf {
     paths.data_dir().join("services").join(service)
 }
 
+/// Take over services an earlier daemon left running (databases), so a
+/// daemon restart does not stop them or start a second copy. Returns the
+/// names taken over.
+pub async fn adopt_running(paths: &Paths, sup: &Supervisor) -> Vec<String> {
+    let Ok(catalog) = catalog() else {
+        return Vec::new();
+    };
+    let mut adopted = Vec::new();
+    for t in catalog.all().iter().flat_map(|m| &m.services) {
+        if !t.outlive {
+            continue;
+        }
+        let path = run_record_path(paths, &t.name);
+        let Some(record) = crate::supervisor::live_record(&path) else {
+            continue;
+        };
+        match sup.adopt(record).await {
+            Ok(_) => adopted.push(t.name.clone()),
+            Err(e) => tracing::warn!(service = %t.name, error = %e, "cannot take over"),
+        }
+    }
+    adopted
+}
+
+/// Where a service that outlives the daemon keeps its run record.
+pub fn run_record_path(paths: &Paths, service: &str) -> PathBuf {
+    state_dir(paths, service).join("run.json")
+}
+
 pub fn log_path(paths: &Paths, service: &str) -> PathBuf {
     paths.logs_dir().join(format!("{service}.log"))
 }
@@ -378,6 +407,8 @@ pub fn prepare_with_notes(paths: &Paths, name: &str) -> Result<(ServiceSpec, Vec
         version_dir: Some(version_dir),
         stop_event: t.stop_event.clone(),
         stop_timeout: t.stop_timeout_secs.map(std::time::Duration::from_secs),
+        outlive: (t.outlive && crate::process::OUTLIVE_SUPPORTED)
+            .then(|| run_record_path(paths, &t.name)),
     };
     Ok((spec, notes))
 }

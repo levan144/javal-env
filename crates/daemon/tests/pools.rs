@@ -85,6 +85,7 @@ async fn start_fake_server(state: &State, paths: &Paths, name: &str, binary: &st
             version_dir: Some(version_dir),
             stop_event: None,
             stop_timeout: None,
+            outlive: None,
         })
         .await
         .expect("fake nginx");
@@ -224,7 +225,7 @@ async fn pools_follow_sites() {
     assert!(workers(&state).await.is_empty());
     assert!(!site_conf.exists());
 
-    state.supervisor().stop_all().await;
+    state.supervisor().stop_all(false).await;
 }
 
 async fn failed_pool_does_not_block_reload() {
@@ -262,7 +263,7 @@ async fn failed_pool_does_not_block_reload() {
     );
     // The healthy pool still runs.
     assert_eq!(workers(&state).await, ["php-8.3-w1", "php-8.3-w2"]);
-    state.supervisor().stop_all().await;
+    state.supervisor().stop_all(false).await;
 }
 
 /// A pool runs while a server that has one of its sites runs: an Apache
@@ -350,7 +351,7 @@ async fn pools_follow_each_server() {
     let r = call(&state, method::SERVICES_STOP, json!({"service": "apache"})).await;
     assert!(r.error.is_none(), "{r:?}");
     assert!(workers(&state).await.is_empty());
-    state.supervisor().stop_all().await;
+    state.supervisor().stop_all(false).await;
 }
 
 /// The built-in phpMyAdmin site comes and goes with its module and its
@@ -428,5 +429,5 @@ async fn phpmyadmin_follows_its_module() {
     assert!(r.error.is_none(), "{r:?}");
     assert!(!site_conf.exists(), "gone on disable");
     assert!(workers(&state).await.is_empty());
-    state.supervisor().stop_all().await;
+    state.supervisor().stop_all(false).await;
 }

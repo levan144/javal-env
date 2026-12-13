@@ -78,6 +78,11 @@ pub mod method {
     /// Remove a site ([`super::SiteParams`]); reloads the web server when it runs.
     /// Returns [`super::SiteRemoved`].
     pub const SITES_REMOVE: &str = "sites.remove";
+    /// Global settings. Returns [`super::Settings`].
+    pub const SETTINGS_GET: &str = "settings.get";
+    /// Change settings: params [`super::SettingsPatch`] (missing fields stay
+    /// as they are). Returns [`super::Settings`].
+    pub const SETTINGS_SET: &str = "settings.set";
     /// Local CA path, fingerprint and trust state. Creates nothing.
     pub const TLS_STATUS: &str = "tls.status";
     /// Create the local CA if needed and add it to the user's trust store.
@@ -572,6 +577,22 @@ pub struct SiteParams {
 pub struct SiteRemoved {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+}
+
+/// Global settings, kept in `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    /// Leave MariaDB and PostgreSQL running when the daemon exits (the next
+    /// daemon takes them over). Off: exiting stops every service.
+    pub keep_databases_running: bool,
+}
+
+/// Params of `settings.set`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettingsPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_databases_running: Option<bool>,
 }
 
 /// Result of `tls.status`, `tls.trust` and `tls.untrust`.

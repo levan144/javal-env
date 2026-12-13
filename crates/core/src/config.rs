@@ -41,6 +41,16 @@ pub struct Config {
     pub modules: ModulesConfig,
     #[serde(default)]
     pub php: PhpConfig,
+    #[serde(default)]
+    pub services: ServicesConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServicesConfig {
+    /// Leave databases running when the daemon exits, for the next daemon
+    /// to take over. Default off: exiting stops every service.
+    pub keep_databases_running: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +95,11 @@ impl Config {
             path: path.display().to_string(),
             source: Box::new(source),
         })
+    }
+
+    /// See [`ServicesConfig::keep_databases_running`].
+    pub fn keep_databases_running(&self) -> bool {
+        self.services.keep_databases_running.unwrap_or(false)
     }
 
     /// php-cgi workers per PHP version, clamped to 1..=8.
@@ -160,6 +175,14 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keep_databases_running_defaults_to_off() {
+        assert!(!Config::default().keep_databases_running());
+        let c: Config =
+            toml::from_str("[services]\nkeep_databases_running = true\n").expect("parse");
+        assert!(c.keep_databases_running());
+    }
 
     #[test]
     fn enabled_modules_default_and_explicit() {

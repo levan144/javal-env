@@ -44,6 +44,7 @@ fn fake_spec(dir: &Path, name: &str) -> ServiceSpec {
         version_dir: None,
         stop_event: None,
         stop_timeout: None,
+        outlive: None,
     }
 }
 
@@ -157,7 +158,7 @@ async fn subscribe_and_receive_events() {
 
     drop(client);
     let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
-    state.supervisor().stop_all().await;
+    state.supervisor().stop_all(false).await;
 }
 
 #[tokio::test]
@@ -248,5 +249,5 @@ async fn metrics_follow_running_services() {
 
     drop(client);
     let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
-    state.supervisor().stop_all().await;
+    state.supervisor().stop_all(false).await;
 }

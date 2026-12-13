@@ -57,8 +57,8 @@ impl From<IpcError> for UiError {
 /// the daemon), and `helper.*` methods other than install and uninstall are
 /// for the hosts helper's pipe, not the daemon.
 pub fn check_method(m: &str) -> Result<(), UiError> {
-    const AREAS: [&str; 8] = [
-        "versions", "modules", "services", "db", "sites", "tls", "hosts", "metrics",
+    const AREAS: [&str; 9] = [
+        "versions", "modules", "services", "db", "sites", "tls", "hosts", "metrics", "settings",
     ];
     let allowed = match m.split_once('.') {
         Some(("daemon", action)) => matches!(action, "status" | "ping"),
@@ -89,6 +89,7 @@ pub fn is_read_only(m: &str) -> bool {
                 | "history"
                 | "logs"
                 | "credentials"
+                | "get"
         )
     })
 }
@@ -163,6 +164,23 @@ impl Bridge {
         if idle.len() < POOL_MAX {
             idle.push(c);
         }
+    }
+
+    /// Ask a running daemon to shut down (Quit). Never starts one; the page
+    /// cannot send this, only the app itself.
+    pub async fn shutdown_daemon(&self) -> Result<(), UiError> {
+        // A pooled connection may belong to a daemon that has since
+        // restarted; asking twice is harmless, so retry on a fresh one.
+        if let Some(mut c) = self.take() {
+            match c.call(method::SHUTDOWN, Value::Null).await {
+                Ok(_) => return Ok(()),
+                Err(IpcError::Rpc(e)) => return Err(e.into()),
+                Err(_) => {}
+            }
+        }
+        let mut c = connect(&self.target.endpoint).await?;
+        c.call(method::SHUTDOWN, Value::Null).await?;
+        Ok(())
     }
 
     /// Call a daemon method. A read-only call that fails on a dropped
@@ -287,6 +305,8 @@ mod tests {
             "helper.install",
             "daemon.status",
             "daemon.ping",
+            "settings.get",
+            "settings.set",
         ] {
             assert!(check_method(ok).is_ok(), "{ok}");
         }
