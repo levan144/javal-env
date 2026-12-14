@@ -93,6 +93,20 @@ label = {{ en = "Port" }}
 type = "string"
 default = "hello"
 
+[settings.users]
+type = "list"
+default = []
+unique = "name"
+
+[settings.users.fields.name]
+type = "string"
+default = ""
+required = true
+
+[settings.users.fields.password]
+type = "secret"
+default = ""
+
 [[services]]
 name = "fakesvc"
 binary = "fakesvc"
@@ -116,7 +130,9 @@ fn write_source(dir: &Path, text: &str) {
     std::fs::write(dir.join("plugin.toml"), text).expect("manifest");
     std::fs::write(
         dir.join("templates").join("app.conf"),
-        "port = {settings.port}\nstate = {state}\ngreeting = {settings.greeting}\n",
+        "port = {settings.port}\nstate = {state}\ngreeting = {settings.greeting}\n\
+         {#each settings.users}\nuser {item.name}:{item.password}\n{/each}\n\
+         users = {settings.users|json}\n",
     )
     .expect("template");
 }
@@ -204,6 +220,48 @@ async fn plugin_lifecycle() {
     wait_for_port(new_port).await;
     let conf = std::fs::read_to_string(svc_state.join("conf").join("app.conf")).expect("conf");
     assert!(conf.contains(&format!("port = {new_port}")), "{conf}");
+    assert!(conf.contains("users = []"), "{conf}");
+
+    // A list setting: saved in config.toml, rendered by the template loop.
+    let users = json!([{ "name": "ann", "password": "pw&1" }, { "name": "ben" }]);
+    let st: ModuleSettings = ok(call(
+        &state,
+        method::MODULES_SET_SETTINGS,
+        json!({ "module": ID, "values": { "users": users } }),
+    )
+    .await);
+    let listed = st
+        .settings
+        .iter()
+        .find(|s| s.key == "users")
+        .expect("users");
+    assert_eq!(listed.kind, "list");
+    assert_eq!(listed.fields.len(), 2);
+    assert_eq!(listed.value[1]["password"], "");
+    let conf = std::fs::read_to_string(svc_state.join("conf").join("app.conf")).expect("conf");
+    assert!(conf.contains("user ann:pw&1\nuser ben:\n"), "{conf}");
+    let st: ModuleSettings =
+        ok(call(&state, method::MODULES_SETTINGS, json!({ "module": ID })).await);
+    let listed = st
+        .settings
+        .iter()
+        .find(|s| s.key == "users")
+        .expect("users");
+    assert_eq!(listed.value[0]["name"], "ann");
+    for bad in [
+        json!([{ "name": "ann" }, { "name": "ann" }]),
+        json!([{ "name": "" }]),
+        json!([{ "nick": "x" }]),
+        json!("ann"),
+    ] {
+        let r = call(
+            &state,
+            method::MODULES_SET_SETTINGS,
+            json!({ "module": ID, "values": { "users": bad } }),
+        )
+        .await;
+        assert!(r.error.is_some(), "{bad}: {r:?}");
+    }
     let r = call(
         &state,
         method::MODULES_SET_SETTINGS,

@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { LoaderCircle, RotateCcw } from "@lucide/svelte";
+  import { LoaderCircle, Plus, RotateCcw, Trash2 } from "@lucide/svelte";
   import { daemon } from "../daemon";
-  import { changedSettings, parseSetting } from "../plugins";
+  import { changedSettings, newRow, parseSetting, rawOf, type RawRow, type RawSetting } from "../plugins";
   import { errorText, refreshServices, toast } from "../state.svelte";
   import type { ModuleSettings, SettingInfo, SettingValue } from "../types";
 
@@ -9,13 +9,13 @@
 
   let settings = $state<SettingInfo[] | null>(null);
   let loadError = $state<string | null>(null);
-  /** Form text per key (checkboxes hold booleans). */
-  let raw = $state<Record<string, string | boolean>>({});
+  /** Form state per key: text, a checkbox, or the rows of a list. */
+  let raw = $state<Record<string, RawSetting>>({});
   let saving = $state(false);
 
   function fill(list: SettingInfo[]) {
     settings = list;
-    raw = Object.fromEntries(list.map((s) => [s.key, s.kind === "bool" ? s.value === true : String(s.value)]));
+    raw = Object.fromEntries(list.map((s) => [s.key, rawOf(s, s.value)]));
   }
 
   async function load() {
@@ -64,8 +64,26 @@
   }
 
   function reset(s: SettingInfo) {
-    raw[s.key] = s.kind === "bool" ? s.default === true : String(s.default);
+    raw[s.key] = rawOf(s, s.default);
   }
+
+  function rows(key: string): RawRow[] {
+    const r = raw[key];
+    return Array.isArray(r) ? r : [];
+  }
+
+  function addRow(s: SettingInfo) {
+    raw[s.key] = [...rows(s.key), newRow(s)];
+  }
+
+  function removeRow(key: string, i: number) {
+    raw[key] = rows(key).filter((_, j) => j !== i);
+  }
+
+  const isDefault = (s: SettingInfo) => {
+    const r = parseSetting(s, raw[s.key] ?? "");
+    return "value" in r && Object.keys(changedSettings([{ ...s, value: s.default }], { [s.key]: r.value })).length === 0;
+  };
 </script>
 
 {#if loadError}
@@ -79,14 +97,14 @@
     <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
       {#each checked as { s, r } (s.key)}
         {@const id = `setting-${module}-${s.key}`}
-        <div class="flex flex-col gap-1">
+        <div class="flex flex-col gap-1 {s.kind === 'list' ? 'md:col-span-2' : ''}">
           <div class="flex items-center gap-1">
             <label class="label" for={id}>{s.label || s.key}</label>
-            {#if String(raw[s.key]) !== String(s.default)}
+            {#if !isDefault(s)}
               <button
                 type="button"
                 class="btn-icon size-5"
-                title="Back to the default ({s.default})"
+                title={s.kind === "list" || s.kind === "secret" ? "Back to the default" : `Back to the default (${s.default})`}
                 aria-label="Reset {s.label || s.key} to its default"
                 onclick={() => reset(s)}
               >
@@ -96,6 +114,68 @@
           </div>
           {#if s.kind === "bool"}
             <input {id} type="checkbox" class="size-4 accent-accent" bind:checked={raw[s.key] as boolean} />
+          {:else if s.kind === "list"}
+            {@const fields = s.fields ?? []}
+            <div {id} class="flex flex-col gap-2" role="group" aria-describedby="{id}-help">
+              {#if rows(s.key).length === 0}
+                <p class="text-xs text-muted">None yet.</p>
+              {:else}
+                <table class="w-full text-sm">
+                  <thead>
+                    <tr class="text-left text-xs text-muted">
+                      {#each fields as f (f.key)}<th class="pb-1 pr-2 font-medium">{f.label || f.key}</th>{/each}
+                      <th class="w-8"><span class="sr-only">Remove</span></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {#each rows(s.key) as row, i (i)}
+                      <tr>
+                        {#each fields as f (f.key)}
+                          {@const label = `${f.label || f.key}, item ${i + 1}`}
+                          <td class="py-0.5 pr-2">
+                            {#if f.kind === "bool"}
+                              <input type="checkbox" class="size-4 accent-accent" aria-label={label} bind:checked={row[f.key] as boolean} />
+                            {:else if f.kind === "choice"}
+                              <select class="field" aria-label={label} bind:value={row[f.key]}>
+                                {#each f.choices as c, ci (ci)}<option value={c}>{c}</option>{/each}
+                              </select>
+                            {:else}
+                              <input
+                                class="field w-full {f.kind === 'int' ? 'font-mono' : ''}"
+                                type={f.kind === "secret" ? "password" : "text"}
+                                autocomplete="off"
+                                aria-label={label}
+                                bind:value={row[f.key]}
+                              />
+                            {/if}
+                          </td>
+                        {/each}
+                        <td class="py-0.5">
+                          <button
+                            type="button"
+                            class="btn-icon size-7"
+                            aria-label="Remove item {i + 1}"
+                            onclick={() => removeRow(s.key, i)}
+                          >
+                            <Trash2 class="size-3.5" />
+                          </button>
+                        </td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              {/if}
+              <div>
+                <button
+                  type="button"
+                  class="btn"
+                  disabled={rows(s.key).length >= (s.max_items ?? 100)}
+                  onclick={() => addRow(s)}
+                >
+                  <Plus class="size-4" /> Add
+                </button>
+              </div>
+            </div>
           {:else if s.kind === "choice"}
             <select {id} class="field" bind:value={raw[s.key]}>
               {#each s.choices as c, i (i)}<option value={c}>{c}</option>{/each}
@@ -103,8 +183,10 @@
           {:else}
             <input
               {id}
-              class="field {s.kind === 'string' ? '' : 'font-mono'}"
-              inputmode={s.kind === "string" ? "text" : "numeric"}
+              class="field {s.kind === 'string' || s.kind === 'secret' ? '' : 'font-mono'}"
+              type={s.kind === "secret" ? "password" : "text"}
+              autocomplete="off"
+              inputmode={s.kind === "string" || s.kind === "secret" ? "text" : "numeric"}
               bind:value={raw[s.key]}
               aria-invalid={"error" in r}
               aria-describedby="{id}-help"

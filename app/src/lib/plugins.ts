@@ -1,7 +1,11 @@
 // Plain helpers for the plugin pages, kept out of the components so they
 // can be tested.
 
-import type { AvailablePlugin, PluginPermissions, SettingInfo, SettingValue } from "./types";
+import type { AvailablePlugin, PluginPermissions, ScalarSetting, SettingInfo, SettingValue } from "./types";
+
+/** Form state of one setting: text, a checkbox, or rows of a list. */
+export type RawRow = Record<string, string | boolean>;
+export type RawSetting = string | boolean | RawRow[];
 
 /** One line per thing a plugin will do, for the review before install. */
 export function permissionLines(p: PluginPermissions): string[] {
@@ -66,7 +70,9 @@ export function sourceLabel(source: string): string {
  * The value to send for a setting edited as text in the form, or an error
  * message. The daemon checks again; this only gives quick feedback.
  */
-export function parseSetting(s: SettingInfo, raw: string | boolean): { value: SettingValue } | { error: string } {
+export function parseSetting(s: SettingInfo, raw: RawSetting): { value: SettingValue } | { error: string } {
+  if (s.kind === "list") return parseList(s, Array.isArray(raw) ? raw : []);
+  if (Array.isArray(raw)) return { error: "Expected a single value" };
   switch (s.kind) {
     case "bool":
       return { value: raw === true || raw === "true" };
@@ -89,9 +95,52 @@ export function parseSetting(s: SettingInfo, raw: string | boolean): { value: Se
       // Same rules as the daemon: UTF-8 bytes, and Unicode control characters.
       if (new TextEncoder().encode(text).length > 256) return { error: "Too long (at most 256 bytes)" };
       if (/[{}\u0000-\u001f\u007f-\u009f]/.test(text)) return { error: "No braces or control characters" };
+      if (s.required && text.trim() === "") return { error: "Required" };
       return { value: text };
     }
   }
+}
+
+function parseList(s: SettingInfo, rows: RawRow[]): { value: SettingValue } | { error: string } {
+  const fields = s.fields ?? [];
+  const max = s.max_items ?? 100;
+  if (rows.length > max) return { error: `At most ${max} items` };
+  const out: Record<string, ScalarSetting>[] = [];
+  for (const [i, row] of rows.entries()) {
+    const item: Record<string, ScalarSetting> = {};
+    for (const f of fields) {
+      const r = parseSetting(f, row[f.key] ?? rawOf(f, f.default));
+      if ("error" in r) return { error: `Item ${i + 1}, ${f.label || f.key}: ${r.error}` };
+      item[f.key] = r.value as ScalarSetting;
+    }
+    out.push(item);
+  }
+  if (s.unique) {
+    const seen = new Set<string>();
+    for (const item of out) {
+      const v = String(item[s.unique]);
+      if (seen.has(v)) return { error: `"${v}" is used twice` };
+      seen.add(v);
+    }
+  }
+  return { value: out };
+}
+
+/** The form state for a value. */
+export function rawOf(s: SettingInfo, v: SettingValue): RawSetting {
+  if (s.kind === "list") {
+    const items = Array.isArray(v) ? v : [];
+    return items.map((item) =>
+      Object.fromEntries((s.fields ?? []).map((f) => [f.key, rawOf(f, item[f.key] ?? f.default) as string | boolean])),
+    );
+  }
+  if (s.kind === "bool") return v === true;
+  return Array.isArray(v) ? "" : String(v);
+}
+
+/** A new list row: every field at its default. */
+export function newRow(s: SettingInfo): RawRow {
+  return Object.fromEntries((s.fields ?? []).map((f) => [f.key, rawOf(f, f.default) as string | boolean]));
 }
 
 /** Settings whose value differs from what is in effect now. */
@@ -102,7 +151,16 @@ export function changedSettings(
   const out: Record<string, SettingValue> = {};
   for (const s of settings) {
     const v = edits[s.key];
-    if (v !== undefined && v !== s.value) out[s.key] = v;
+    if (v !== undefined && canonical(v) !== canonical(s.value)) out[s.key] = v;
   }
   return out;
+}
+
+/** JSON with object keys sorted, so field order does not count as a change. */
+function canonical(v: SettingValue): string {
+  return JSON.stringify(v, (_, x: unknown) =>
+    x && typeof x === "object" && !Array.isArray(x)
+      ? Object.fromEntries(Object.entries(x as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)))
+      : x,
+  );
 }

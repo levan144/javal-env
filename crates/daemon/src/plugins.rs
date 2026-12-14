@@ -15,7 +15,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use javal_env_core::config::Config;
 use javal_env_core::module::{Catalog, Manifest};
 use javal_env_core::paths::Paths;
-use javal_env_core::plugin::{self, InstallMeta, META_FILE, SettingKind, SettingValue, read_meta};
+use javal_env_core::plugin::{
+    self, InstallMeta, META_FILE, SettingDef, SettingKind, SettingValue, read_meta,
+};
 use javal_env_core::rpc::{
     ModuleSettings, PluginExpected, PluginInfo, PluginPermissions, SettingInfo,
 };
@@ -406,11 +408,7 @@ pub fn remove(
 }
 
 fn to_json(v: &SettingValue) -> Value {
-    match v {
-        SettingValue::Bool(b) => Value::Bool(*b),
-        SettingValue::Int(i) => Value::from(*i),
-        SettingValue::Str(s) => Value::String(s.clone()),
-    }
+    javal_env_core::template::to_json(v)
 }
 
 fn from_json(key: &str, v: &Value) -> Result<SettingValue> {
@@ -420,8 +418,28 @@ fn from_json(key: &str, v: &Value) -> Result<SettingValue> {
             InstallError::Invalid(format!("setting `{key}`: {n} is not a whole number"))
         }),
         Value::String(s) => Ok(SettingValue::Str(s.clone())),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| match item {
+                Value::Object(fields) => fields
+                    .iter()
+                    .map(|(k, v)| {
+                        if matches!(v, Value::Array(_) | Value::Object(_)) {
+                            return Err(InstallError::Invalid(format!(
+                                "setting `{key}`: field `{k}` must be a number, flag or text"
+                            )));
+                        }
+                        Ok((k.clone(), from_json(key, v)?))
+                    })
+                    .collect::<Result<BTreeMap<_, _>>>(),
+                other => Err(InstallError::Invalid(format!(
+                    "setting `{key}`: list items must be objects, not {other}"
+                ))),
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(SettingValue::List),
         other => Err(InstallError::Invalid(format!(
-            "setting `{key}`: {other} is not a number, flag or text"
+            "setting `{key}`: {other} is not a number, flag, text or list"
         ))),
     }
 }
@@ -433,27 +451,44 @@ fn kind_name(k: SettingKind) -> String {
         .unwrap_or_default()
 }
 
+/// What clients show for one setting definition.
+pub fn setting_info(key: &str, def: &SettingDef, value: Option<&SettingValue>) -> SettingInfo {
+    SettingInfo {
+        key: key.to_owned(),
+        kind: kind_name(def.kind),
+        label: def
+            .label
+            .as_ref()
+            .map_or_else(|| key.to_owned(), |l| l.get("en").to_owned()),
+        description: def
+            .description
+            .as_ref()
+            .map_or_else(String::new, |d| d.get("en").to_owned()),
+        default: def
+            .check(&def.default)
+            .map_or_else(|_| to_json(&def.default), |v| to_json(&v)),
+        value: value.map_or(Value::Null, to_json),
+        min: def.min,
+        max: def.max,
+        choices: def.choices.clone(),
+        required: def.required,
+        fields: def
+            .fields
+            .iter()
+            .map(|(k, f)| setting_info(k, f, None))
+            .collect(),
+        unique: def.unique.clone(),
+        max_items: def
+            .max_items
+            .or((def.kind == SettingKind::List).then_some(plugin::MAX_LIST_ITEMS)),
+    }
+}
+
 fn settings_of(m: &Manifest) -> ModuleSettings {
     let settings = m
         .settings
         .iter()
-        .map(|(key, def)| SettingInfo {
-            key: key.clone(),
-            kind: kind_name(def.kind),
-            label: def
-                .label
-                .as_ref()
-                .map_or_else(|| key.clone(), |l| l.get("en").to_owned()),
-            description: def
-                .description
-                .as_ref()
-                .map_or_else(String::new, |d| d.get("en").to_owned()),
-            default: def.check(&def.default).map_or(Value::Null, |v| to_json(&v)),
-            value: m.values.get(key).map_or(Value::Null, to_json),
-            min: def.min,
-            max: def.max,
-            choices: def.choices.clone(),
-        })
+        .map(|(key, def)| setting_info(key, def, m.values.get(key)))
         .collect();
     ModuleSettings {
         module: m.id.clone(),
@@ -580,14 +615,28 @@ fn write_settings(path: &Path, id: &str, values: &BTreeMap<String, SettingValue>
         .as_table_mut()
         .ok_or_else(|| InstallError::Invalid(format!("`module_settings.{id}` must be a table")))?;
     for (k, v) in values {
-        let item = match v {
-            SettingValue::Bool(b) => toml_edit::value(*b),
-            SettingValue::Int(i) => toml_edit::value(*i),
-            SettingValue::Str(s) => toml_edit::value(s.as_str()),
-        };
-        table.insert(k, item);
+        table.insert(k, toml_edit::Item::Value(toml_value(v)));
     }
     save_doc(path, &doc)
+}
+
+fn toml_value(v: &SettingValue) -> toml_edit::Value {
+    match v {
+        SettingValue::Bool(b) => (*b).into(),
+        SettingValue::Int(i) => (*i).into(),
+        SettingValue::Str(s) => s.as_str().into(),
+        SettingValue::List(items) => {
+            let mut arr = toml_edit::Array::new();
+            for item in items {
+                let mut t = toml_edit::InlineTable::new();
+                for (k, v) in item {
+                    t.insert(k, toml_value(v));
+                }
+                arr.push(t);
+            }
+            arr.into()
+        }
+    }
 }
 
 fn remove_settings(path: &Path, id: &str) -> Result<()> {

@@ -185,6 +185,25 @@ export function mockTransport(): Transport {
       { key: "smtp_port", kind: "port", label: "SMTP port", description: "Point your app's mailer here.", default: 1025, value: 1025, min: null, max: null, choices: [] },
       { key: "ui_port", kind: "port", label: "Web UI port", description: "", default: 8025, value: 8025, min: null, max: null, choices: [] },
       { key: "verbose", kind: "bool", label: "Verbose log", description: "", default: false, value: false, min: null, max: null, choices: [] },
+      { key: "ui_password", kind: "secret", label: "Web UI password", description: "Empty means no password.", default: "", value: "", min: null, max: null, choices: [] },
+      {
+        key: "relay_users",
+        kind: "list",
+        label: "SMTP users",
+        description: "Accounts your app may sign in with.",
+        default: [],
+        value: [{ name: "app", password: "app-secret", admin: false }],
+        min: null,
+        max: null,
+        choices: [],
+        unique: "name",
+        max_items: 20,
+        fields: [
+          { key: "name", kind: "string", label: "Name", description: "", default: "", value: null as unknown as string, min: null, max: null, choices: [], required: true },
+          { key: "password", kind: "secret", label: "Password", description: "", default: "", value: null as unknown as string, min: null, max: null, choices: [], required: true },
+          { key: "admin", kind: "bool", label: "Admin", description: "", default: false, value: null as unknown as boolean, min: null, max: null, choices: [] },
+        ],
+      },
     ],
   };
   const installPlugin = (id: string): PluginInfo => {

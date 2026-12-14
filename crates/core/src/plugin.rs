@@ -31,6 +31,9 @@
 //! ports = ["{settings.smtp_port}"]   # a number here; required for a port used above
 //! ```
 //!
+//! A `list` setting holds records (FTP users, say) that only templates use,
+//! through `{#each settings.<key>}` (see [`crate::template`]).
+//!
 //! No plugin code runs inside Javal Env: the daemon reads the manifest,
 //! renders the templates and runs the program from the plugin's tool, like it
 //! does for built-in modules. Installed plugins live in
@@ -79,7 +82,19 @@ pub enum SettingKind {
     String,
     /// One of `choices`.
     Choice,
+    /// Text like `string`, shown as a password field and hidden from AI
+    /// clients below full access.
+    Secret,
+    /// A list of records, each with the `fields` the manifest defines
+    /// (such as FTP users). Only templates can use it, through
+    /// `{#each settings.<key>}` or `{settings.<key>|json}`.
+    List,
 }
+
+/// Most items a list setting may hold.
+pub const MAX_LIST_ITEMS: usize = 100;
+/// Most fields one list item may have.
+pub const MAX_LIST_FIELDS: usize = 16;
 
 /// A setting value as stored in `config.toml` and sent over RPC.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -88,6 +103,7 @@ pub enum SettingValue {
     Bool(bool),
     Int(i64),
     Str(String),
+    List(Vec<BTreeMap<String, SettingValue>>),
 }
 
 impl std::fmt::Display for SettingValue {
@@ -96,6 +112,7 @@ impl std::fmt::Display for SettingValue {
             Self::Bool(b) => write!(f, "{b}"),
             Self::Int(i) => write!(f, "{i}"),
             Self::Str(s) => f.write_str(s),
+            Self::List(_) => f.write_str(&crate::template::to_json(self).to_string()),
         }
     }
 }
@@ -117,6 +134,20 @@ pub struct SettingDef {
     pub max: Option<i64>,
     #[serde(default)]
     pub choices: Vec<String>,
+    /// For a list: the fields of each item (`int`, `bool`, `string`,
+    /// `secret` or `choice`).
+    /// In the order the manifest lists them (the app shows them so).
+    #[serde(default)]
+    pub fields: indexmap::IndexMap<String, SettingDef>,
+    /// For a list field: text may not be empty.
+    #[serde(default)]
+    pub required: bool,
+    /// For a list: no two items may have the same value in this field.
+    #[serde(default)]
+    pub unique: Option<String>,
+    /// For a list: most items (at most [`MAX_LIST_ITEMS`], the default).
+    #[serde(default)]
+    pub max_items: Option<usize>,
 }
 
 impl SettingDef {
@@ -126,7 +157,7 @@ impl SettingDef {
         let int = |v: &SettingValue| match v {
             SettingValue::Int(i) => Some(*i),
             SettingValue::Str(s) => s.trim().parse().ok(),
-            SettingValue::Bool(_) => None,
+            SettingValue::Bool(_) | SettingValue::List(_) => None,
         };
         match self.kind {
             SettingKind::Port => match int(value) {
@@ -158,17 +189,27 @@ impl SettingDef {
                 }
                 _ => Err(format!("`{value}` is not true or false")),
             },
-            SettingKind::String => {
-                let s = value.to_string();
+            SettingKind::String | SettingKind::Secret => {
+                let s = match value {
+                    SettingValue::List(_) => return Err("a list is not text".to_owned()),
+                    v => v.to_string(),
+                };
                 if s.len() > 256 || s.chars().any(|c| c.is_control() || c == '{' || c == '}') {
                     return Err(
                         "text must be at most 256 bytes, without braces or control characters"
                             .to_owned(),
                     );
                 }
+                if self.required && s.trim().is_empty() {
+                    return Err("this field is required".to_owned());
+                }
                 Ok(SettingValue::Str(s))
             }
+            SettingKind::List => self.check_list(value),
             SettingKind::Choice => {
+                if matches!(value, SettingValue::List(_)) {
+                    return Err("a list is not one of the choices".to_owned());
+                }
                 let s = value.to_string();
                 if self.choices.contains(&s) {
                     Ok(SettingValue::Str(s))
@@ -177,6 +218,108 @@ impl SettingDef {
                 }
             }
         }
+    }
+}
+
+impl SettingDef {
+    fn check_list(&self, value: &SettingValue) -> Result<SettingValue, String> {
+        let SettingValue::List(items) = value else {
+            return Err("expected a list of items".to_owned());
+        };
+        let max = self.max_items.unwrap_or(MAX_LIST_ITEMS);
+        if items.len() > max {
+            return Err(format!("at most {max} items"));
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for (n, item) in items.iter().enumerate() {
+            let at = n + 1;
+            if let Some(k) = item.keys().find(|k| !self.fields.contains_key(*k)) {
+                return Err(format!("item {at}: no field `{k}`"));
+            }
+            let mut checked = BTreeMap::new();
+            for (k, field) in &self.fields {
+                let v = item.get(k).unwrap_or(&field.default);
+                let v = field
+                    .check(v)
+                    .map_err(|e| format!("item {at}, field `{k}`: {e}"))?;
+                checked.insert(k.clone(), v);
+            }
+            out.push(checked);
+        }
+        if let Some(u) = &self.unique {
+            let mut seen = std::collections::BTreeSet::new();
+            for item in &out {
+                if let Some(v) = item.get(u)
+                    && !seen.insert(v.to_string())
+                {
+                    return Err(format!("`{v}` is used twice in field `{u}`"));
+                }
+            }
+        }
+        Ok(SettingValue::List(out))
+    }
+
+    /// Rules on the definition itself (not on a value).
+    fn check_def(&self, key: &str) -> Result<(), String> {
+        if self.kind == SettingKind::Choice && self.choices.is_empty() {
+            return Err(format!("setting `{key}` is a choice without choices"));
+        }
+        if self.min.zip(self.max).is_some_and(|(a, b)| a > b) {
+            return Err(format!("setting `{key}` has min above max"));
+        }
+        let list_only =
+            !self.fields.is_empty() || self.unique.is_some() || self.max_items.is_some();
+        if self.kind != SettingKind::List && list_only {
+            return Err(format!(
+                "setting `{key}`: `fields`, `unique` and `max_items` are for lists"
+            ));
+        }
+        if self.required && !matches!(self.kind, SettingKind::String | SettingKind::Secret) {
+            return Err(format!("setting `{key}`: only text can be required"));
+        }
+        if self.kind != SettingKind::List {
+            return Ok(());
+        }
+        if self.fields.is_empty() || self.fields.len() > MAX_LIST_FIELDS {
+            return Err(format!(
+                "list setting `{key}` needs 1 to {MAX_LIST_FIELDS} fields"
+            ));
+        }
+        if self.max_items.is_some_and(|m| m == 0 || m > MAX_LIST_ITEMS) {
+            return Err(format!(
+                "list setting `{key}`: max_items must be 1 to {MAX_LIST_ITEMS}"
+            ));
+        }
+        if let Some(u) = &self.unique
+            && !self.fields.contains_key(u)
+        {
+            return Err(format!("list setting `{key}`: unique names no field `{u}`"));
+        }
+        for (f, def) in &self.fields {
+            if !is_valid_setting_key(f) {
+                return Err(format!("list setting `{key}`: invalid field name `{f}`"));
+            }
+            if matches!(def.kind, SettingKind::List | SettingKind::Port) {
+                return Err(format!(
+                    "list setting `{key}`: field `{f}` cannot be a {}",
+                    if def.kind == SettingKind::List {
+                        "list"
+                    } else {
+                        "port"
+                    }
+                ));
+            }
+            def.check_def(&format!("{key}.{f}"))?;
+            // A required field's default only has to be the right type.
+            let loose = SettingDef {
+                required: false,
+                ..def.clone()
+            };
+            loose
+                .check(&def.default)
+                .map_err(|e| format!("list setting `{key}`, field `{f}` default: {e}"))?;
+        }
+        Ok(())
     }
 }
 
@@ -200,24 +343,38 @@ pub fn resolve_settings(
         if !is_valid_setting_key(key) {
             return Err(format!("invalid setting name `{key}`"));
         }
-        if def.kind == SettingKind::Choice && def.choices.is_empty() {
-            return Err(format!("setting `{key}` is a choice without choices"));
-        }
-        if def.min.zip(def.max).is_some_and(|(a, b)| a > b) {
-            return Err(format!("setting `{key}` has min above max"));
-        }
+        def.check_def(key)?;
         let default = def
             .check(&def.default)
             .map_err(|e| format!("setting `{key}` default: {e}"))?;
         let value = match chosen.get(key) {
             Some(v) => def
-                .check(v)
+                .check(&drop_unknown_fields(def, v))
                 .map_err(|e| format!("setting `{key}` in config.toml: {e}"))?,
             None => default,
         };
         out.insert(key.clone(), value);
     }
     Ok(out)
+}
+
+/// A stored list without the fields its definition no longer has, so an
+/// update that drops or renames a field still loads (like dropped settings).
+fn drop_unknown_fields(def: &SettingDef, v: &SettingValue) -> SettingValue {
+    match v {
+        SettingValue::List(items) if def.kind == SettingKind::List => SettingValue::List(
+            items
+                .iter()
+                .map(|i| {
+                    i.iter()
+                        .filter(|(k, _)| def.fields.contains_key(*k))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect()
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 /// Replace `{settings.<key>}` in every string under `value`. Inside a
@@ -252,7 +409,13 @@ fn fill(
             }
             let mut out = s.clone();
             for (k, v) in values {
-                out = out.replace(&format!("{{settings.{k}}}"), &v.to_string());
+                let tag = format!("{{settings.{k}}}");
+                if matches!(v, SettingValue::List(_)) && out.contains(&tag) {
+                    return Err(format!(
+                        "`{tag}` is a list; only templates can use it (`{{#each settings.{k}}}`)"
+                    ));
+                }
+                out = out.replace(&tag, &v.to_string());
             }
             if let Some(start) = out.find("{settings.") {
                 let name: String = out[start..].chars().take_while(|c| *c != '}').collect();
@@ -298,15 +461,6 @@ pub fn template_binds_everywhere(text: &str) -> Option<&'static str> {
     ["0.0.0.0", "[::]", "*:"]
         .into_iter()
         .find(|needle| text.contains(needle))
-}
-
-/// Fill `{settings.<key>}` in a template's text.
-pub fn fill_text(text: &str, values: &BTreeMap<String, SettingValue>) -> String {
-    let mut out = text.to_owned();
-    for (k, v) in values {
-        out = out.replace(&format!("{{settings.{k}}}"), &v.to_string());
-    }
-    out
 }
 
 /// A path inside a package: relative, `/`-separated, plain names only.
@@ -577,7 +731,9 @@ pub fn lint(dir: &Path, official: bool) -> Result<Manifest, String> {
             let Ok(text) = String::from_utf8(text) else {
                 return Err(format!("template `{}` is not UTF-8 text", f.template));
             };
-            if let Some(found) = template_binds_everywhere(&fill_text(&text, &m.values)) {
+            let text = crate::template::render(&text, &m.settings, &m.values)
+                .map_err(|e| format!("template `{}`: {e}", f.template))?;
+            if let Some(found) = template_binds_everywhere(&text) {
                 return Err(format!(
                     "template `{}` contains `{found}`, which would listen on every network \
                      interface; services must use 127.0.0.1",
@@ -818,6 +974,10 @@ creates = "{state}/data"
             min: Some(1),
             max: Some(8),
             choices: vec!["a".into()],
+            fields: indexmap::IndexMap::new(),
+            required: false,
+            unique: None,
+            max_items: None,
         };
         let int = def(SettingKind::Int, SettingValue::Int(4));
         assert_eq!(
@@ -836,6 +996,104 @@ creates = "{state}/data"
         );
         let c = def(SettingKind::Choice, SettingValue::Str("a".into()));
         assert!(c.check(&SettingValue::Str("b".into())).is_err());
+    }
+
+    #[test]
+    fn list_and_secret_settings() {
+        let defs: BTreeMap<String, SettingDef> = toml::from_str(
+            r#"
+[token]
+type = "secret"
+default = ""
+
+[users]
+type = "list"
+default = []
+unique = "name"
+max_items = 2
+
+[users.fields.name]
+type = "string"
+default = ""
+required = true
+
+[users.fields.role]
+type = "choice"
+default = "read"
+choices = ["read", "write"]
+"#,
+        )
+        .expect("defs");
+        let item =
+            |name: &str| BTreeMap::from([("name".to_owned(), SettingValue::Str(name.into()))]);
+        let chosen = BTreeMap::from([("users".to_owned(), SettingValue::List(vec![item("ann")]))]);
+        let v = resolve_settings(&defs, &chosen).expect("valid");
+        // Missing fields take their defaults.
+        assert_eq!(
+            v["users"],
+            SettingValue::List(vec![BTreeMap::from([
+                ("name".to_owned(), SettingValue::Str("ann".into())),
+                ("role".to_owned(), SettingValue::Str("read".into())),
+            ])])
+        );
+        let users = &defs["users"];
+        for bad in [
+            SettingValue::List(vec![item("ann"), item("ann")]),
+            SettingValue::List(vec![item("a"), item("b"), item("c")]),
+            SettingValue::List(vec![item(" ")]),
+            SettingValue::List(vec![BTreeMap::from([(
+                "x".to_owned(),
+                SettingValue::Int(1),
+            )])]),
+            SettingValue::List(vec![BTreeMap::from([(
+                "role".to_owned(),
+                SettingValue::Str("admin".into()),
+            )])]),
+            SettingValue::Str("ann".into()),
+        ] {
+            assert!(users.check(&bad).is_err(), "{bad:?}");
+        }
+        assert!(
+            defs["token"]
+                .check(&SettingValue::List(Vec::new()))
+                .is_err()
+        );
+        assert!(
+            defs["token"]
+                .check(&SettingValue::Str("a{b".into()))
+                .is_err()
+        );
+
+        // A field an update dropped is ignored in what config.toml holds.
+        let old = BTreeMap::from([(
+            "users".to_owned(),
+            SettingValue::List(vec![BTreeMap::from([
+                ("name".to_owned(), SettingValue::Str("ann".into())),
+                ("pass".to_owned(), SettingValue::Str("x".into())),
+            ])]),
+        )]);
+        assert!(resolve_settings(&defs, &old).is_ok());
+
+        // Lists in config.toml read back as lists.
+        let cfg: BTreeMap<String, SettingValue> =
+            toml::from_str("users = [{ name = \"ann\", role = \"write\" }]\nport = 5\n")
+                .expect("toml");
+        assert!(matches!(&cfg["users"], SettingValue::List(l) if l.len() == 1));
+        assert_eq!(cfg["port"], SettingValue::Int(5));
+
+        // Definition rules.
+        for bad in [
+            "[l]\ntype = \"list\"\ndefault = []\n",
+            "[l]\ntype = \"list\"\ndefault = []\n[l.fields.p]\ntype = \"port\"\ndefault = 2000\n",
+            "[l]\ntype = \"list\"\ndefault = []\nunique = \"x\"\n[l.fields.a]\ntype = \"int\"\ndefault = 1\n",
+            "[l]\ntype = \"list\"\ndefault = []\nmax_items = 500\n[l.fields.a]\ntype = \"int\"\ndefault = 1\n",
+            "[s]\ntype = \"string\"\ndefault = \"\"\nmax_items = 2\n",
+            "[s]\ntype = \"int\"\ndefault = 1\nrequired = true\n",
+            "[s]\ntype = \"string\"\ndefault = \"\"\nrequired = true\n",
+        ] {
+            let d: BTreeMap<String, SettingDef> = toml::from_str(bad).expect(bad);
+            assert!(resolve_settings(&d, &BTreeMap::new()).is_err(), "{bad}");
+        }
     }
 
     #[test]
