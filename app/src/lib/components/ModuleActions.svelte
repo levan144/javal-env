@@ -37,6 +37,7 @@
   }
 
   async function run(a: ActionInfo, confirmed: boolean) {
+    if (running !== null) return;
     const fields = checked(a);
     if (!fields.every(({ r }) => "value" in r)) return;
     if (a.confirm && !confirmed) {
@@ -121,7 +122,7 @@
           <div class="flex flex-wrap items-center justify-end gap-2 rounded-md bg-panel px-3 py-2" role="alertdialog" aria-label="Confirm {a.label}">
             <span class="mr-auto text-xs">{a.confirm}</span>
             <button class="btn" onclick={() => (asking = null)}>Cancel</button>
-            <button class="btn text-err" onclick={() => run(a, true)}>Run {a.label}</button>
+            <button class="btn text-err" disabled={running !== null} onclick={() => run(a, true)}>Run {a.label}</button>
           </div>
         {/if}
         {#if result}

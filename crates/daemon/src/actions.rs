@@ -8,10 +8,13 @@
 //! shell: each argument is passed as one argument.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use javal_env_core::module::{ActionDef, Launcher, Manifest, expand_arg, input_tags};
+use javal_env_core::module::{
+    ActionDef, Launcher, Manifest, binds_everywhere, expand_arg, input_tags, is_script_safe_arg,
+};
 use javal_env_core::paths::Paths;
 use javal_env_core::plugin::SettingValue;
 use javal_env_core::resolve::find_program;
@@ -24,7 +27,7 @@ use crate::installer::InstallError;
 
 type Result<T> = std::result::Result<T, InstallError>;
 use crate::process::{Group, prepare_service};
-use crate::supervisor::Supervisor;
+use crate::supervisor::{ServiceSpec, Supervisor};
 
 /// Most output kept from an action (the end of it).
 pub const MAX_OUTPUT: usize = 64 * 1024;
@@ -122,8 +125,26 @@ pub fn fill_args(
         .collect()
 }
 
-/// Run an action and wait for it (bounded by its timeout).
-pub async fn run(paths: &Paths, sup: &Supervisor, p: RunActionParams) -> Result<ActionResult> {
+/// Folder that actions of a module without services run in.
+pub fn module_dir(paths: &Paths, module_id: &str) -> PathBuf {
+    paths.data_dir().join("modules").join(module_id)
+}
+
+/// Everything needed to start an action, worked out from files.
+struct Prepared {
+    module: String,
+    action: ActionDef,
+    program: PathBuf,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    cwd: PathBuf,
+}
+
+/// Find the module and action, and check what the caller sent.
+fn find(
+    paths: &Paths,
+    p: &RunActionParams,
+) -> Result<(Manifest, ActionDef, BTreeMap<String, SettingValue>)> {
     let catalog = crate::modules::catalog(paths)?;
     let m = catalog
         .get(&p.module)
@@ -156,27 +177,44 @@ pub async fn run(paths: &Paths, sup: &Supervisor, p: RunActionParams) -> Result<
     }
     if a.confirm.is_some() && !p.confirmed {
         return Err(InstallError::Invalid(format!(
-            "action `{}` asks for confirmation: {} (send `confirmed`, or `--yes` on the command line)",
+            "action `{}` asks for confirmation: {} (send `confirmed`, or `--yes` on the \
+             command line)",
             a.id,
             a.confirm.as_ref().map(|c| c.get("en")).unwrap_or_default()
         )));
     }
     let inputs = check_inputs(a, &p.inputs)?;
-    let service = a.service_of(m);
-    let running = match service {
-        Some(s) => sup.active_spec(&s.name).await,
-        None => None,
-    };
-    if a.requires_running && running.is_none() {
-        return Err(InstallError::Invalid(format!(
-            "action `{}` needs {} running; start it first",
-            a.id,
-            service.map_or("its service", |s| s.name.as_str())
-        )));
+    if a.launcher == Launcher::Script {
+        for (k, v) in &inputs {
+            if !is_script_safe_arg(&v.to_string()) {
+                return Err(InstallError::Invalid(format!(
+                    "input `{k}` has a character a script cannot be given safely \
+                     (% ! \" ^ & | < > ( ) or control characters)"
+                )));
+            }
+        }
     }
-    let version_dir = match running.as_ref().and_then(|r| r.version_dir.clone()) {
-        Some(dir) => dir,
-        None => {
+    Ok((m.clone(), a.clone(), inputs))
+}
+
+/// Pick the version, program, folder and arguments.
+fn prepare(
+    paths: &Paths,
+    m: &Manifest,
+    a: &ActionDef,
+    inputs: &BTreeMap<String, SettingValue>,
+    running: Option<ServiceSpec>,
+) -> Result<Prepared> {
+    let service = a.service_of(m);
+    let version_dir = match (running.and_then(|r| r.version_dir), service) {
+        (Some(dir), _) => dir,
+        // The version the service would run (a database folder may need a
+        // particular major).
+        (None, Some(t)) => paths
+            .versions_dir()
+            .join(&m.tool)
+            .join(crate::services::service_version(paths, m, t)?),
+        (None, None) => {
             let v = crate::services::highest_version(paths, &m.tool)?.ok_or_else(|| {
                 InstallError::NotFound(format!(
                     "no version of {} is installed; try `jve install {}`",
@@ -199,44 +237,106 @@ pub async fn run(paths: &Paths, sup: &Supervisor, p: RunActionParams) -> Result<
         ))
     })?;
     let logs = paths.logs_dir();
-    let state = match service {
+    let cwd = match service {
         Some(s) => crate::services::state_dir(paths, &s.name),
-        None => paths.data_dir().join("modules").join(&m.tool),
+        None => module_dir(paths, &m.id),
     };
-    std::fs::create_dir_all(&state)
-        .map_err(|e| InstallError::Failed(format!("creating {}: {e}", state.display())))?;
-    let args = fill_args(a, &inputs, &version_dir, &state, &logs);
+    std::fs::create_dir_all(&cwd)
+        .map_err(|e| InstallError::Failed(format!("creating {}: {e}", cwd.display())))?;
+    let args = fill_args(a, inputs, &version_dir, &cwd, &logs);
     crate::services::check_script_args(&a.id, a.launcher, &args)?;
+    if m.is_plugin()
+        && let Some(arg) = args.iter().find(|x| binds_everywhere(x))
+    {
+        return Err(InstallError::Invalid(format!(
+            "action `{}`: `{arg}` would listen on every network interface; plugins must use \
+             127.0.0.1",
+            a.id
+        )));
+    }
     let env = service
-        .map(|s| crate::services::service_env(s, &version_dir, &state, &logs))
+        .map(|s| crate::services::service_env(s, &version_dir, &cwd, &logs))
         .unwrap_or_default();
+    Ok(Prepared {
+        module: m.id.clone(),
+        action: a.clone(),
+        program,
+        args,
+        env,
+        cwd,
+    })
+}
 
-    info!(module = %m.id, action = %a.id, "running action");
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| InstallError::Failed(format!("action task failed: {e}")))?
+}
+
+/// Run an action and wait for it (bounded by its timeout).
+pub async fn run(paths: &Paths, sup: &Supervisor, p: RunActionParams) -> Result<ActionResult> {
+    let found = {
+        let paths = paths.clone();
+        blocking(move || find(&paths, &p)).await?
+    };
+    let (m, a, inputs) = found;
+    let running = match a.service_of(&m) {
+        Some(s) => sup.active_spec(&s.name).await,
+        None => None,
+    };
+    if a.requires_running && running.is_none() {
+        return Err(InstallError::Invalid(format!(
+            "action `{}` needs {} running; start it first",
+            a.id,
+            a.service_of(&m).map_or("its service", |s| s.name.as_str())
+        )));
+    }
+    let job = {
+        let paths = paths.clone();
+        blocking(move || prepare(&paths, &m, &a, &inputs, running)).await?
+    };
+    execute(job).await
+}
+
+async fn execute(job: Prepared) -> Result<ActionResult> {
+    let a = &job.action;
+    info!(module = %job.module, action = %a.id, "running action");
     let started = Instant::now();
-    let mut cmd = tokio::process::Command::new(&program);
-    cmd.args(&args)
-        .envs(env.iter().map(|(k, v)| (k, v)))
-        .current_dir(&state)
+    let mut cmd = tokio::process::Command::new(&job.program);
+    cmd.args(&job.args)
+        .envs(job.env.iter().map(|(k, v)| (k, v)))
+        .current_dir(&job.cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     prepare_service(&mut cmd);
     let mut child = cmd
         .spawn()
-        .map_err(|e| InstallError::Failed(format!("starting {}: {e}", program.display())))?;
+        .map_err(|e| InstallError::Failed(format!("starting {}: {e}", job.program.display())))?;
     // The whole tree, so a script's own children end on timeout too.
     let group = Group::adopt(&child, false)
-        .map_err(|e| InstallError::Failed(format!("starting {}: {e}", program.display())))?;
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let work = async {
-        let (out, err, status) = tokio::join!(tail(stdout), tail(stderr), child.wait());
-        (out, err, status)
-    };
-    let (out, err, status) = match tokio::time::timeout(a.timeout(), work).await {
-        Ok(v) => v,
+        .map_err(|e| InstallError::Failed(format!("starting {}: {e}", job.program.display())))?;
+    let out = Tail::default();
+    let err = Tail::default();
+    let readers = [
+        child
+            .stdout
+            .take()
+            .map(|r| tokio::spawn(out.clone().fill(r))),
+        child
+            .stderr
+            .take()
+            .map(|r| tokio::spawn(err.clone().fill(r))),
+    ];
+    let status = match tokio::time::timeout(a.timeout(), child.wait()).await {
+        Ok(status) => {
+            status.map_err(|e| InstallError::Failed(format!("waiting for {}: {e}", a.id)))?
+        }
         Err(_) => {
             group.kill();
+            for r in readers.into_iter().flatten() {
+                r.abort();
+            }
             return Err(InstallError::Failed(format!(
                 "action `{}` did not finish within {} s and was stopped",
                 a.id,
@@ -244,15 +344,24 @@ pub async fn run(paths: &Paths, sup: &Supervisor, p: RunActionParams) -> Result<
             )));
         }
     };
-    let status = status.map_err(|e| InstallError::Failed(format!("waiting for {}: {e}", a.id)))?;
-    let (mut output, mut truncated) = (out.0, out.1 || err.1);
-    output.extend_from_slice(&err.0);
+    // A program it left running in the background may hold the pipes open:
+    // take what came within a moment and stop reading.
+    for r in readers.into_iter().flatten() {
+        let abort = r.abort_handle();
+        if tokio::time::timeout(PIPE_GRACE, r).await.is_err() {
+            abort.abort();
+        }
+    }
+    let (mut output, cut_out) = out.take();
+    let (err_bytes, cut_err) = err.take();
+    output.extend_from_slice(&err_bytes);
+    let mut truncated = cut_out || cut_err;
     if output.len() > MAX_OUTPUT {
         output.drain(..output.len() - MAX_OUTPUT);
         truncated = true;
     }
     Ok(ActionResult {
-        module: m.id.clone(),
+        module: job.module.clone(),
         action: a.id.clone(),
         ok: status.success(),
         exit_code: status.code(),
@@ -262,27 +371,40 @@ pub async fn run(paths: &Paths, sup: &Supervisor, p: RunActionParams) -> Result<
     })
 }
 
-/// Read a stream to its end, keeping the last [`MAX_OUTPUT`] bytes.
-async fn tail<R: tokio::io::AsyncRead + Unpin>(r: Option<R>) -> (Vec<u8>, bool) {
-    let Some(mut r) = r else {
-        return (Vec::new(), false);
-    };
-    let mut kept = Vec::new();
-    let mut cut = false;
-    let mut buf = [0u8; 8192];
-    loop {
-        match r.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                kept.extend_from_slice(&buf[..n]);
-                if kept.len() > MAX_OUTPUT {
-                    kept.drain(..kept.len() - MAX_OUTPUT);
-                    cut = true;
-                }
+/// How long to keep reading output after the program exited.
+const PIPE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The last [`MAX_OUTPUT`] bytes of a stream, shared with its reader task.
+#[derive(Clone, Default)]
+struct Tail(Arc<Mutex<(Vec<u8>, bool)>>);
+
+impl Tail {
+    async fn fill<R: tokio::io::AsyncRead + Unpin>(self, mut r: R) {
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = r.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            let mut kept = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            kept.0.extend_from_slice(&buf[..n]);
+            if kept.0.len() > MAX_OUTPUT {
+                let extra = kept.0.len() - MAX_OUTPUT;
+                kept.0.drain(..extra);
+                kept.1 = true;
             }
         }
     }
-    (kept, cut)
+
+    fn take(&self) -> (Vec<u8>, bool) {
+        let mut kept = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *kept)
+    }
 }
 
 #[cfg(test)]

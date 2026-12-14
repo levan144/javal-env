@@ -1237,6 +1237,12 @@ fn permissions_text(m: &javal_env_core::rpc::PluginPermissions) -> String {
             "  runs {steps} setup step(s) before its first start"
         ));
     }
+    if !m.actions.is_empty() {
+        out.push(format!(
+            "  offers actions you run yourself: {}",
+            m.actions.join(", ")
+        ));
+    }
     if out.is_empty() {
         out.push("  no services, commands or ports".to_owned());
     }

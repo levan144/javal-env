@@ -379,6 +379,22 @@ impl JavalEnvMcp {
         F: FnOnce(DaemonClient) -> Fut + Send + 'static,
         Fut: Future<Output = Result<(Value, Vec<String>), IpcError>> + Send + 'static,
     {
+        self.run_hiding(tool, args, Vec::new(), job).await
+    }
+
+    /// [`Self::run`], also masking `hide` (secret setting values or secret
+    /// inputs) in the audit log, errors and the reply.
+    async fn run_hiding<F, Fut>(
+        &self,
+        tool: &str,
+        args: Value,
+        hide: Vec<String>,
+        job: F,
+    ) -> Result<CallToolResult, McpError>
+    where
+        F: FnOnce(DaemonClient) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(Value, Vec<String>), IpcError>> + Send + 'static,
+    {
         let started = Instant::now();
         let changes = needs(tool) > Level::Read;
         // Secrets are fetched first, so a failed job is still redacted;
@@ -390,6 +406,7 @@ impl JavalEnvMcp {
             }
             Err(e) => (Err(e), Vec::new()),
         };
+        secrets.extend(hide.into_iter().filter(|h| !h.is_empty()));
         let arg_secrets = redact::secrets_in(&args);
         let logged_args = Redactor::new(secrets.clone()).json(&args);
         let audit = self.audit.clone();
@@ -509,6 +526,47 @@ impl JavalEnvMcp {
 }
 
 const HIDDEN: &str = "[redacted]";
+
+/// Values the agent gave for an action's `secret` inputs.
+fn secret_inputs(
+    info: Option<&Value>,
+    given: &std::collections::BTreeMap<String, Value>,
+) -> Vec<String> {
+    info.and_then(|i| i["inputs"].as_array())
+        .into_iter()
+        .flatten()
+        .filter(|i| i["kind"] == "secret")
+        .filter_map(|i| given.get(i["key"].as_str()?)?.as_str().map(str::to_owned))
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
+/// Values of `secret` settings (and secret list fields) in a settings reply.
+fn secret_setting_values(settings: &Value) -> Vec<String> {
+    let (top, lists) = secret_shape(settings);
+    let mut out = Vec::new();
+    for s in settings["settings"].as_array().into_iter().flatten() {
+        let Some(key) = s["key"].as_str() else {
+            continue;
+        };
+        if top.iter().any(|t| t == key)
+            && let Some(v) = s["value"].as_str()
+        {
+            out.push(v.to_owned());
+        }
+        if let Some((_, fields, _)) = lists.iter().find(|(k, _, _)| k == key) {
+            for item in s["value"].as_array().into_iter().flatten() {
+                for f in fields {
+                    if let Some(v) = item[f].as_str() {
+                        out.push(v.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    out.retain(|v| !v.is_empty());
+    out
+}
 
 /// Secret settings and list fields in a settings reply: top-level secret
 /// keys, and per list key its secret fields and unique field.
@@ -823,15 +881,20 @@ impl JavalEnvMcp {
             None => Vec::new(),
         };
         let params = json!({ "module": a.module, "values": values });
-        let logged = redact::Redactor::new(secrets).json(&params);
         let reveal = self.opts.level >= Level::Full;
-        self.run("set_module_settings", logged, move |mut c| async move {
-            let mut v = c.call(method::MODULES_SET_SETTINGS, params).await?;
-            if !reveal {
-                mask_secret_settings(&mut v);
-            }
-            Ok((v, Vec::new()))
-        })
+        let args = params.clone();
+        self.run_hiding(
+            "set_module_settings",
+            args,
+            secrets,
+            move |mut c| async move {
+                let mut v = c.call(method::MODULES_SET_SETTINGS, params).await?;
+                if !reveal {
+                    mask_secret_settings(&mut v);
+                }
+                Ok((v, Vec::new()))
+            },
+        )
         .await
     }
 
@@ -895,28 +958,25 @@ impl JavalEnvMcp {
                 None,
             ));
         }
-        let secrets: Vec<String> = info
-            .as_ref()
-            .and_then(|i| i["inputs"].as_array().cloned())
-            .into_iter()
-            .flatten()
-            .filter(|i| i["kind"] == "secret")
-            .filter_map(|i| {
-                a.inputs
-                    .get(i["key"].as_str()?)?
-                    .as_str()
-                    .map(str::to_owned)
-            })
-            .filter(|v| !v.is_empty())
-            .collect();
+        let mut hide = secret_inputs(info.as_ref(), &a.inputs);
+        // Below full access, secret settings stay hidden even when an
+        // action prints them.
+        if !full
+            && let Ok(mut c) = self.connect().await
+            && let Ok(v) = c
+                .call(method::MODULES_SETTINGS, json!({ "module": a.module }))
+                .await
+        {
+            hide.extend(secret_setting_values(&v));
+        }
         let params = json!({
             "module": a.module,
             "action": a.action,
             "inputs": a.inputs,
             "confirmed": asks && full,
         });
-        let logged = redact::Redactor::new(secrets).json(&params);
-        self.run("run_module_action", logged, move |mut c| async move {
+        let args = params.clone();
+        self.run_hiding("run_module_action", args, hide, move |mut c| async move {
             Ok((
                 c.call(method::MODULES_RUN_ACTION, params).await?,
                 Vec::new(),
@@ -1604,5 +1664,23 @@ mod tests {
             json!([{"name": "zed", "password": "[redacted]"}]),
         )]);
         assert!(restore_masked_secrets(&mut unknown, &current).is_err());
+    }
+
+    #[test]
+    fn secret_values_and_inputs_are_found() {
+        let settings = json!({"settings": [
+            {"key": "token", "kind": "secret", "value": "tok"},
+            {"key": "name", "kind": "string", "value": "bob"},
+            {"key": "users", "kind": "list", "value": [{"name": "a", "pw": "p1"}, {"name": "b", "pw": ""}],
+             "fields": [{"key": "name", "kind": "string"}, {"key": "pw", "kind": "secret"}]}
+        ]});
+        assert_eq!(secret_setting_values(&settings), ["tok", "p1"]);
+        let info = json!({"inputs": [{"key": "pass", "kind": "secret"}, {"key": "user", "kind": "string"}]});
+        let given = std::collections::BTreeMap::from([
+            ("pass".to_owned(), json!("s3")),
+            ("user".to_owned(), json!("ann")),
+        ]);
+        assert_eq!(secret_inputs(Some(&info), &given), ["s3"]);
+        assert!(secret_inputs(None, &given).is_empty());
     }
 }

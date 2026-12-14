@@ -225,14 +225,22 @@ Plugin fields on top of the module format:
   `confirmed`), `service` (default: the module's first service), `requires_running`,
   `timeout_secs` (default 60, at most 600). Arguments may use `{version}`, `{state}`,
   `{logs}`, `{settings.<key>}` (filled at load) and `{input.<key>}` (filled once at run
-  time, never expanded again; no shell). An action runs in the service's state folder
-  with its `[services.env]`, from the running service's version or else the newest
-  installed, in a process tree that is killed on timeout. Output (stdout then stderr) is
-  kept to the last 64 KiB; a non-zero exit is a result (`ok: false`), not an RPC error.
+  time, never expanded again; no shell; for script launchers input values are refused if
+  they hold characters a `.cmd` cannot take safely). Plugin actions may not listen on
+  every interface: argument, input defaults and choices are checked at install, the
+  filled arguments again before each run. An action runs in the service's state folder
+  with its `[services.env]` and the version the service runs or would run (a database's
+  data folder can pin a major); an action of a module without services runs in
+  `<data>/modules/<module id>` (deleted when the plugin is removed with its data) with
+  the newest installed version. It runs as a process tree that is killed on timeout;
+  output is read for at most 2 s after the program exits, so a background child holding
+  the pipes cannot hang it. Output (stdout then stderr) is kept to the last 64 KiB; a
+  non-zero exit is a result (`ok: false`), not an RPC error.
   RPC: `modules.actions`, `modules.run_action {module, action, inputs, confirmed}`. CLI:
   `jve action <module>` lists, `jve action <module> <id> key=value [--yes]` runs. MCP:
   `list_module_actions` (read), `run_module_action` (change; actions with `confirm` need
-  `full`; secret inputs are masked in the audit log). The app shows an Actions panel with
+  `full`; secret inputs, and below `full` secret setting values, are masked in the output
+  and the audit log). The app shows an Actions panel with
   an input form, an inline confirmation and the output. Install permissions list action
   ids, so a registry entry must declare them too.
 

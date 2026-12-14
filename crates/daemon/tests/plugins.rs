@@ -44,6 +44,19 @@ fn main() {
         eprintln!("something broke");
         std::process::exit(3);
     }
+    if args.iter().any(|a| a == "--orphan") {
+        // Leave a child behind that still holds our stdout and stderr.
+        std::process::Command::new(std::env::current_exe().expect("own path"))
+            .arg("--nap")
+            .spawn()
+            .expect("start child");
+        println!("left");
+        std::process::exit(0);
+    }
+    if args.iter().any(|a| a == "--nap") {
+        std::thread::sleep(Duration::from_secs(8));
+        std::process::exit(0);
+    }
     if args.iter().any(|a| a == "--hang") {
         std::thread::sleep(Duration::from_secs(30));
         std::process::exit(0);
@@ -978,6 +991,11 @@ id = "slow"
 binary = "actsvc"
 args = ["--hang"]
 timeout_secs = 1
+
+[[actions]]
+id = "orphan"
+binary = "actsvc"
+args = ["--orphan"]
 "#
     );
     std::fs::create_dir_all(&src).expect("mkdir");
@@ -991,7 +1009,7 @@ timeout_secs = 1
     .await);
     assert_eq!(
         p.permissions.actions,
-        ["echo", "wipe", "ping", "broken", "slow"]
+        ["echo", "wipe", "ping", "broken", "slow", "orphan"]
     );
     let dir = paths.versions_dir().join("actsvc").join("1.0.0");
     std::fs::create_dir_all(&dir).expect("mkdir");
@@ -1083,6 +1101,16 @@ timeout_secs = 1
             .as_ref()
             .is_some_and(|e| e.message.contains("did not finish")),
         "{r:?}"
+    );
+    // A child left running with the pipes open does not hold the action up.
+    let started = std::time::Instant::now();
+    let r: ActionResult = ok(run("orphan", json!({}), false).await);
+    assert!(r.ok, "{r:?}");
+    assert!(r.output.contains("left"), "{}", r.output);
+    assert!(
+        started.elapsed() < Duration::from_secs(6),
+        "{:?}",
+        started.elapsed()
     );
     let r = run("nope", json!({}), false).await;
     assert!(r.error.is_some());
