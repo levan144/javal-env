@@ -63,7 +63,7 @@ fn catalog(paths: &Paths) -> Result<Catalog> {
     crate::modules::catalog(paths)
 }
 
-fn enabled(paths: &Paths) -> Result<Vec<String>> {
+pub(crate) fn enabled(paths: &Paths) -> Result<Vec<String>> {
     Config::load(&paths.config_file())
         .map(|c| c.enabled_modules())
         .map_err(|e| InstallError::Invalid(e.to_string()))
@@ -107,7 +107,7 @@ pub fn log_path(paths: &Paths, service: &str) -> PathBuf {
     paths.logs_dir().join(format!("{service}.log"))
 }
 
-fn highest_version(paths: &Paths, tool: &str) -> Result<Option<String>> {
+pub(crate) fn highest_version(paths: &Paths, tool: &str) -> Result<Option<String>> {
     let versions = installed_versions(&paths.versions_dir(), tool)
         .map_err(|e| InstallError::Failed(format!("reading versions of {tool}: {e}")))?;
     Ok(versions
@@ -481,7 +481,7 @@ fn launcher_noun(l: Launcher) -> &'static str {
 }
 
 /// The manifest's `env`, with path placeholders filled in.
-fn service_env(
+pub(crate) fn service_env(
     t: &ServiceTemplate,
     version_dir: &Path,
     state: &Path,
@@ -495,7 +495,7 @@ fn service_env(
 
 /// Refuse arguments that a script launcher cannot pass on safely once paths
 /// are filled in (a data folder under a user name with `&` in it, say).
-fn check_script_args(name: &str, launcher: Launcher, args: &[String]) -> Result<()> {
+pub(crate) fn check_script_args(name: &str, launcher: Launcher, args: &[String]) -> Result<()> {
     if launcher != Launcher::Script {
         return Ok(());
     }

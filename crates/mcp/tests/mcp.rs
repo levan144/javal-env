@@ -153,7 +153,8 @@ async fn levels_decide_which_tools_exist() {
     assert!(full.contains(&"set_database_password".to_string()));
     assert!(full.contains(&"uninstall_hosts_helper".to_string()));
     assert!(full.contains(&"install_plugin".to_string()));
-    assert_eq!(full.len(), 37, "{full:?}");
+    assert!(full.contains(&"run_module_action".to_string()));
+    assert_eq!(full.len(), 39, "{full:?}");
 
     // A hidden tool cannot be called by name either.
     let c = client(&s, Level::Read).await;

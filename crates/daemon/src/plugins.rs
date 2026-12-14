@@ -411,7 +411,7 @@ fn to_json(v: &SettingValue) -> Value {
     javal_env_core::template::to_json(v)
 }
 
-fn from_json(key: &str, v: &Value) -> Result<SettingValue> {
+pub(crate) fn from_json(key: &str, v: &Value) -> Result<SettingValue> {
     match v {
         Value::Bool(b) => Ok(SettingValue::Bool(*b)),
         Value::Number(n) => n.as_i64().map(SettingValue::Int).ok_or_else(|| {

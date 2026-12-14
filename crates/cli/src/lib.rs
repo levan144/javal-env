@@ -17,14 +17,14 @@ use javal_env_core::paths::Paths;
 use javal_env_core::registry::{SignatureFile, key_id, sign};
 use javal_env_core::resolve::resolve_binary;
 use javal_env_core::rpc::{
-    AvailableResult, DbCreateParams, DbCredentials, DbPasswordParams, Event, HostsStatus,
-    InstallParams, InstallResult, InstalledResult, LogsParams, LogsResult, ModuleInfo,
-    ModuleParams, ModuleSettings, ModuleSettingsPatch, ModulesResult, PluginIdParams, PluginInfo,
-    PluginInstallLocalParams, PluginInstallParams, PluginRemoveParams, PluginSourceAddParams,
-    PluginSourceRemoveParams, PluginSourcesResult, PluginsAvailableResult, PluginsResult,
-    RemoveParams, ServiceInfo, ServiceParams, ServicesResult, Settings, SettingsPatch,
-    SiteAddParams, SiteInfo, SiteParams, SiteRemoved, SitesResult, StatusResult, TlsStatus,
-    ToolFilter, TopicsParams, method, topic,
+    ActionResult, AvailableResult, DbCreateParams, DbCredentials, DbPasswordParams, Event,
+    HostsStatus, InstallParams, InstallResult, InstalledResult, LogsParams, LogsResult,
+    ModuleActions, ModuleInfo, ModuleParams, ModuleSettings, ModuleSettingsPatch, ModulesResult,
+    PluginIdParams, PluginInfo, PluginInstallLocalParams, PluginInstallParams, PluginRemoveParams,
+    PluginSourceAddParams, PluginSourceRemoveParams, PluginSourcesResult, PluginsAvailableResult,
+    PluginsResult, RemoveParams, RunActionParams, ServiceInfo, ServiceParams, ServicesResult,
+    Settings, SettingsPatch, SiteAddParams, SiteInfo, SiteParams, SiteRemoved, SitesResult,
+    StatusResult, TlsStatus, ToolFilter, TopicsParams, method, topic,
 };
 use serde_json::Value;
 
@@ -167,6 +167,20 @@ enum Cmd {
     Plugin {
         #[command(subcommand)]
         action: PluginCmd,
+    },
+    /// Run a module's action: `jve action <module> <action> key=value`.
+    /// Without an action, list them.
+    Action {
+        /// Module or plugin id.
+        module: String,
+        /// Action id; leave out to list the module's actions.
+        action: Option<String>,
+        /// Inputs as `key=value` pairs.
+        #[arg(value_parser = parse_key_value)]
+        inputs: Vec<(String, String)>,
+        /// Answer yes to the action's confirmation question.
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
 }
 
@@ -858,6 +872,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Plugin { action } => plugin_cmd(action, &endpoint, cli.json).await,
+        Cmd::Action {
+            module,
+            action,
+            inputs,
+            yes,
+        } => action_cmd(&endpoint, cli.json, module, action, inputs, yes).await,
         Cmd::Settings {
             keep_databases_running,
         } => {
@@ -1221,6 +1241,90 @@ fn permissions_text(m: &javal_env_core::rpc::PluginPermissions) -> String {
         out.push("  no services, commands or ports".to_owned());
     }
     out.join("\n")
+}
+
+async fn action_cmd(
+    endpoint: &Endpoint,
+    json: bool,
+    module: String,
+    action: Option<String>,
+    inputs: Vec<(String, String)>,
+    yes: bool,
+) -> anyhow::Result<ExitCode> {
+    let mut c = client(endpoint).await?;
+    let Some(action) = action else {
+        let list: ModuleActions = c
+            .call_as(
+                method::MODULES_ACTIONS,
+                serde_json::to_value(ModuleParams { module })?,
+            )
+            .await?;
+        if json {
+            println!("{}", serde_json::to_string(&list)?);
+        } else if list.actions.is_empty() {
+            println!("{} has no actions", list.module);
+        } else {
+            for a in &list.actions {
+                let ins: Vec<String> = a
+                    .inputs
+                    .iter()
+                    .map(|i| format!("{}=<{}>", i.key, i.kind))
+                    .collect();
+                println!(
+                    "{:<16} {}{}{}",
+                    a.id,
+                    a.label,
+                    if ins.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  [{}]", ins.join(" "))
+                    },
+                    if a.confirm.is_some() {
+                        "  (asks first)"
+                    } else {
+                        ""
+                    }
+                );
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    };
+    let params = RunActionParams {
+        module,
+        action,
+        inputs: inputs
+            .into_iter()
+            .map(|(k, v)| (k, Value::String(v)))
+            .collect(),
+        confirmed: yes,
+    };
+    let r: ActionResult = c
+        .call_as(method::MODULES_RUN_ACTION, serde_json::to_value(params)?)
+        .await?;
+    if json {
+        println!("{}", serde_json::to_string(&r)?);
+    } else {
+        print!("{}", r.output);
+        if !r.output.is_empty() && !r.output.ends_with('\n') {
+            println!();
+        }
+        if r.truncated {
+            eprintln!("(output cut to the last 64 KiB)");
+        }
+        if !r.ok {
+            eprintln!(
+                "{} failed{}",
+                r.action,
+                r.exit_code
+                    .map_or(String::new(), |c| format!(" with exit code {c}"))
+            );
+        }
+    }
+    Ok(if r.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 /// A `key=value` argument as JSON: a list setting is written as a JSON

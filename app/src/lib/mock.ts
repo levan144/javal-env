@@ -4,6 +4,7 @@
 import type { Connection, LogBatch, Transport } from "./daemon";
 import { DaemonError } from "./daemon";
 import type {
+  ActionInfo,
   AvailablePlugin,
   DaemonEvent,
   DbCredentials,
@@ -174,9 +175,33 @@ export function mockTransport(): Transport {
       source: "official",
       enabled: true,
       error: null,
-      permissions: perms([1025, 8025], "mailpit"),
+      permissions: { ...perms([1025, 8025], "mailpit"), actions: ["clear", "send-test"] },
     },
   ];
+  const pluginActions: Record<string, ActionInfo[]> = {
+    "ge.javal.env.mailpit": [
+      {
+        id: "send-test",
+        label: "Send a test mail",
+        description: "Sends one message to the SMTP port.",
+        inputs: [
+          { key: "to", kind: "string", label: "To", description: "", default: "dev@example.test", value: null as unknown as string, min: null, max: null, choices: [], required: true },
+        ],
+        confirm: null,
+        service: "mailpit",
+        requires_running: true,
+      },
+      {
+        id: "clear",
+        label: "Delete all messages",
+        description: "",
+        inputs: [],
+        confirm: "Delete every caught message?",
+        service: "mailpit",
+        requires_running: true,
+      },
+    ],
+  };
   const pluginSources: PluginSourceInfo[] = [
     { name: "official", url: "https://registry.env.javal.ge/", key: "", official: true },
   ];
@@ -437,6 +462,14 @@ export function mockTransport(): Transport {
       if (i < 0) throw new DaemonError({ code: -32002, message: `no user-added plugin source \`${p.source}\`` });
       pluginSources.splice(i, 1);
       return { sources: structuredClone(pluginSources) };
+    },
+    "modules.actions": (p) => ({ module: p.module, actions: structuredClone(pluginActions[p.module] ?? []) }),
+    "modules.run_action": (p) => {
+      const a = (pluginActions[p.module] ?? []).find((x) => x.id === p.action);
+      if (!a) throw new DaemonError({ code: -32002, message: `no action \`${p.action}\`` });
+      if (a.confirm && !p.confirmed) throw new DaemonError({ code: -32602, message: "asks for confirmation" });
+      const output = a.id === "send-test" ? `sent to ${p.inputs.to ?? "dev@example.test"}\n` : "deleted 12 messages\n";
+      return { module: p.module, action: a.id, ok: true, exit_code: 0, output, truncated: false, millis: 240 };
     },
     "modules.settings": (p) => ({ module: p.module, settings: structuredClone(pluginSettings[p.module] ?? []), restarted: [] }),
     "modules.set_settings": (p) => {

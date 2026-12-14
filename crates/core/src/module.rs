@@ -194,11 +194,92 @@ pub struct Manifest {
     /// Typed values the user can change; `{settings.<key>}` in services.
     #[serde(default)]
     pub settings: BTreeMap<String, SettingDef>,
+    /// Commands the user can run from the app, CLI or MCP
+    /// (`[[actions]]`), such as flushing a cache.
+    #[serde(default)]
+    pub actions: Vec<ActionDef>,
     #[serde(skip)]
     pub origin: Origin,
     /// Setting values in effect (defaults plus the user's choices).
     #[serde(skip)]
     pub values: BTreeMap<String, SettingValue>,
+}
+
+/// Most actions one module may declare.
+pub const MAX_ACTIONS: usize = 32;
+/// How long an action may run unless it says otherwise, and at most.
+pub const ACTION_TIMEOUT_SECS: u64 = 60;
+pub const MAX_ACTION_TIMEOUT_SECS: u64 = 600;
+
+/// A command a module offers the user (`[[actions]]`): a program from the
+/// module's tool run with fixed arguments, some filled from typed inputs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionDef {
+    /// Short name, such as `flush` (letters, digits, `-`, `_`).
+    pub id: String,
+    #[serde(default)]
+    pub label: Option<LocalText>,
+    #[serde(default)]
+    pub description: Option<LocalText>,
+    /// Program from the module's tool version, like a service's.
+    pub binary: String,
+    #[serde(default)]
+    pub launcher: Launcher,
+    /// May use `{version}`, `{state}`, `{logs}`, `{settings.<key>}` and
+    /// `{input.<key>}`.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Values asked for when it runs, in this order; the same types as
+    /// settings, except `list`.
+    #[serde(default)]
+    pub inputs: indexmap::IndexMap<String, SettingDef>,
+    /// The question to ask before running (for actions that delete or
+    /// overwrite something). Clients must confirm; AI clients need full
+    /// access.
+    #[serde(default)]
+    pub confirm: Option<LocalText>,
+    /// Service whose state folder, environment and running version the
+    /// action uses; the module's first service when not given.
+    #[serde(default)]
+    pub service: Option<String>,
+    /// Refuse to run while that service is stopped (a client talking to
+    /// it, such as `redis-cli`).
+    #[serde(default)]
+    pub requires_running: bool,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+impl ActionDef {
+    /// The service the action belongs to, if the module has any.
+    pub fn service_of<'a>(&'a self, m: &'a Manifest) -> Option<&'a ServiceTemplate> {
+        match &self.service {
+            Some(name) => m.services.iter().find(|s| &s.name == name),
+            None => m.services.first(),
+        }
+    }
+
+    pub fn timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.timeout_secs.unwrap_or(ACTION_TIMEOUT_SECS))
+    }
+}
+
+/// Every `{input.<key>}` in `arg`, in order.
+pub fn input_tags(arg: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = arg;
+    while let Some(start) = rest.find("{input.") {
+        let after = &rest[start + "{input.".len()..];
+        match after.find('}') {
+            Some(end) => {
+                out.push(&after[..end]);
+                rest = &after[end + 1..];
+            }
+            None => break,
+        }
+    }
+    out
 }
 
 /// A process the daemon can run for a module.
@@ -396,6 +477,71 @@ pub fn binds_everywhere(arg: &str) -> bool {
         })
 }
 
+fn check_actions(m: &Manifest) -> Result<(), String> {
+    if m.actions.len() > MAX_ACTIONS {
+        return Err(format!("at most {MAX_ACTIONS} actions"));
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for a in &m.actions {
+        let id = &a.id;
+        if !is_valid_name(id) || id.contains('.') || id.len() > 32 {
+            return Err(format!("action id `{id}` must be letters, digits, - and _"));
+        }
+        if !ids.insert(id) {
+            return Err(format!("action `{id}` is listed twice"));
+        }
+        if !is_valid_name(&a.binary) || a.binary.contains('.') {
+            return Err(format!(
+                "action `{id}`: binary must be a plain program name"
+            ));
+        }
+        if a.timeout_secs
+            .is_some_and(|t| t == 0 || t > MAX_ACTION_TIMEOUT_SECS)
+        {
+            return Err(format!(
+                "action `{id}`: timeout_secs must be 1 to {MAX_ACTION_TIMEOUT_SECS}"
+            ));
+        }
+        if let Some(name) = &a.service
+            && !m.services.iter().any(|s| &s.name == name)
+        {
+            return Err(format!("action `{id}`: {} has no service `{name}`", m.name));
+        }
+        let uses_state = a.args.iter().any(|x| x.contains("{state}"));
+        if (a.requires_running || uses_state) && a.service_of(m).is_none() {
+            return Err(format!(
+                "action `{id}` needs a service (for `requires_running` or `{{state}}`), \
+                 and {} has none",
+                m.name
+            ));
+        }
+        plugin::check_input_defs(&a.inputs).map_err(|e| format!("action `{id}`: {e}"))?;
+        for arg in &a.args {
+            for k in input_tags(arg) {
+                if !a.inputs.contains_key(k) {
+                    return Err(format!("action `{id}`: `{{input.{k}}}` names no input"));
+                }
+            }
+            let rest: String = a
+                .inputs
+                .keys()
+                .fold(arg.clone(), |t, k| t.replace(&format!("{{input.{k}}}"), ""));
+            if !check_placeholders(&rest) {
+                return Err(format!(
+                    "action `{id}`: argument `{arg}` has an unknown placeholder"
+                ));
+            }
+            if a.launcher == Launcher::Script && !is_script_safe_arg(arg) {
+                return Err(format!(
+                    "action `{id}` argument `{arg}` has a character scripts cannot be given \
+                     safely (% ! \" ^ & | < > ( ) or control characters)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_placeholders(arg: &str) -> bool {
     let mut rest = arg;
     while let Some(start) = rest.find('{') {
@@ -444,6 +590,9 @@ impl Manifest {
             .unwrap_or_default();
         if let Some(services) = table.get_mut("services") {
             plugin::fill_settings(services, &values).map_err(bad)?;
+        }
+        if let Some(actions) = table.get_mut("actions") {
+            plugin::fill_settings(actions, &values).map_err(bad)?;
         }
         let mut m: Manifest = toml::Value::Table(table)
             .try_into()
@@ -664,6 +813,7 @@ impl Manifest {
                 }
             }
         }
+        check_actions(&m).map_err(bad)?;
         if let Origin::Plugin { .. } = m.origin {
             plugin::check_plugin_rules(&m).map_err(bad)?;
         }
@@ -1048,6 +1198,84 @@ port_ranges = [["{settings.low}", "{settings.high}"]]
         ] {
             assert!(!is_script_safe_arg(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn actions_are_checked() {
+        let text = r#"id = "com.example.kv"
+name = "KV"
+tool = "kv"
+category = "cache"
+[settings.port]
+type = "port"
+default = 6400
+[[services]]
+name = "kv"
+binary = "kv-server"
+ports = ["{settings.port}"]
+[[actions]]
+id = "flush"
+binary = "kv-cli"
+args = ["-p", "{settings.port}", "flush", "{input.db}"]
+confirm = "Delete every key?"
+requires_running = true
+[actions.inputs.db]
+type = "int"
+default = 0
+min = 0
+max = 15
+[[actions]]
+id = "info"
+binary = "kv-cli"
+args = ["--dir", "{state}", "info"]
+"#;
+        let m = Manifest::parse("kv.toml", text).expect("valid");
+        assert_eq!(m.actions.len(), 2);
+        assert_eq!(m.actions[0].args[1], "6400", "settings are filled in");
+        assert_eq!(
+            m.actions[0].service_of(&m).map(|s| s.name.as_str()),
+            Some("kv")
+        );
+        assert_eq!(input_tags("a{input.x}b{input.y}"), ["x", "y"]);
+        for bad in [
+            text.replace("id = \"info\"", "id = \"flush\""),
+            text.replace("id = \"info\"", "id = \"in fo\""),
+            text.replace(
+                "binary = \"kv-cli\"\nargs = [\"--dir\"",
+                "binary = \"../kv\"\nargs = [\"--dir\"",
+            ),
+            text.replace("{input.db}", "{input.nope}"),
+            text.replace("\"info\"]", "\"{home}\"]"),
+            text.replace(
+                "type = \"int\"\ndefault = 0",
+                "type = \"list\"\ndefault = []",
+            ),
+            text.replace("default = 0\nmin = 0", "default = 99\nmin = 0"),
+            text.replace(
+                "requires_running = true",
+                "requires_running = true\nservice = \"other\"",
+            ),
+            text.replace("requires_running = true", "timeout_secs = 0"),
+            text.replace(
+                "[[actions]]\nid = \"info\"",
+                "[[actions]]\nid = \"info\"\nlauncher = \"script\"",
+            )
+            .replace("\"info\"]", "\"a&b\"]"),
+        ] {
+            assert!(Manifest::parse("bad.toml", &bad).is_err(), "{bad}");
+        }
+        // Without a service, {state} and requires_running have nothing to use.
+        let lone = r#"id = "com.example.tool"
+name = "Tool"
+tool = "tool"
+category = "tool"
+[[actions]]
+id = "go"
+binary = "tool"
+args = ["{state}"]
+"#;
+        assert!(Manifest::parse("t.toml", lone).is_err());
+        assert!(Manifest::parse("t.toml", &lone.replace("{state}", "{version}")).is_ok());
     }
 
     #[test]

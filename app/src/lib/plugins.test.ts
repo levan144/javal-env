@@ -41,6 +41,7 @@ function setting(kind: string, extra: Partial<SettingInfo> = {}): SettingInfo {
 describe("plugins", () => {
   it("lists what a plugin will do", () => {
     expect(permissionLines(none)).toEqual(["No services, commands or ports"]);
+    expect(permissionLines({ ...none, actions: ["flush"] })).toEqual(["Offers action you run yourself: flush"]);
     expect(
       permissionLines({ ports: [1025, 8025], binaries: ["mailpit"], services: ["mailpit"], keeps_running: true, setup_steps: 1 }),
     ).toEqual([

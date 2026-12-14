@@ -323,6 +323,31 @@ impl SettingDef {
     }
 }
 
+/// Check input definitions (an action's): the same rules as settings, but
+/// a `required` text input may default to empty (the user must fill it).
+pub fn check_input_defs<'a>(
+    defs: impl IntoIterator<Item = (&'a String, &'a SettingDef)>,
+) -> Result<(), String> {
+    for (key, def) in defs {
+        if !is_valid_setting_key(key) {
+            return Err(format!("invalid input name `{key}`"));
+        }
+        if def.kind == SettingKind::List {
+            return Err(format!("input `{key}` cannot be a list"));
+        }
+        def.check_def(key)
+            .map_err(|e| e.replace("setting", "input"))?;
+        let loose = SettingDef {
+            required: false,
+            ..def.clone()
+        };
+        loose
+            .check(&def.default)
+            .map_err(|e| format!("input `{key}` default: {e}"))?;
+    }
+    Ok(())
+}
+
 /// Setting keys: lowercase letters, digits and `_`, starting with a letter.
 pub fn is_valid_setting_key(k: &str) -> bool {
     k.len() <= 32
@@ -544,6 +569,15 @@ pub fn check_plugin_rules(m: &Manifest) -> Result<(), String> {
             }
         }
     }
+    for a in &m.actions {
+        if let Some(arg) = a.args.iter().find(|x| binds_everywhere(x)) {
+            return Err(format!(
+                "action `{}`: `{arg}` would listen on every network interface; services must \
+                 use 127.0.0.1",
+                a.id
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -756,6 +790,7 @@ pub fn permissions(m: &Manifest) -> crate::rpc::PluginPermissions {
         services: m.services.iter().map(|s| s.name.clone()).collect(),
         keeps_running: m.services.iter().any(|s| s.outlive),
         setup_steps: m.services.iter().map(|s| s.init.len()).sum(),
+        actions: m.actions.iter().map(|a| a.id.clone()).collect(),
     }
 }
 

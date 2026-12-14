@@ -33,6 +33,21 @@ fn main() {
         std::fs::write(Path::new(dir).join("made-by-init"), mark).expect("write");
         std::process::exit(0);
     }
+    if let Some(i) = args.iter().position(|a| a == "--echo") {
+        let mark = std::env::var("FAKESVC_MARK").unwrap_or_default();
+        println!("{} mark={mark}", args[i + 1..].join("|"));
+        let cwd = std::env::current_dir().expect("cwd");
+        println!("cwd={}", cwd.display());
+        std::process::exit(0);
+    }
+    if args.iter().any(|a| a == "--fail") {
+        eprintln!("something broke");
+        std::process::exit(3);
+    }
+    if args.iter().any(|a| a == "--hang") {
+        std::thread::sleep(Duration::from_secs(30));
+        std::process::exit(0);
+    }
     if let Some(i) = args.iter().position(|a| a == "--listen") {
         let addr = args.get(i + 1).expect("address after --listen");
         if let Ok(out) = std::env::var("FAKESVC_OUT") {
@@ -50,7 +65,8 @@ fn main() {
     rt.block_on(unsafe_plugins_are_refused());
     rt.block_on(registry_plugins());
     rt.block_on(script_launcher_env_and_ranges());
-    println!("plugins: 4 tests passed");
+    rt.block_on(actions_run());
+    println!("plugins: 5 tests passed");
 }
 
 fn free_port() -> u16 {
@@ -885,6 +901,196 @@ creates = "{{state}}/data"
         &state,
         method::PLUGINS_REMOVE,
         json!({ "id": "dev.example.scriptsvc", "purge": true }),
+    )
+    .await;
+    assert!(r.error.is_none(), "{r:?}");
+}
+
+/// Actions: listed with their inputs, run with inputs filled in and the
+/// service's environment, confirmation enforced, failures and timeouts.
+async fn actions_run() {
+    use javal_env_core::rpc::{ActionResult, ModuleActions};
+    let tmp = tempfile::tempdir().expect("tmp");
+    let paths = Paths::under(tmp.path().join("home"));
+    let src = tmp.path().join("src");
+    let port = free_port();
+    let text = format!(
+        r#"api = 1
+id = "dev.example.actsvc"
+name = "Action service"
+version = "0.1.0"
+tool = "actsvc"
+category = "other"
+binaries = ["actsvc"]
+
+[description]
+en = "Has actions."
+
+[settings.greeting]
+type = "string"
+default = "hi"
+
+[[services]]
+name = "actsvc"
+binary = "actsvc"
+args = ["--listen", "127.0.0.1:{port}"]
+ports = [{port}]
+
+[services.env]
+FAKESVC_MARK = "svc-env"
+
+[[actions]]
+id = "echo"
+label = {{ en = "Echo" }}
+binary = "actsvc"
+args = ["--echo", "{{input.word}}", "{{settings.greeting}}", "n={{input.count}}"]
+
+[actions.inputs.word]
+type = "string"
+default = ""
+required = true
+
+[actions.inputs.count]
+type = "int"
+default = 1
+min = 1
+max = 5
+
+[[actions]]
+id = "wipe"
+binary = "actsvc"
+args = ["--echo", "wiped"]
+confirm = {{ en = "Wipe everything?" }}
+
+[[actions]]
+id = "ping"
+binary = "actsvc"
+args = ["--echo", "pong"]
+requires_running = true
+
+[[actions]]
+id = "broken"
+binary = "actsvc"
+args = ["--fail"]
+
+[[actions]]
+id = "slow"
+binary = "actsvc"
+args = ["--hang"]
+timeout_secs = 1
+"#
+    );
+    std::fs::create_dir_all(&src).expect("mkdir");
+    std::fs::write(src.join("plugin.toml"), text).expect("manifest");
+    let state = State::new("test".into(), paths.clone(), None);
+    let p: PluginInfo = ok(call(
+        &state,
+        method::PLUGINS_INSTALL_LOCAL,
+        json!({ "path": src.display().to_string() }),
+    )
+    .await);
+    assert_eq!(
+        p.permissions.actions,
+        ["echo", "wipe", "ping", "broken", "slow"]
+    );
+    let dir = paths.versions_dir().join("actsvc").join("1.0.0");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::copy(
+        std::env::current_exe().expect("test exe"),
+        dir.join(format!("actsvc{}", std::env::consts::EXE_SUFFIX)),
+    )
+    .expect("copy fake");
+
+    let list: ModuleActions = ok(call(
+        &state,
+        method::MODULES_ACTIONS,
+        json!({ "module": "dev.example.actsvc" }),
+    )
+    .await);
+    let echo = &list.actions[0];
+    assert_eq!(echo.label, "Echo");
+    assert_eq!(
+        echo.inputs
+            .iter()
+            .map(|i| i.key.as_str())
+            .collect::<Vec<_>>(),
+        ["word", "count"]
+    );
+    assert_eq!(list.actions[1].confirm.as_deref(), Some("Wipe everything?"));
+    assert_eq!(list.actions[0].service.as_deref(), Some("actsvc"));
+
+    let run = |action: &str, inputs: Value, confirmed: bool| {
+        call(
+            &state,
+            method::MODULES_RUN_ACTION,
+            json!({ "module": "dev.example.actsvc", "action": action, "inputs": inputs, "confirmed": confirmed }),
+        )
+    };
+    let r: ActionResult = ok(run("echo", json!({ "word": "a b;c", "count": "3" }), false).await);
+    assert!(r.ok, "{r:?}");
+    assert!(
+        r.output.contains("a b;c|hi|n=3 mark=svc-env"),
+        "{}",
+        r.output
+    );
+    let svc_state = paths.data_dir().join("services").join("actsvc");
+    let cwd = std::fs::canonicalize(&svc_state).expect("state");
+    assert!(
+        r.output.lines().any(|l| l
+            .strip_prefix("cwd=")
+            .is_some_and(|c| std::fs::canonicalize(c).ok() == Some(cwd.clone()))),
+        "{}",
+        r.output
+    );
+    for (inputs, why) in [
+        (json!({}), "required"),
+        (json!({ "word": "x", "count": 9 }), "outside"),
+        (json!({ "word": "x", "nope": 1 }), "no input"),
+    ] {
+        let r = run("echo", inputs, false).await;
+        let msg = r
+            .error
+            .as_ref()
+            .map(|e| e.message.clone())
+            .unwrap_or_default();
+        assert!(msg.contains(why), "{why}: {r:?}");
+    }
+    // Confirmation is enforced by the daemon, whatever the client.
+    let r = run("wipe", json!({}), false).await;
+    assert!(r.error.is_some(), "{r:?}");
+    let r: ActionResult = ok(run("wipe", json!({}), true).await);
+    assert!(r.output.contains("wiped"), "{}", r.output);
+    // Needs its service running.
+    let r = run("ping", json!({}), false).await;
+    assert!(
+        r.error
+            .as_ref()
+            .is_some_and(|e| e.message.contains("running")),
+        "{r:?}"
+    );
+    ok::<ServiceInfo>(call(&state, method::SERVICES_START, json!({"service": "actsvc"})).await);
+    wait_for_port(port).await;
+    let r: ActionResult = ok(run("ping", json!({}), false).await);
+    assert!(r.output.contains("pong"), "{}", r.output);
+    // A failing command is a result, not an error.
+    let r: ActionResult = ok(run("broken", json!({}), false).await);
+    assert!(!r.ok);
+    assert_eq!(r.exit_code, Some(3));
+    assert!(r.output.contains("something broke"), "{}", r.output);
+    let r = run("slow", json!({}), false).await;
+    assert!(
+        r.error
+            .as_ref()
+            .is_some_and(|e| e.message.contains("did not finish")),
+        "{r:?}"
+    );
+    let r = run("nope", json!({}), false).await;
+    assert!(r.error.is_some());
+
+    let r = call(
+        &state,
+        method::PLUGINS_REMOVE,
+        json!({ "id": "dev.example.actsvc", "purge": true }),
     )
     .await;
     assert!(r.error.is_none(), "{r:?}");

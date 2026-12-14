@@ -75,7 +75,7 @@ impl std::str::FromStr for Level {
 
 /// Level each tool needs. A tool missing here needs [`Level::Full`], so a
 /// new tool is never offered at a lower level by mistake.
-const NEEDS: [(&str, Level); 37] = [
+const NEEDS: [(&str, Level); 39] = [
     ("status", Level::Read),
     ("list_services", Level::Read),
     ("service_logs", Level::Read),
@@ -100,6 +100,8 @@ const NEEDS: [(&str, Level); 37] = [
     ("install_version", Level::Change),
     ("create_database", Level::Change),
     ("set_module_settings", Level::Change),
+    ("list_module_actions", Level::Read),
+    ("run_module_action", Level::Change),
     ("inspect_plugin_folder", Level::Change),
     ("set_database_password", Level::Full),
     ("remove_version", Level::Full),
@@ -233,6 +235,18 @@ pub struct ModuleSettingsArg {
     pub module: String,
     /// Setting key to new value, such as {"port": 2525}.
     pub values: std::collections::BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RunActionArg {
+    /// Module or plugin id.
+    pub module: String,
+    /// Action id, from list_module_actions.
+    pub action: String,
+    /// Input key to value, such as {"key": "user:1"}; missing inputs take
+    /// their defaults.
+    #[serde(default)]
+    pub inputs: std::collections::BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -817,6 +831,96 @@ impl JavalEnvMcp {
                 mask_secret_settings(&mut v);
             }
             Ok((v, Vec::new()))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Actions a module offers (such as flushing a cache), with the inputs each takes and whether it asks for confirmation.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn list_module_actions(
+        &self,
+        Parameters(a): Parameters<ModuleArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.simple(
+            "list_module_actions",
+            method::MODULES_ACTIONS,
+            json!({ "module": a.module }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Run one of a module's actions and return its output. Actions that ask for confirmation (they delete or overwrite something) need full access.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn run_module_action(
+        &self,
+        Parameters(a): Parameters<RunActionArg>,
+    ) -> Result<CallToolResult, McpError> {
+        let full = self.opts.level >= Level::Full;
+        // The action's definition: whether it asks first, and which inputs
+        // are secret (kept out of the audit log).
+        let info = match self.connect().await {
+            Ok(mut c) => c
+                .call(method::MODULES_ACTIONS, json!({ "module": a.module }))
+                .await
+                .ok()
+                .and_then(|v| {
+                    v["actions"]
+                        .as_array()?
+                        .iter()
+                        .find(|x| x["id"] == a.action.as_str())
+                        .cloned()
+                }),
+            Err(_) => None,
+        };
+        let asks = info.as_ref().is_some_and(|i| !i["confirm"].is_null());
+        if asks && !full {
+            return Err(McpError::invalid_params(
+                format!(
+                    "action `{}` asks for confirmation ({}); it needs full access, so ask the \
+                     user to run it in the app or with `jve action`",
+                    a.action,
+                    info.as_ref()
+                        .and_then(|i| i["confirm"].as_str())
+                        .unwrap_or_default()
+                ),
+                None,
+            ));
+        }
+        let secrets: Vec<String> = info
+            .as_ref()
+            .and_then(|i| i["inputs"].as_array().cloned())
+            .into_iter()
+            .flatten()
+            .filter(|i| i["kind"] == "secret")
+            .filter_map(|i| {
+                a.inputs
+                    .get(i["key"].as_str()?)?
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .filter(|v| !v.is_empty())
+            .collect();
+        let params = json!({
+            "module": a.module,
+            "action": a.action,
+            "inputs": a.inputs,
+            "confirmed": asks && full,
+        });
+        let logged = redact::Redactor::new(secrets).json(&params);
+        self.run("run_module_action", logged, move |mut c| async move {
+            Ok((
+                c.call(method::MODULES_RUN_ACTION, params).await?,
+                Vec::new(),
+            ))
         })
         .await
     }

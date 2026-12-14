@@ -145,6 +145,8 @@ export interface HostsStatus {
 
 /** What a plugin will do on this computer, shown before it is installed. */
 export interface PluginPermissions {
+  /** Commands the user can run on demand, by id. */
+  actions?: string[];
   ports: number[];
   binaries: string[];
   services: string[];
@@ -232,4 +234,31 @@ export interface ModuleSettings {
   settings: SettingInfo[];
   restarted: string[];
   problems?: string[];
+}
+
+/** One action of a module (`modules.actions`). */
+export interface ActionInfo {
+  id: string;
+  label: string;
+  description: string;
+  inputs: SettingInfo[];
+  /** Question to ask before running. */
+  confirm: string | null;
+  service: string | null;
+  requires_running: boolean;
+}
+
+export interface ModuleActions {
+  module: string;
+  actions: ActionInfo[];
+}
+
+export interface ActionResult {
+  module: string;
+  action: string;
+  ok: boolean;
+  exit_code: number | null;
+  output: string;
+  truncated: boolean;
+  millis: number;
 }
