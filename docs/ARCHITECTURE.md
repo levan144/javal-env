@@ -176,7 +176,27 @@ Plugin fields on top of the module format:
 - `[[services.init]]` `binary`, `args`, `creates` (`{state}/...`) and `timeout_secs`
   (default 120, at most 600): run in order before a start while `creates` is missing;
   output in `<state>/logs/init.log`; an empty file is written at `creates` if the step
-  made nothing there.
+  made nothing there. A step may set its own `launcher`.
+- `launcher = "exe"` (default) or `"script"`. A script is found as `<binary>.cmd` then
+  `<binary>.bat` on Windows (such as `elasticsearch.bat`), or `<binary>.sh` then `<binary>`
+  elsewhere, in the version folder or its `bin`. Rust's `Command` escapes batch-file
+  arguments (and refuses ones it cannot escape safely); on top of that, every argument of
+  a script service (`args`, `reload_args`, `check_args`, `stop_args` without
+  `stop_binary`, and script setup steps) must not contain `% ! " ^ & | < > ( )` or
+  control characters, checked in the manifest and again once paths are filled in.
+- `[services.env]`: environment variables for the service, its setup steps and its stop,
+  reload and check commands, such as
+  `ES_JAVA_OPTS`. Names are `[A-Za-z_][A-Za-z0-9_]*` up to 64 characters; `PATH`,
+  `PATHEXT`, `COMSPEC`, `SYSTEMROOT`, `WINDIR`, `SYSTEMDRIVE`, `PSMODULEPATH`,
+  `NODE_OPTIONS`, `PYTHONSTARTUP`, `LD_*`, `DYLD_*` and `JAVAL_ENV_*` are refused (any
+  case). Values are up to 4096 bytes, no control characters, and may use `{version}`,
+  `{state}`, `{logs}` and `{settings.<key>}`; in plugins they may not hold `0.0.0.0`,
+  `[::]` or `*:`.
+- `port_ranges = [[low, high]]`: inclusive, at most 100 ports each, at most 256 ports per
+  service in all; bounds may be port settings. Merged into `ports` when loaded, so they are
+  checked free before start, listed in the install permissions, and follow the plugin
+  port rules. Start does not wait for them to accept connections (the program opens them
+  on demand, like FTP passive ports).
 
 Rules only plugins follow (built-in manifests are reviewed with the code): ids under
 `ge.javal.env.` are reserved; no built-in `config`; ports 1024 and up; no argument that

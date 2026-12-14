@@ -52,6 +52,10 @@ pub struct ServiceSpec {
     /// Graceful stop: run this program with these arguments.
     pub stop: Option<(PathBuf, Vec<String>)>,
     pub ports: Vec<u16>,
+    /// Ports among `ports` that are checked free at start but not waited
+    /// on: the service opens them on demand (port ranges, such as FTP
+    /// passive ports).
+    pub idle_ports: Vec<u16>,
     pub log: PathBuf,
     /// Version folder the program runs from (for display and for refusing
     /// to delete a version in use).
@@ -677,6 +681,7 @@ async fn graceful_stop(spec: &ServiceSpec, current: &mut Spawned, timeout: Durat
     if let (false, Some((program, args))) = (asked, &spec.stop) {
         let mut cmd = Command::new(program);
         cmd.args(args)
+            .envs(spec.env.iter().map(|(k, v)| (k, v)))
             .current_dir(&spec.cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

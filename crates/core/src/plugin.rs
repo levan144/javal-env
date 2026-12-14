@@ -264,7 +264,7 @@ fn fill(
         toml::Value::Array(items) => items.iter_mut().try_for_each(|v| fill(v, values, in_ports)),
         toml::Value::Table(t) => t
             .iter_mut()
-            .try_for_each(|(k, v)| fill(v, values, k == "ports")),
+            .try_for_each(|(k, v)| fill(v, values, k == "ports" || k == "port_ranges")),
         _ => Ok(()),
     }
 }
@@ -371,6 +371,15 @@ pub fn check_plugin_rules(m: &Manifest) -> Result<(), String> {
             .chain(s.reload_args.iter().flatten())
             .chain(s.check_args.iter().flatten())
             .chain(s.init.iter().flat_map(|i| &i.args));
+        for (k, v) in &s.env {
+            if let Some(found) = template_binds_everywhere(v) {
+                return Err(format!(
+                    "service `{}`: environment variable {k} holds `{found}`, which would \
+                     listen on every network interface; services must use 127.0.0.1",
+                    s.name
+                ));
+            }
+        }
         for a in args {
             if binds_everywhere(a) {
                 return Err(format!(
@@ -849,9 +858,23 @@ creates = "{state}/data"
             ),
             MAILPIT.replace("default = 1025", "default = 22"),
             MAILPIT.replace("choices = [\"fast\", \"safe\"]", "choices = []"),
+            MAILPIT.replace(
+                "[[services.files]]",
+                "[services.env]\nMP_BIND = \"0.0.0.0:1\"\n\n[[services.files]]",
+            ),
+            MAILPIT.replace(
+                "ports = [\"{settings.smtp_port}\", 8025]",
+                "ports = [\"{settings.smtp_port}\", 8025]\nport_ranges = [[80, 90]]",
+            ),
         ] {
             assert!(plugin(&bad).is_err(), "{bad}");
         }
+        // Env values are not arguments: a lone `*` is fine there.
+        let star = MAILPIT.replace(
+            "[[services.files]]",
+            "[services.env]\nMP_CORS = \"*\"\n\n[[services.files]]",
+        );
+        assert!(plugin(&star).is_ok());
         // Built-in modules may omit plugin fields.
         let builtin = MAILPIT
             .replace("api = 1\n", "")

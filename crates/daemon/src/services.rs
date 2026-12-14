@@ -5,9 +5,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use javal_env_core::config::Config;
-use javal_env_core::module::{Catalog, Manifest, Origin, ServiceTemplate, expand_arg};
+use javal_env_core::module::{
+    Catalog, Launcher, Manifest, Origin, ServiceTemplate, expand_arg, is_script_safe_arg,
+};
 use javal_env_core::paths::Paths;
-use javal_env_core::resolve::find_executable;
+use javal_env_core::resolve::{find_executable, find_program};
 use javal_env_core::rpc::ServiceInfo;
 use javal_env_core::version::{Version, installed_versions};
 
@@ -367,10 +369,12 @@ pub fn prepare_with_notes(paths: &Paths, name: &str) -> Result<(ServiceSpec, Vec
         })?,
     };
     let version_dir = paths.versions_dir().join(&m.tool).join(&version);
-    let program = find_executable(&version_dir, &t.binary).ok_or_else(|| {
+    let program = find_program(&version_dir, &t.binary, t.launcher).ok_or_else(|| {
         InstallError::NotFound(format!(
-            "{} {version} has no `{}` executable",
-            m.name, t.binary
+            "{} {version} has no `{}` {}",
+            m.name,
+            t.binary,
+            launcher_noun(t.launcher)
         ))
     })?;
     // Resolved before any first-start setup, so a broken install fails fast.
@@ -391,19 +395,29 @@ pub fn prepare_with_notes(paths: &Paths, name: &str) -> Result<(ServiceSpec, Vec
         None => Vec::new(),
     };
     render_files(m, t, &version_dir, &state, &logs)?;
-    run_init_steps(m, t, &version_dir, &state, &logs)?;
+    let env = service_env(t, &version_dir, &state, &logs);
+    run_init_steps(m, t, &version_dir, &state, &logs, &env)?;
     let expand = |args: &[String]| -> Vec<String> {
         args.iter()
             .map(|a| expand_arg(a, &version_dir, &state, &logs))
             .collect()
     };
+    let args = expand(&t.args);
+    check_script_args(&t.name, t.launcher, &args)?;
+    let stop = t.stop_args.as_ref().map(|a| (stop_program, expand(a)));
+    if t.stop_binary.is_none()
+        && let Some((_, a)) = &stop
+    {
+        check_script_args(&t.name, t.launcher, a)?;
+    }
     let spec = ServiceSpec {
         name: t.name.clone(),
-        args: expand(&t.args),
-        stop: t.stop_args.as_ref().map(|a| (stop_program, expand(a))),
+        args,
+        stop,
         program,
-        env: Vec::new(),
+        env,
         cwd: state,
+        idle_ports: t.range_ports.clone(),
         ports,
         log: log_path(paths, &t.name),
         version_dir: Some(version_dir),
@@ -462,6 +476,42 @@ fn state_path(state: &Path, p: &str) -> PathBuf {
         .fold(state.to_path_buf(), |acc, part| acc.join(part))
 }
 
+fn launcher_noun(l: Launcher) -> &'static str {
+    match l {
+        Launcher::Exe => "executable",
+        Launcher::Script => "script",
+    }
+}
+
+/// The manifest's `env`, with path placeholders filled in.
+fn service_env(
+    t: &ServiceTemplate,
+    version_dir: &Path,
+    state: &Path,
+    logs: &Path,
+) -> Vec<(String, String)> {
+    t.env
+        .iter()
+        .map(|(k, v)| (k.clone(), expand_arg(v, version_dir, state, logs)))
+        .collect()
+}
+
+/// Refuse arguments that a script launcher cannot pass on safely once paths
+/// are filled in (a data folder under a user name with `&` in it, say).
+fn check_script_args(name: &str, launcher: Launcher, args: &[String]) -> Result<()> {
+    if launcher != Launcher::Script {
+        return Ok(());
+    }
+    match args.iter().find(|a| !is_script_safe_arg(a)) {
+        Some(a) => Err(InstallError::Failed(format!(
+            "{name}: argument `{a}` holds characters that cannot be passed to a script \
+             safely (% ! \" ^ & | < > ( ) or control characters); move the data folder \
+             to a plainer path"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Run the setup steps (`[[services.init]]`) whose `creates` path is still
 /// missing. Each step's output goes to `<state>/logs/init.log`.
 fn run_init_steps(
@@ -470,17 +520,19 @@ fn run_init_steps(
     version_dir: &Path,
     state: &Path,
     logs: &Path,
+    env: &[(String, String)],
 ) -> Result<()> {
     for (i, step) in t.init.iter().enumerate() {
         let creates = state_path(state, &step.creates);
         if creates.exists() {
             continue;
         }
-        let program = find_executable(version_dir, &step.binary).ok_or_else(|| {
+        let program = find_program(version_dir, &step.binary, step.launcher).ok_or_else(|| {
             InstallError::NotFound(format!(
-                "{} has no `{}` executable for its setup",
+                "{} has no `{}` {} for its setup",
                 version_dir.display(),
-                step.binary
+                step.binary,
+                launcher_noun(step.launcher)
             ))
         })?;
         let args: Vec<String> = step
@@ -488,12 +540,13 @@ fn run_init_steps(
             .iter()
             .map(|a| expand_arg(a, version_dir, state, logs))
             .collect();
+        check_script_args(&t.name, step.launcher, &args)?;
         let secs = step
             .timeout_secs
             .unwrap_or(javal_env_core::module::INIT_DEFAULT_TIMEOUT_SECS);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
         let log = state.join("logs").join("init.log");
-        run_bounded_for(&program, &args, state, &log, None, deadline, secs).map_err(|e| {
+        run_bounded_for(&program, &args, env, state, &log, None, deadline, secs).map_err(|e| {
             InstallError::Failed(format!(
                 "{} setup step {} failed: {} (see {})",
                 m.name,
@@ -853,6 +906,7 @@ fn run_bounded(
     run_bounded_for(
         tool,
         args,
+        &[],
         cwd,
         log,
         input,
@@ -862,9 +916,11 @@ fn run_bounded(
 }
 
 /// [`run_bounded`] with the limit named in its timeout message.
+#[allow(clippy::too_many_arguments)]
 fn run_bounded_for(
     tool: &Path,
     args: &[String],
+    env: &[(String, String)],
     cwd: &Path,
     log: &Path,
     input: Option<&[u8]>,
@@ -879,6 +935,7 @@ fn run_bounded_for(
         .map_err(|e| StepFailed(format!("opening {}: {e}", log.display())))?;
     let mut cmd = std::process::Command::new(tool);
     cmd.args(args)
+        .envs(env.iter().map(|(k, v)| (k, v)))
         .current_dir(cwd)
         .stdin(if input.is_some() {
             std::process::Stdio::piped()
@@ -1027,7 +1084,7 @@ pub async fn reload(spec: &ServiceSpec, paths: &Paths, pid: Option<u32>) -> Resu
     let catalog = catalog(paths)?;
     let (_, t) = lookup(&catalog, &spec.name)?;
     if let Some(check) = &t.check_args {
-        run_tool(spec, paths, check, "config check").await?;
+        run_tool(spec, paths, t.launcher, check, "config check").await?;
     }
     if cfg!(windows)
         && let Some(event) = &t.reload_event
@@ -1044,14 +1101,20 @@ pub async fn reload(spec: &ServiceSpec, paths: &Paths, pid: Option<u32>) -> Resu
         });
     }
     match &t.reload_args {
-        Some(args) => run_tool(spec, paths, args, "reload").await,
+        Some(args) => run_tool(spec, paths, t.launcher, args, "reload").await,
         None => Ok(()),
     }
 }
 
 /// Run the service's binary with manifest `args` and wait (15 s at most);
 /// a non-zero exit is an error carrying its stderr.
-async fn run_tool(spec: &ServiceSpec, paths: &Paths, args: &[String], what: &str) -> Result<()> {
+async fn run_tool(
+    spec: &ServiceSpec,
+    paths: &Paths,
+    launcher: Launcher,
+    args: &[String],
+    what: &str,
+) -> Result<()> {
     let Some(version_dir) = &spec.version_dir else {
         return Ok(());
     };
@@ -1060,8 +1123,10 @@ async fn run_tool(spec: &ServiceSpec, paths: &Paths, args: &[String], what: &str
         .iter()
         .map(|a| expand_arg(a, version_dir, &state, &paths.logs_dir()))
         .collect();
+    check_script_args(&spec.name, launcher, &args)?;
     let mut cmd = tokio::process::Command::new(&spec.program);
     cmd.args(&args)
+        .envs(spec.env.iter().map(|(k, v)| (k, v)))
         .current_dir(&spec.cwd)
         .stdin(std::process::Stdio::null());
     crate::process::prepare(&mut cmd);

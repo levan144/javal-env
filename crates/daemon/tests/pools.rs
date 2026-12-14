@@ -81,6 +81,7 @@ async fn start_fake_server(state: &State, paths: &Paths, name: &str, binary: &st
             cwd: state_dir,
             stop: None,
             ports: vec![],
+            idle_ports: vec![],
             log: paths.logs_dir().join(format!("{name}.log")),
             version_dir: Some(version_dir),
             stop_event: None,

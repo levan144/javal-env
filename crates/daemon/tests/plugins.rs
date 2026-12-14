@@ -29,11 +29,16 @@ fn main() {
     if let Some(i) = args.iter().position(|a| a == "--init") {
         let dir = args.get(i + 1).expect("folder after --init");
         std::fs::create_dir_all(dir).expect("create init folder");
-        std::fs::write(Path::new(dir).join("made-by-init"), "yes").expect("write");
+        let mark = std::env::var("FAKESVC_MARK").unwrap_or_else(|_| "yes".into());
+        std::fs::write(Path::new(dir).join("made-by-init"), mark).expect("write");
         std::process::exit(0);
     }
     if let Some(i) = args.iter().position(|a| a == "--listen") {
         let addr = args.get(i + 1).expect("address after --listen");
+        if let Ok(out) = std::env::var("FAKESVC_OUT") {
+            let mark = std::env::var("FAKESVC_MARK").unwrap_or_default();
+            std::fs::write(out, mark).expect("write env mark");
+        }
         let listener = std::net::TcpListener::bind(addr).expect("bind fake service");
         for conn in listener.incoming() {
             drop(conn);
@@ -44,7 +49,8 @@ fn main() {
     rt.block_on(plugin_lifecycle());
     rt.block_on(unsafe_plugins_are_refused());
     rt.block_on(registry_plugins());
-    println!("plugins: 3 tests passed");
+    rt.block_on(script_launcher_env_and_ranges());
+    println!("plugins: 4 tests passed");
 }
 
 fn free_port() -> u16 {
@@ -53,6 +59,16 @@ fn free_port() -> u16 {
         .local_addr()
         .expect("addr")
         .port()
+}
+
+/// The first of `n` consecutive free ports.
+fn free_run(n: u16) -> u16 {
+    for low in (30000..60000).step_by(37) {
+        if (low..low + n).all(|p| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok()) {
+            return low;
+        }
+    }
+    panic!("no {n} free ports in a row");
 }
 
 fn manifest(version: &str, port: u16) -> String {
@@ -708,4 +724,110 @@ async fn registry_plugins() {
     .await);
     assert_eq!(p.source, file_url(&third));
     state.supervisor().stop_all(false).await;
+}
+
+/// A service started through a script (`.cmd` on Windows, `.sh`
+/// elsewhere), with environment variables and a port range.
+async fn script_launcher_env_and_ranges() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let paths = Paths::under(tmp.path().join("home"));
+    let src = tmp.path().join("src");
+    let port = free_port();
+    let low = free_run(3);
+    let text = format!(
+        r#"api = 1
+id = "dev.example.scriptsvc"
+name = "Script service"
+version = "0.1.0"
+tool = "scriptsvc"
+category = "other"
+binaries = ["scriptsvc"]
+
+[description]
+en = "Started through a script."
+
+[[services]]
+name = "scriptsvc"
+binary = "scriptsvc"
+launcher = "script"
+args = ["--listen", "127.0.0.1:{port}"]
+ports = [{port}]
+port_ranges = [[{low}, {high}]]
+
+[services.env]
+FAKESVC_MARK = "from-env"
+FAKESVC_OUT = "{{state}}/env.txt"
+
+[[services.init]]
+binary = "scriptsvc"
+launcher = "script"
+args = ["--init", "{{state}}/data"]
+creates = "{{state}}/data"
+"#,
+        high = low + 2
+    );
+    std::fs::create_dir_all(&src).expect("mkdir");
+    std::fs::write(src.join("plugin.toml"), text).expect("manifest");
+    let state = State::new("test".into(), paths.clone(), None);
+    let p: PluginInfo = ok(call(
+        &state,
+        method::PLUGINS_INSTALL_LOCAL,
+        json!({ "path": src.display().to_string() }),
+    )
+    .await);
+    let mut want = vec![port, low, low + 1, low + 2];
+    want.sort_unstable();
+    assert_eq!(p.permissions.ports, want);
+
+    // The version holds the real program and a script that runs it.
+    let dir = paths.versions_dir().join("scriptsvc").join("1.0.0");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let exe = dir.join(format!("real{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(std::env::current_exe().expect("test exe"), &exe).expect("copy fake");
+    #[cfg(windows)]
+    std::fs::write(
+        dir.join("scriptsvc.cmd"),
+        "@echo off\r\n\"%~dp0real.exe\" %*\r\n",
+    )
+    .expect("script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("scriptsvc.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nexec \"$(dirname \"$0\")/real\" \"$@\"\n",
+        )
+        .expect("script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    let s: ServiceInfo = ok(call(
+        &state,
+        method::SERVICES_START,
+        json!({"service": "scriptsvc"}),
+    )
+    .await);
+    assert_eq!(s.module, "dev.example.scriptsvc");
+    wait_for_port(port).await;
+    let svc_state = paths.data_dir().join("services").join("scriptsvc");
+    let init = std::fs::read_to_string(svc_state.join("data").join("made-by-init")).expect("init");
+    assert_eq!(init, "from-env");
+    let mut seen = String::new();
+    for _ in 0..100 {
+        seen = std::fs::read_to_string(svc_state.join("env.txt")).unwrap_or_default();
+        if !seen.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(seen, "from-env");
+
+    let r = call(
+        &state,
+        method::PLUGINS_REMOVE,
+        json!({ "id": "dev.example.scriptsvc", "purge": true }),
+    )
+    .await;
+    assert!(r.error.is_none(), "{r:?}");
 }
