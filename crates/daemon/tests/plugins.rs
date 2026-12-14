@@ -305,6 +305,19 @@ async fn plugin_lifecycle() {
     )
     .await;
     assert!(r.error.is_some(), "{r:?}");
+    // A setting cannot put a listen-everywhere address into a template.
+    let r = call(
+        &state,
+        method::MODULES_SET_SETTINGS,
+        json!({ "module": ID, "values": { "greeting": "0.0.0.0" } }),
+    )
+    .await;
+    assert!(
+        r.error
+            .as_ref()
+            .is_some_and(|e| e.message.contains("every network interface")),
+        "{r:?}"
+    );
 
     // Update: the running service comes back with the new copy and keeps
     // the saved port.
@@ -317,6 +330,25 @@ async fn plugin_lifecycle() {
     .await);
     assert_eq!(p.version.as_deref(), Some("0.2.0"));
     assert_eq!(p.permissions.ports, vec![new_port]);
+    wait_for_port(new_port).await;
+    // Reviewing a reinstall shows the saved port, and installing what was
+    // reviewed works (`jve plugin install --dev` does exactly this).
+    let seen: PluginInfo = ok(call(
+        &state,
+        method::PLUGINS_INSPECT_LOCAL,
+        json!({ "path": src.display().to_string() }),
+    )
+    .await);
+    assert_eq!(seen.permissions.ports, vec![new_port]);
+    let _: PluginInfo = ok(call(
+        &state,
+        method::PLUGINS_INSTALL_LOCAL,
+        json!({
+            "path": src.display().to_string(),
+            "expected": { "id": seen.id, "version": seen.version, "permissions": seen.permissions },
+        }),
+    )
+    .await);
     wait_for_port(new_port).await;
 
     // A broken plugin folder is listed with its error, the good one still loads.

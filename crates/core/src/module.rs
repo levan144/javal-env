@@ -466,7 +466,7 @@ pub fn is_valid_state_path(p: &str) -> bool {
 /// `0.0.0.0`, `[::]`, `::`, `*`, or an address with no host such as
 /// `:8025`, `*:8025` or `--listen=:8025`.
 pub fn binds_everywhere(arg: &str) -> bool {
-    if arg.contains("0.0.0.0") || arg.contains("[::]") {
+    if arg.contains("0.0.0.0") || arg.contains("[::]") || arg.contains("[::0]") {
         return true;
     }
     std::iter::once(arg)
@@ -474,7 +474,7 @@ pub fn binds_everywhere(arg: &str) -> bool {
         .any(|v| {
             let port_only =
                 |rest: &str| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
-            matches!(v, "::" | "*")
+            matches!(v, "::" | "::0" | "*")
                 || [":", "*:", "0:"]
                     .iter()
                     .any(|p| v.strip_prefix(p).is_some_and(port_only))

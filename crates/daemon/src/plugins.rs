@@ -113,7 +113,7 @@ fn local_meta(src: &Path) -> Meta {
 /// [`check_local`] for a folder that will be installed with `meta`.
 pub fn check_dir(paths: &Paths, src: &Path, meta: &Meta) -> Result<(Manifest, bool)> {
     let official = meta.is_official();
-    let m = plugin::lint(src, official).map_err(InstallError::Invalid)?;
+    let m = plugin::lint(src, official)?;
     // A plugin from a registry replaces only a copy from the same place:
     // switching sources would hand updates to someone else silently.
     let installed_dir = plugin::plugin_dir(paths, &m.id);
@@ -200,7 +200,7 @@ pub fn install_dir(
     meta: Meta,
 ) -> Result<PluginInfo> {
     let (m, replaces) = check_dir(paths, src, &meta)?;
-    let files = plugin::package_files(src).map_err(InstallError::Invalid)?;
+    let files = plugin::package_files(src)?;
     let tmp_root = paths.data_dir().join("tmp");
     fs::create_dir_all(&tmp_root)
         .map_err(|e| InstallError::Failed(format!("creating {}: {e}", tmp_root.display())))?;
@@ -342,6 +342,31 @@ pub fn service_names(paths: &Paths, id: &str) -> Result<Vec<String>> {
         .into_iter()
         .filter(|n| catalog.service(n).is_none_or(|(m, _)| m.id == id))
         .collect())
+}
+
+/// Sources (other than official and local) of installed plugins that name
+/// `tool`, read from the folders without the full checks, so a plugin that
+/// does not load right now still keeps its tool away from the official
+/// registry.
+pub fn third_party_sources_of_tool(paths: &Paths, tool: &str) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(paths.plugins_dir()) else {
+        return Vec::new();
+    };
+    let mut sources: Vec<String> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|dir| {
+            fs::read_to_string(dir.join(plugin::PLUGIN_FILE))
+                .ok()
+                .and_then(|t| toml::from_str::<toml::Table>(&t).ok())
+                .is_some_and(|t| t.get("tool").and_then(|v| v.as_str()) == Some(tool))
+        })
+        .map(|dir| plugin::read_meta(&dir).source)
+        .filter(|s| s != plugin::SOURCE_OFFICIAL && s != plugin::SOURCE_LOCAL)
+        .collect();
+    sources.sort();
+    sources.dedup();
+    sources
 }
 
 /// Delete a plugin (the caller stopped its services). With `purge` its
@@ -563,7 +588,8 @@ pub fn set_settings(
         m.origin,
         javal_env_core::module::Origin::Plugin { official: true, .. }
     );
-    let updated = plugin::load_dir(&dir, &chosen, official).map_err(InstallError::Invalid)?;
+    let updated = plugin::load_dir(&dir, &chosen, official)?;
+    plugin::check_templates(&dir, &updated)?;
     write_settings(&paths.config_file(), &m.id, &chosen)?;
     info!(module = %m.id, "settings changed");
     let services = m.services.iter().map(|s| s.name.clone()).collect();
@@ -662,6 +688,35 @@ fn remove_settings(path: &Path, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_sources_include_plugins_that_do_not_load() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let paths = Paths::under(tmp.path());
+        let add = |id: &str, text: &str, source: &str| {
+            let dir = plugin::plugin_dir(&paths, id);
+            fs::create_dir_all(&dir).expect("mkdir");
+            fs::write(dir.join(plugin::PLUGIN_FILE), text).expect("manifest");
+            fs::write(
+                dir.join(plugin::META_FILE),
+                format!(r#"{{"source":"{source}"}}"#),
+            )
+            .expect("meta");
+        };
+        // Broken on purpose: only `tool` can be read.
+        add(
+            "dev.acme.foo",
+            "tool = \"foo\"\napi = 99\n",
+            "https://acme.test/reg/",
+        );
+        add("dev.me.bar", "tool = \"bar\"\n", plugin::SOURCE_LOCAL);
+        assert_eq!(
+            third_party_sources_of_tool(&paths, "foo"),
+            ["https://acme.test/reg/"]
+        );
+        assert!(third_party_sources_of_tool(&paths, "bar").is_empty());
+        assert!(third_party_sources_of_tool(&paths, "php").is_empty());
+    }
 
     #[test]
     fn settings_are_saved_under_the_module_id() {

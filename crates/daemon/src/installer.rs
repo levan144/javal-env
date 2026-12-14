@@ -53,6 +53,12 @@ pub enum InstallError {
     PortInUse(String),
 }
 
+impl From<javal_env_core::plugin::PluginError> for InstallError {
+    fn from(e: javal_env_core::plugin::PluginError) -> Self {
+        Self::Invalid(e.0)
+    }
+}
+
 impl InstallError {
     /// JSON-RPC error code for this failure.
     pub fn code(&self) -> i64 {
@@ -143,33 +149,27 @@ pub fn load_index(paths: &Paths) -> Result<(Index, String)> {
 /// other tool from the official registry.
 pub fn load_index_for(paths: &Paths, tool: &str) -> Result<(Index, String)> {
     let config = load_config(paths)?;
-    if let Ok(catalog) = crate::modules::catalog(paths)
-        && let Some(m) = catalog.for_tool(tool)
-        && m.is_plugin()
-    {
-        let meta =
-            javal_env_core::plugin::read_meta(&javal_env_core::plugin::plugin_dir(paths, &m.id));
-        if meta.source != javal_env_core::plugin::SOURCE_OFFICIAL
-            && meta.source != javal_env_core::plugin::SOURCE_LOCAL
-        {
-            // Never fall back to the official registry: a tool of the same
-            // name there may come from someone else.
-            let Some(src) = config
-                .plugin_sources
-                .iter()
-                .find(|s| s.base() == meta.source)
-            else {
+    // Every installed plugin counts, loading or not: never fall back to the
+    // official registry for a tool a third-party plugin names, since a tool
+    // of the same name there may come from someone else.
+    let sources = crate::plugins::third_party_sources_of_tool(paths, tool);
+    match sources.as_slice() {
+        [] => load_index(paths),
+        [source] => {
+            let Some(src) = config.plugin_sources.iter().find(|s| &s.base() == source) else {
                 return Err(InstallError::NotFound(format!(
-                    "{tool} comes from {}, which is no longer a plugin source",
-                    meta.source
+                    "{tool} comes from {source}, which is no longer a plugin source"
                 )));
             };
             let base = src.base();
             let index = load_index_at(paths, &base, std::slice::from_ref(&src.key))?;
-            return Ok((index, base));
+            Ok((index, base))
         }
+        many => Err(InstallError::Invalid(format!(
+            "plugins from several sources name the tool {tool} ({}); remove all but one",
+            many.join(", ")
+        ))),
     }
-    load_index(paths)
 }
 
 /// Fetch `index.json` under `base` and verify it with one of `keys`, with
@@ -190,6 +190,9 @@ pub fn load_index_at(paths: &Paths, base: &str, keys: &[String]) -> Result<Index
     let min_serial = state.serials.get(&base).copied().unwrap_or(0);
     let index = verify_index(&index_bytes, &sig_bytes, keys, now_secs(), min_serial)
         .map_err(|e| InstallError::Registry(format!("registry {base}: {e}")))?;
+    for why in &index.skipped {
+        warn!(registry = %base, "left out a plugin entry: {why}");
+    }
 
     if index.serial > min_serial {
         state.serials.insert(base.clone(), index.serial);
