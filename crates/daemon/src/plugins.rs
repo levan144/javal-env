@@ -15,9 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use javal_env_core::config::Config;
 use javal_env_core::module::{Catalog, Manifest};
 use javal_env_core::paths::Paths;
-use javal_env_core::plugin::{self, SettingKind, SettingValue};
+use javal_env_core::plugin::{self, InstallMeta, META_FILE, SettingKind, SettingValue, read_meta};
 use javal_env_core::rpc::{ModuleSettings, PluginInfo, PluginPermissions, SettingInfo};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{info, warn};
 
@@ -25,45 +24,13 @@ use crate::installer::InstallError;
 
 type Result<T> = std::result::Result<T, InstallError>;
 
-/// Written next to an installed plugin: where it came from.
-const META_FILE: &str = ".javal-env-plugin.json";
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct Meta {
-    source: String,
-    #[serde(default)]
-    path: Option<String>,
-    #[serde(default)]
-    installed_at: u64,
-}
+type Meta = InstallMeta;
 
 fn load_config(paths: &Paths) -> Result<Config> {
     Config::load(&paths.config_file()).map_err(|e| InstallError::Invalid(e.to_string()))
 }
 
-fn read_meta(dir: &Path) -> Meta {
-    fs::read(dir.join(META_FILE))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_else(|| Meta {
-            source: "local".to_owned(),
-            ..Meta::default()
-        })
-}
-
-/// What a module will do, for the review before install.
-pub fn permissions(m: &Manifest) -> PluginPermissions {
-    let mut ports: Vec<u16> = m.services.iter().flat_map(|s| s.ports.clone()).collect();
-    ports.sort_unstable();
-    ports.dedup();
-    PluginPermissions {
-        ports,
-        binaries: m.binaries.clone(),
-        services: m.services.iter().map(|s| s.name.clone()).collect(),
-        keeps_running: m.services.iter().any(|s| s.outlive),
-        setup_steps: m.services.iter().map(|s| s.init.len()).sum(),
-    }
-}
+pub use plugin::permissions;
 
 fn info_of(m: &Manifest, meta: &Meta, enabled: bool) -> PluginInfo {
     PluginInfo {
@@ -128,7 +95,33 @@ pub fn check_local(paths: &Paths, src: &Path) -> Result<(Manifest, bool)> {
             src.display()
         )));
     }
-    let m = plugin::lint(src).map_err(InstallError::Invalid)?;
+    check_dir(paths, src, &local_meta(src))
+}
+
+fn local_meta(src: &Path) -> Meta {
+    Meta {
+        source: plugin::SOURCE_LOCAL.to_owned(),
+        path: Some(src.display().to_string()),
+        installed_at: 0,
+    }
+}
+
+/// [`check_local`] for a folder that will be installed with `meta`.
+pub fn check_dir(paths: &Paths, src: &Path, meta: &Meta) -> Result<(Manifest, bool)> {
+    let official = meta.is_official();
+    let m = plugin::lint(src, official).map_err(InstallError::Invalid)?;
+    // A plugin from a registry replaces only a copy from the same place:
+    // switching sources would hand updates to someone else silently.
+    let installed_dir = plugin::plugin_dir(paths, &m.id);
+    if meta.source != plugin::SOURCE_LOCAL && installed_dir.exists() {
+        let installed = read_meta(&installed_dir);
+        if installed.source != meta.source && installed.source != plugin::SOURCE_LOCAL {
+            return Err(InstallError::Invalid(format!(
+                "{} is installed from {}; remove it first to install it from {}",
+                m.id, installed.source, meta.source
+            )));
+        }
+    }
     let config = load_config(paths)?;
     let (catalog, _) =
         plugin::catalog(paths, &config).map_err(|e| InstallError::Failed(e.to_string()))?;
@@ -141,7 +134,7 @@ pub fn check_local(paths: &Paths, src: &Path) -> Result<(Manifest, bool)> {
         .get(&m.id)
         .cloned()
         .unwrap_or_default();
-    let with_values = plugin::load_dir(src, &chosen).map_err(|e| {
+    let with_values = plugin::load_dir(src, &chosen, official).map_err(|e| {
         InstallError::Invalid(format!("{e} (with the settings saved for {})", m.id))
     })?;
     let mut others: Vec<Manifest> = catalog
@@ -164,7 +157,26 @@ pub fn check_local(paths: &Paths, src: &Path) -> Result<(Manifest, bool)> {
 /// Copy the plugin in `src` into place (the caller stopped the services of
 /// an older copy). New plugins are switched on.
 pub fn install_local(paths: &Paths, shim_exe: Option<&Path>, src: &Path) -> Result<PluginInfo> {
-    let (m, replaces) = check_local(paths, src)?;
+    check_local(paths, src)?;
+    let mut meta = local_meta(src);
+    meta.installed_at = now_secs();
+    install_dir(paths, shim_exe, src, meta)
+}
+
+pub(crate) fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Copy the plugin in `src` into place, recording `meta`.
+pub fn install_dir(
+    paths: &Paths,
+    shim_exe: Option<&Path>,
+    src: &Path,
+    meta: Meta,
+) -> Result<PluginInfo> {
+    let (m, replaces) = check_dir(paths, src, &meta)?;
     let files = plugin::package_files(src).map_err(InstallError::Invalid)?;
     let tmp_root = paths.data_dir().join("tmp");
     fs::create_dir_all(&tmp_root)
@@ -199,19 +211,12 @@ pub fn install_local(paths: &Paths, shim_exe: Option<&Path>, src: &Path) -> Resu
         fs::write(&to, bytes)
             .map_err(|e| InstallError::Failed(format!("writing {}: {e}", to.display())))?;
     }
-    let meta = Meta {
-        source: "local".to_owned(),
-        path: Some(src.display().to_string()),
-        installed_at: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs()),
-    };
     let meta_bytes = serde_json::to_vec_pretty(&meta)
         .map_err(|e| InstallError::Failed(format!("encoding plugin metadata: {e}")))?;
     fs::write(staging.path().join(META_FILE), meta_bytes)
         .map_err(|e| InstallError::Failed(format!("writing plugin metadata: {e}")))?;
     // The staged copy must load exactly like the source did.
-    plugin::lint(staging.path())
+    plugin::lint(staging.path(), meta.is_official())
         .map_err(|e| InstallError::Failed(format!("the copied plugin does not load: {e}")))?;
 
     let target = plugin::plugin_dir(paths, &m.id);
@@ -258,11 +263,7 @@ pub fn install_local(paths: &Paths, shim_exe: Option<&Path>, src: &Path) -> Resu
 /// What installing the folder would do, without installing it.
 pub fn inspect_local(paths: &Paths, src: &Path) -> Result<PluginInfo> {
     let (m, _) = check_local(paths, src)?;
-    let meta = Meta {
-        source: "local".to_owned(),
-        path: Some(src.display().to_string()),
-        installed_at: 0,
-    };
+    let meta = local_meta(src);
     let enabled = load_config(paths)?.enabled_modules().contains(&m.id);
     Ok(info_of(&m, &meta, enabled))
 }
@@ -272,9 +273,11 @@ pub fn inspect_local(paths: &Paths, src: &Path) -> Result<PluginInfo> {
 /// removed. Names that belong to another loaded module are left out.
 /// `NotFound` when `id` is not an installed plugin.
 pub fn service_names(paths: &Paths, id: &str) -> Result<Vec<String>> {
-    if !javal_env_core::module::is_valid_id(id)
-        || id.starts_with(javal_env_core::module::BUILTIN_PREFIX)
-    {
+    let builtin = Catalog::builtin()
+        .map_err(|e| InstallError::Failed(e.to_string()))?
+        .get(id)
+        .is_ok();
+    if !javal_env_core::module::is_valid_id(id) || builtin {
         return Err(InstallError::NotFound(format!(
             "plugin {id} is not installed"
         )));
@@ -477,7 +480,11 @@ pub fn set_settings(
     let Some(dir) = plugin_dir_of(m) else {
         return Err(InstallError::Invalid(format!("{} has no settings", m.name)));
     };
-    let updated = plugin::load_dir(&dir, &chosen).map_err(InstallError::Invalid)?;
+    let official = matches!(
+        m.origin,
+        javal_env_core::module::Origin::Plugin { official: true, .. }
+    );
+    let updated = plugin::load_dir(&dir, &chosen, official).map_err(InstallError::Invalid)?;
     write_settings(&paths.config_file(), &m.id, &chosen)?;
     info!(module = %m.id, "settings changed");
     let services = m.services.iter().map(|s| s.name.clone()).collect();
@@ -486,12 +493,12 @@ pub fn set_settings(
 
 fn plugin_dir_of(m: &Manifest) -> Option<PathBuf> {
     match &m.origin {
-        javal_env_core::module::Origin::Plugin { dir } => Some(dir.clone()),
+        javal_env_core::module::Origin::Plugin { dir, .. } => Some(dir.clone()),
         javal_env_core::module::Origin::Builtin => None,
     }
 }
 
-fn read_doc(path: &Path) -> Result<toml_edit::DocumentMut> {
+pub(crate) fn read_doc(path: &Path) -> Result<toml_edit::DocumentMut> {
     let text = match fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -506,7 +513,7 @@ fn read_doc(path: &Path) -> Result<toml_edit::DocumentMut> {
         .map_err(|e| InstallError::Invalid(format!("invalid {}: {e}", path.display())))
 }
 
-fn save_doc(path: &Path, doc: &toml_edit::DocumentMut) -> Result<()> {
+pub(crate) fn save_doc(path: &Path, doc: &toml_edit::DocumentMut) -> Result<()> {
     let out = doc.to_string();
     toml::from_str::<Config>(&out)
         .map_err(|e| InstallError::Failed(format!("updated config would not load: {e}")))?;

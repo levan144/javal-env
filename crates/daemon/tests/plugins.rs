@@ -10,11 +10,17 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use javal_env_core::paths::Paths;
+use std::io::Write;
+
+use ed25519_dalek::SigningKey;
+use javal_env_core::registry::{current_platform, sign};
 use javal_env_core::rpc::{
-    ModuleSettings, PluginInfo, PluginsResult, Request, Response, ServiceInfo, code, method,
+    InstallResult, ModuleSettings, PluginInfo, PluginSourcesResult, PluginsAvailableResult,
+    PluginsResult, Request, Response, ServiceInfo, code, method,
 };
 use javal_env_daemon::{State, dispatch};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 const ID: &str = "dev.example.fakesvc";
 
@@ -37,7 +43,8 @@ fn main() {
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     rt.block_on(plugin_lifecycle());
     rt.block_on(unsafe_plugins_are_refused());
-    println!("plugins: 2 tests passed");
+    rt.block_on(registry_plugins());
+    println!("plugins: 3 tests passed");
 }
 
 fn free_port() -> u16 {
@@ -311,4 +318,372 @@ async fn unsafe_plugins_are_refused() {
     .await;
     assert!(r.error.is_some(), "{r:?}");
     assert!(!paths.plugins_dir().join(ID).exists());
+}
+
+fn file_url(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    if s.starts_with('/') {
+        format!("file://{s}/")
+    } else {
+        format!("file:///{s}/")
+    }
+}
+
+/// Zip `files` into `path`; returns the artifact JSON for an index.
+fn zip_into(path: &Path, url: &str, files: &[(String, Vec<u8>)]) -> Value {
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+    let mut w = zip::ZipWriter::new(std::fs::File::create(path).expect("create zip"));
+    for (name, data) in files {
+        w.start_file(name.as_str(), zip::write::SimpleFileOptions::default())
+            .expect("start");
+        w.write_all(data).expect("write");
+    }
+    w.finish().expect("finish");
+    let bytes = std::fs::read(path).expect("read zip");
+    json!({ "url": url, "sha256": hex::encode(Sha256::digest(&bytes)), "size": bytes.len() })
+}
+
+/// Package the plugin folder `src` into `reg` and return its index entry.
+fn package(reg: &Path, src: &Path, id: &str, version: &str) -> Value {
+    let m = javal_env_core::plugin::lint(src, true).expect("lint package");
+    let files: Vec<(String, Vec<u8>)> = javal_env_core::plugin::package_files(src)
+        .expect("files")
+        .into_iter()
+        .map(|rel| {
+            let data = std::fs::read(rel.split('/').fold(src.to_path_buf(), |p, x| p.join(x)))
+                .expect("read");
+            (rel, data)
+        })
+        .collect();
+    let url = format!("plugins/{id}-{version}.zip");
+    let artifact = zip_into(&reg.join(&url), &url, &files);
+    json!({
+        "version": version,
+        "api": 1,
+        "name": m.name,
+        "description": { "en": "from a registry" },
+        "category": "other",
+        "permissions": javal_env_core::plugin::permissions(&m),
+        "artifact": artifact,
+    })
+}
+
+fn publish(dir: &Path, key: &SigningKey, serial: u64, tools: Value, plugins: Value) {
+    let index = json!({
+        "schema": 1, "serial": serial, "expires": 4_000_000_000u64,
+        "tools": tools, "plugins": plugins,
+    });
+    let bytes = serde_json::to_vec_pretty(&index).expect("json");
+    std::fs::write(dir.join("index.json"), &bytes).expect("index");
+    let sig = serde_json::to_vec(&sign(&bytes, key, None)).expect("sig");
+    std::fs::write(dir.join("index.json.sig"), sig).expect("sig file");
+}
+
+async fn registry_plugins() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let root = tmp.path();
+    let official = root.join("official");
+    let third = root.join("third");
+    std::fs::create_dir_all(&official).expect("mkdir");
+    std::fs::create_dir_all(&third).expect("mkdir");
+    let official_key = SigningKey::from_bytes(&[3; 32]);
+    let third_key = SigningKey::from_bytes(&[4; 32]);
+    let paths = Paths::under(root.join("home"));
+    std::fs::create_dir_all(paths.config_dir()).expect("config dir");
+    std::fs::write(
+        paths.config_file(),
+        format!(
+            "[registry]\nurl = \"{}\"\ntrusted_keys = [\"{}\"]\n",
+            file_url(&official),
+            hex::encode(official_key.verifying_key().as_bytes())
+        ),
+    )
+    .expect("config");
+    let state = State::new("test".into(), paths.clone(), None);
+    let port = free_port();
+
+    // Official registry: our plugin 0.1.0, plus an official-prefix plugin.
+    let src = root.join("src");
+    write_source(&src, &manifest("0.1.0", port));
+    let v1 = package(&official, &src, ID, "0.1.0");
+    let off_src = root.join("off-src");
+    write_source(
+        &off_src,
+        &manifest("1.0.0", free_port())
+            .replace(ID, "ge.javal.env.fakeoff")
+            .replace("fakesvc", "fakeoff"),
+    );
+    let off = package(&official, &off_src, "ge.javal.env.fakeoff", "1.0.0");
+    publish(
+        &official,
+        &official_key,
+        1,
+        json!({}),
+        json!({ ID: { "versions": [v1.clone()] }, "ge.javal.env.fakeoff": { "versions": [off.clone()] } }),
+    );
+
+    // Third-party source: the same id, a reserved id it may not offer, and a
+    // plugin whose program comes from this source's own tools block.
+    let other_src = root.join("other-src");
+    write_source(
+        &other_src,
+        &manifest("2.0.0", free_port())
+            .replace(ID, "dev.example.other")
+            .replace("fakesvc", "othertool"),
+    );
+    let other = package(&third, &other_src, "dev.example.other", "2.0.0");
+    let evil = package(&third, &off_src, "ge.javal.env.fakeoff", "1.0.0");
+    let third_v = package(&third, &src, ID, "0.1.0");
+    let tool_zip = zip_into(
+        &third.join("tools/othertool-1.0.0.zip"),
+        "tools/othertool-1.0.0.zip",
+        &[("othertool.txt".to_owned(), b"tool".to_vec())],
+    );
+    publish(
+        &third,
+        &third_key,
+        1,
+        json!({ "othertool": { "versions": [
+            { "version": "1.0.0", "platforms": { current_platform(): tool_zip } }
+        ]}}),
+        json!({
+            ID: { "versions": [third_v] },
+            "dev.example.other": { "versions": [other] },
+            "ge.javal.env.fakeoff": { "versions": [evil] },
+        }),
+    );
+
+    // Sources: bad ones refused, a good one added.
+    let third_hex = hex::encode(third_key.verifying_key().as_bytes());
+    for bad in [
+        json!({ "url": "http://x.example/", "key": third_hex }),
+        json!({ "url": file_url(&third), "key": "abcd" }),
+        json!({ "url": file_url(&official), "key": third_hex }),
+        json!({ "url": file_url(&third), "key": third_hex, "name": "official" }),
+    ] {
+        let r = call(&state, method::PLUGINS_SOURCES_ADD, bad.clone()).await;
+        assert!(r.error.is_some(), "accepted {bad}");
+    }
+    let s: PluginSourcesResult = ok(call(
+        &state,
+        method::PLUGINS_SOURCES_ADD,
+        json!({ "url": file_url(&third), "key": third_hex, "name": "third" }),
+    )
+    .await);
+    assert_eq!(s.sources.len(), 2);
+    assert!(s.sources[0].official);
+    assert_eq!(s.sources[1].name, "third");
+
+    // Listing: both sources; the reserved id from the third source is ignored.
+    let a: PluginsAvailableResult = ok(call(&state, method::PLUGINS_AVAILABLE, Value::Null).await);
+    let ids: Vec<(String, String)> = a
+        .plugins
+        .iter()
+        .map(|p| (p.id.clone(), p.source.clone()))
+        .collect();
+    assert!(
+        ids.contains(&(ID.to_owned(), "official".to_owned())),
+        "{ids:?}"
+    );
+    assert!(
+        ids.contains(&(ID.to_owned(), "third".to_owned())),
+        "{ids:?}"
+    );
+    assert!(ids.contains(&("ge.javal.env.fakeoff".to_owned(), "official".to_owned())));
+    assert!(!ids.contains(&("ge.javal.env.fakeoff".to_owned(), "third".to_owned())));
+    assert!(
+        a.problems
+            .iter()
+            .any(|p| p.contains("ge.javal.env.fakeoff")),
+        "{:?}",
+        a.problems
+    );
+
+    // Install: the official registry wins when both offer the id.
+    let p: PluginInfo = ok(call(&state, method::PLUGINS_INSTALL, json!({ "id": ID })).await);
+    assert_eq!(p.source, "official");
+    assert_eq!(p.version.as_deref(), Some("0.1.0"));
+    assert!(p.enabled);
+    // Another source cannot take it over.
+    let r = call(
+        &state,
+        method::PLUGINS_INSTALL,
+        json!({ "id": ID, "source": "third" }),
+    )
+    .await;
+    assert!(r.error.is_some(), "{r:?}");
+    // Official plugins may use the reserved prefix.
+    let p: PluginInfo = ok(call(
+        &state,
+        method::PLUGINS_INSTALL,
+        json!({ "id": "ge.javal.env.fakeoff" }),
+    )
+    .await);
+    assert_eq!(p.source, "official");
+    let list: PluginsResult = ok(call(&state, method::PLUGINS_LIST, Value::Null).await);
+    assert!(list.plugins.iter().all(|p| p.error.is_none()), "{list:?}");
+    // ... and can be removed again.
+    ok::<PluginInfo>(
+        call(
+            &state,
+            method::PLUGINS_REMOVE,
+            json!({ "id": "ge.javal.env.fakeoff" }),
+        )
+        .await,
+    );
+
+    // Update: nothing newer yet, then 0.2.0.
+    let p: PluginInfo = ok(call(&state, method::PLUGINS_UPDATE, json!({ "id": ID })).await);
+    assert!(p.warnings.iter().any(|w| w.contains("newest")), "{p:?}");
+    write_source(&src, &manifest("0.2.0", port));
+    let v2 = package(&official, &src, ID, "0.2.0");
+    publish(
+        &official,
+        &official_key,
+        2,
+        json!({}),
+        json!({ ID: { "versions": [v1.clone(), v2.clone()] } }),
+    );
+    let a: PluginsAvailableResult = ok(call(&state, method::PLUGINS_AVAILABLE, Value::Null).await);
+    let entry = a
+        .plugins
+        .iter()
+        .find(|p| p.id == ID && p.official)
+        .expect("listed");
+    assert!(entry.update);
+    assert_eq!(entry.installed_version.as_deref(), Some("0.1.0"));
+    let p: PluginInfo = ok(call(&state, method::PLUGINS_UPDATE, json!({ "id": ID })).await);
+    assert_eq!(p.version.as_deref(), Some("0.2.0"));
+
+    // A package that does more than its entry says, or does not match its
+    // hash, is refused and the installed copy stays.
+    write_source(
+        &src,
+        &manifest("0.3.0", port).replace(
+            "ports = [\"{settings.port}\"]",
+            "ports = [\"{settings.port}\", 4999]",
+        ),
+    );
+    let mut v3 = package(&official, &src, ID, "0.3.0");
+    v3["permissions"]["ports"] = json!([port]);
+    publish(
+        &official,
+        &official_key,
+        3,
+        json!({}),
+        json!({ ID: { "versions": [v2.clone(), v3] } }),
+    );
+    let r = call(&state, method::PLUGINS_UPDATE, json!({ "id": ID })).await;
+    assert!(
+        r.error
+            .as_ref()
+            .is_some_and(|e| e.message.contains("more than")),
+        "{r:?}"
+    );
+    write_source(&src, &manifest("0.3.0", port));
+    let mut v3 = package(&official, &src, ID, "0.3.0");
+    v3["artifact"]["sha256"] = json!("0".repeat(64));
+    publish(
+        &official,
+        &official_key,
+        4,
+        json!({}),
+        json!({ ID: { "versions": [v2, v3] } }),
+    );
+    let r = call(&state, method::PLUGINS_UPDATE, json!({ "id": ID })).await;
+    assert!(r.error.is_some(), "{r:?}");
+    let list: PluginsResult = ok(call(&state, method::PLUGINS_LIST, Value::Null).await);
+    let mine = list
+        .plugins
+        .iter()
+        .find(|p| p.id == ID)
+        .expect("still installed");
+    assert_eq!(mine.version.as_deref(), Some("0.2.0"));
+
+    // A third-party plugin gets its program from its own source.
+    let p: PluginInfo = ok(call(
+        &state,
+        method::PLUGINS_INSTALL,
+        json!({ "id": "dev.example.other" }),
+    )
+    .await);
+    assert_eq!(p.source, file_url(&third));
+    let r: InstallResult = ok(call(
+        &state,
+        method::VERSIONS_INSTALL,
+        json!({ "tool": "othertool" }),
+    )
+    .await);
+    assert!(r.downloaded);
+    assert!(Path::new(&r.installed.path).join("othertool.txt").is_file());
+
+    // Removing the source keeps its plugins; updates then fail clearly.
+    let s: PluginSourcesResult = ok(call(
+        &state,
+        method::PLUGINS_SOURCES_REMOVE,
+        json!({ "source": "third" }),
+    )
+    .await);
+    assert_eq!(s.sources.len(), 1);
+    let r = call(
+        &state,
+        method::PLUGINS_UPDATE,
+        json!({ "id": "dev.example.other" }),
+    )
+    .await;
+    assert!(
+        r.error
+            .as_ref()
+            .is_some_and(|e| e.message.contains("no longer a plugin source")),
+        "{r:?}"
+    );
+    // Its program is not fetched from the official registry instead.
+    std::fs::remove_dir_all(paths.versions_dir().join("othertool")).expect("rm tool");
+    let r = call(
+        &state,
+        method::VERSIONS_INSTALL,
+        json!({ "tool": "othertool" }),
+    )
+    .await;
+    assert!(
+        r.error
+            .as_ref()
+            .is_some_and(|e| e.message.contains("no longer a plugin source")),
+        "{r:?}"
+    );
+
+    // When the official registry cannot be read, an id another source also
+    // offers is not installed from there unless that source is named.
+    ok::<PluginSourcesResult>(
+        call(
+            &state,
+            method::PLUGINS_SOURCES_ADD,
+            json!({ "url": file_url(&third), "key": third_hex }),
+        )
+        .await,
+    );
+    ok::<PluginInfo>(call(&state, method::PLUGINS_REMOVE, json!({ "id": ID })).await);
+    std::fs::remove_file(official.join("index.json.sig")).expect("break official");
+    let r = call(&state, method::PLUGINS_INSTALL, json!({ "id": ID })).await;
+    assert!(
+        r.error
+            .as_ref()
+            .is_some_and(|e| e.message.contains("official registry could not be read")),
+        "{r:?}"
+    );
+    let a: PluginsAvailableResult = ok(call(&state, method::PLUGINS_AVAILABLE, Value::Null).await);
+    assert!(
+        a.problems.iter().any(|p| p.starts_with("official")),
+        "{:?}",
+        a.problems
+    );
+    assert!(a.plugins.iter().any(|p| p.id == ID && !p.official));
+    let p: PluginInfo = ok(call(
+        &state,
+        method::PLUGINS_INSTALL,
+        json!({ "id": ID, "source": file_url(&third) }),
+    )
+    .await);
+    assert_eq!(p.source, file_url(&third));
+    state.supervisor().stop_all(false).await;
 }

@@ -43,6 +43,10 @@ pub struct Config {
     pub php: PhpConfig,
     #[serde(default)]
     pub services: ServicesConfig,
+    /// Plugin sources added by the user, each with the one key that must
+    /// sign its index.
+    #[serde(default)]
+    pub plugin_sources: Vec<PluginSource>,
     /// Values chosen for module settings, by module id:
     /// `[module_settings."dev.example.mailpit"] smtp_port = 2525`.
     #[serde(default)]
@@ -50,6 +54,26 @@ pub struct Config {
         String,
         std::collections::BTreeMap<String, crate::plugin::SettingValue>,
     >,
+}
+
+/// A third-party plugin registry: `[[plugin_sources]] url, key, name`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginSource {
+    /// Base URL (`https://` or `file://`); `index.json` lives under it.
+    pub url: String,
+    /// Hex Ed25519 public key that signs this source's index.
+    pub key: String,
+    /// Name shown next to its plugins.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+impl PluginSource {
+    /// The URL with exactly one trailing `/`.
+    pub fn base(&self) -> String {
+        format!("{}/", self.url.trim().trim_end_matches('/'))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

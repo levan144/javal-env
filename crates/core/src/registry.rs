@@ -61,7 +61,8 @@ pub enum RegistryError {
 
 /// The registry index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+// Unknown top-level keys are ignored so a newer registry (with new
+// sections) stays readable by older builds.
 pub struct Index {
     pub schema: u32,
     /// Increases with every published index.
@@ -70,6 +71,42 @@ pub struct Index {
     pub expires: u64,
     #[serde(default)]
     pub tools: BTreeMap<String, ToolEntry>,
+    /// Plugins this registry offers, by plugin id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugins: BTreeMap<String, PluginEntry>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginEntry {
+    #[serde(default)]
+    pub versions: Vec<PluginVersion>,
+}
+
+/// One published plugin version: what the marketplace shows, and the
+/// package (a zip of the plugin folder, the same on every platform).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginVersion {
+    pub version: String,
+    /// Plugin format; this build installs only [`crate::plugin::API_VERSION`].
+    pub api: u32,
+    pub name: String,
+    #[serde(default)]
+    pub description: crate::module::LocalText,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub license: Option<String>,
+    #[serde(default)]
+    pub homepage: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Same meaning as in the manifest; empty means all.
+    #[serde(default)]
+    pub platforms: Vec<String>,
+    /// What it does with default settings; the package must match.
+    #[serde(default)]
+    pub permissions: crate::rpc::PluginPermissions,
+    pub artifact: Artifact,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,9 +269,95 @@ pub fn verify_index(
     Ok(index)
 }
 
+/// Size, hash and URL rules shared by tool archives and plugin packages.
+fn check_artifact(what: &str, a: &Artifact) -> Result<(), RegistryError> {
+    let bad = |msg: String| Err(RegistryError::BadIndex(msg));
+    if a.sha256.len() != 64
+        || !a
+            .sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return bad(format!("{what}: sha256 must be 64 lowercase hex chars"));
+    }
+    if a.size == 0 || a.size > MAX_ARCHIVE_BYTES {
+        return bad(format!("{what}: size {} out of range", a.size));
+    }
+    let relative = !a.url.contains("://");
+    let unsafe_relative = a.url.contains(['\\', '%', '?', '#', ':'])
+        || a.url
+            .split('/')
+            .any(|p| p.is_empty() || p == ".." || p == ".");
+    if relative && unsafe_relative {
+        return bad(format!("{what}: relative url must stay under the registry"));
+    }
+    if !relative && !a.url.starts_with("https://") {
+        return bad(format!("{what}: url must use https"));
+    }
+    Ok(())
+}
+
+/// Largest plugin package a registry may list.
+pub const MAX_PLUGIN_BYTES: u64 = 8 * 1024 * 1024;
+
+fn runs_on(platforms: &[String], platform: &str) -> bool {
+    let os = platform.split('-').next().unwrap_or(platform);
+    platforms.is_empty() || platforms.iter().any(|p| p == platform || p == os)
+}
+
 impl Index {
+    /// Plugin versions installable here (this plugin format, this
+    /// platform), highest first.
+    pub fn plugin_versions(&self, id: &str, platform: &str) -> Vec<&PluginVersion> {
+        let mut out: Vec<(Version, &PluginVersion)> = self
+            .plugins
+            .get(id)
+            .map(|p| {
+                p.versions
+                    .iter()
+                    .filter(|v| {
+                        v.api == crate::plugin::API_VERSION && runs_on(&v.platforms, platform)
+                    })
+                    .filter_map(|v| Version::parse(&v.version).map(|parsed| (parsed, v)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort_by(|a, b| b.0.cmp(&a.0));
+        out.into_iter().map(|(_, v)| v).collect()
+    }
+
+    /// The highest installable version of plugin `id` matching `request`.
+    pub fn find_plugin(
+        &self,
+        id: &str,
+        request: &VersionRequest,
+        platform: &str,
+    ) -> Option<&PluginVersion> {
+        self.plugin_versions(id, platform)
+            .into_iter()
+            .find(|v| Version::parse(&v.version).is_some_and(|p| request.matches(&p)))
+    }
+
     fn validate(&self) -> Result<(), RegistryError> {
         let bad = |msg: String| Err(RegistryError::BadIndex(msg));
+        for (id, entry) in &self.plugins {
+            if !crate::module::is_valid_id(id) {
+                return bad(format!("invalid plugin id `{id}`"));
+            }
+            for v in &entry.versions {
+                if Version::parse(&v.version).is_none() || !is_valid_name(&v.version) {
+                    return bad(format!("invalid version `{}` for plugin {id}", v.version));
+                }
+                let what = format!("plugin {id} {}", v.version);
+                check_artifact(&what, &v.artifact)?;
+                if v.artifact.size > MAX_PLUGIN_BYTES {
+                    return bad(format!("{what}: packages are at most 8 MiB"));
+                }
+                if v.name.trim().is_empty() || v.name.len() > 64 {
+                    return bad(format!("{what}: name must be 1-64 bytes"));
+                }
+            }
+        }
         for (tool, entry) in &self.tools {
             if !is_valid_name(tool) {
                 return bad(format!("invalid tool name `{tool}`"));
@@ -244,31 +367,7 @@ impl Index {
                     return bad(format!("invalid version `{}` for {tool}", v.version));
                 }
                 for (platform, a) in &v.platforms {
-                    let what = format!("{tool} {} ({platform})", v.version);
-                    if a.sha256.len() != 64
-                        || !a
-                            .sha256
-                            .bytes()
-                            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-                    {
-                        return bad(format!("{what}: sha256 must be 64 lowercase hex chars"));
-                    }
-                    if a.size == 0 || a.size > MAX_ARCHIVE_BYTES {
-                        return bad(format!("{what}: size {} out of range", a.size));
-                    }
-                    let relative = !a.url.contains("://");
-                    // Relative URLs: plain `a/b.zip` segments only, so no
-                    // encoding, backslash or drive trick can leave the registry.
-                    let unsafe_relative = a.url.contains(['\\', '%', '?', '#', ':'])
-                        || a.url
-                            .split('/')
-                            .any(|p| p.is_empty() || p == ".." || p == ".");
-                    if relative && unsafe_relative {
-                        return bad(format!("{what}: relative url must stay under the registry"));
-                    }
-                    if !relative && !a.url.starts_with("https://") {
-                        return bad(format!("{what}: url must use https"));
-                    }
+                    check_artifact(&format!("{tool} {} ({platform})", v.version), a)?;
                 }
             }
         }
@@ -363,6 +462,70 @@ mod tests {
 
     fn sig_bytes(index: &[u8], k: &SigningKey) -> Vec<u8> {
         serde_json::to_vec(&sign(index, k, None)).expect("json")
+    }
+
+    fn plugin_index(versions: serde_json::Value) -> Result<Index, RegistryError> {
+        let index: Index = serde_json::from_value(serde_json::json!({
+            "schema": 1, "serial": 1, "expires": 10,
+            "plugins": { "dev.example.mail": { "versions": versions } }
+        }))
+        .map_err(|e| RegistryError::BadIndex(e.to_string()))?;
+        index.validate()?;
+        Ok(index)
+    }
+
+    #[test]
+    fn plugin_entries_are_checked_and_filtered() {
+        let sha = "b".repeat(64);
+        let v = |version: &str, api: u32, platforms: serde_json::Value, url: &str| {
+            serde_json::json!({
+                "version": version, "api": api, "name": "Mail",
+                "platforms": platforms,
+                "artifact": { "url": url, "sha256": sha, "size": 100 }
+            })
+        };
+        let index = plugin_index(serde_json::json!([
+            v("1.0.0", 1, serde_json::json!([]), "p/mail-1.0.0.zip"),
+            v("1.2.0", 1, serde_json::json!(["linux"]), "p/mail-1.2.0.zip"),
+            v("2.0.0", 2, serde_json::json!([]), "p/mail-2.0.0.zip"),
+            v(
+                "1.1.0",
+                1,
+                serde_json::json!(["windows-x86_64"]),
+                "p/mail-1.1.0.zip"
+            ),
+        ]))
+        .expect("valid");
+        let any = VersionRequest::parse("latest").expect("req");
+        // Newest of this plugin format for the platform.
+        let found = index
+            .find_plugin("dev.example.mail", &any, PLATFORM)
+            .expect("found");
+        assert_eq!(found.version, "1.1.0");
+        let found = index
+            .find_plugin("dev.example.mail", &any, "linux-x86_64")
+            .expect("found");
+        assert_eq!(found.version, "1.2.0");
+        assert!(
+            index
+                .find_plugin("dev.example.none", &any, PLATFORM)
+                .is_none()
+        );
+
+        for bad in [
+            v("1.0.0", 1, serde_json::json!([]), "../x.zip"),
+            v("1.0.0", 1, serde_json::json!([]), "http://x/a.zip"),
+            v("x", 1, serde_json::json!([]), "a.zip"),
+        ] {
+            assert!(plugin_index(serde_json::json!([bad])).is_err());
+        }
+        let mut big = v("1.0.0", 1, serde_json::json!([]), "a.zip");
+        big["artifact"]["size"] = serde_json::json!(MAX_PLUGIN_BYTES + 1);
+        assert!(plugin_index(serde_json::json!([big])).is_err());
+        // Fields added by newer registries are ignored.
+        let mut unknown = v("1.0.0", 1, serde_json::json!([]), "a.zip");
+        unknown["icon"] = serde_json::json!("x");
+        assert!(plugin_index(serde_json::json!([unknown])).is_ok());
     }
 
     #[test]

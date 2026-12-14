@@ -75,7 +75,7 @@ impl std::str::FromStr for Level {
 
 /// Level each tool needs. A tool missing here needs [`Level::Full`], so a
 /// new tool is never offered at a lower level by mistake.
-const NEEDS: [(&str, Level); 31] = [
+const NEEDS: [(&str, Level); 37] = [
     ("status", Level::Read),
     ("list_services", Level::Read),
     ("service_logs", Level::Read),
@@ -88,6 +88,8 @@ const NEEDS: [(&str, Level); 31] = [
     ("hosts_status", Level::Read),
     ("list_plugins", Level::Read),
     ("module_settings", Level::Read),
+    ("list_available_plugins", Level::Read),
+    ("list_plugin_sources", Level::Read),
     ("start_service", Level::Change),
     ("stop_service", Level::Change),
     ("restart_service", Level::Change),
@@ -107,6 +109,10 @@ const NEEDS: [(&str, Level); 31] = [
     ("uninstall_hosts_helper", Level::Full),
     ("install_plugin_folder", Level::Full),
     ("remove_plugin", Level::Full),
+    ("install_plugin", Level::Full),
+    ("update_plugin", Level::Full),
+    ("add_plugin_source", Level::Full),
+    ("remove_plugin_source", Level::Full),
 ];
 
 pub fn needs(tool: &str) -> Level {
@@ -175,6 +181,41 @@ pub struct SiteArg {
 pub struct PluginFolderArg {
     /// Absolute path of a folder with plugin.toml on this computer.
     pub path: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PluginInstallArg {
+    /// Plugin id as `list_available_plugins` shows it.
+    pub id: String,
+    /// Version such as `1.2` or `1.2.3`; the newest if omitted.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Source name or URL; needed only when several sources offer the id.
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PluginIdArg {
+    /// Plugin id as `list_plugins` shows it.
+    pub id: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PluginSourceAddArg {
+    /// https:// base URL holding index.json and index.json.sig.
+    pub url: String,
+    /// Hex Ed25519 public key the source signs its index with.
+    pub key: String,
+    /// Short name shown next to its plugins.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PluginSourceArg {
+    /// Source name or URL as `list_plugin_sources` shows it.
+    pub source: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -654,6 +695,116 @@ impl JavalEnvMcp {
             "remove_plugin",
             method::PLUGINS_REMOVE,
             json!({ "id": a.id, "purge": a.purge }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "List plugins the official registry and the user's plugin sources offer: newest version, source, permissions (ports, commands, setup steps), installed version and whether an update is available.",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn list_available_plugins(&self) -> Result<CallToolResult, McpError> {
+        self.simple(
+            "list_available_plugins",
+            method::PLUGINS_AVAILABLE,
+            Value::Null,
+        )
+        .await
+    }
+
+    #[tool(
+        description = "List plugin sources: the official registry and registries the user added, with their signing keys.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn list_plugin_sources(&self) -> Result<CallToolResult, McpError> {
+        self.simple(
+            "list_plugin_sources",
+            method::PLUGINS_SOURCES_LIST,
+            Value::Null,
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Download, verify (signature, size, SHA-256, permissions) and install a plugin from a registry. Its programs run with the user's rights; show the user its permissions from list_available_plugins first.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn install_plugin(
+        &self,
+        Parameters(a): Parameters<PluginInstallArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.simple(
+            "install_plugin",
+            method::PLUGINS_INSTALL,
+            json!({ "id": a.id, "version": a.version, "source": a.source }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Install the newest version of a plugin from the source it came from; its running services restart.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn update_plugin(
+        &self,
+        Parameters(a): Parameters<PluginIdArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.simple(
+            "update_plugin",
+            method::PLUGINS_UPDATE,
+            json!({ "id": a.id }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Add a third-party plugin source. Only plugins signed with its key are accepted from it, and it cannot offer official (ge.javal.*) ids. Add only sources the user asked for.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn add_plugin_source(
+        &self,
+        Parameters(a): Parameters<PluginSourceAddArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.simple(
+            "add_plugin_source",
+            method::PLUGINS_SOURCES_ADD,
+            json!({ "url": a.url, "key": a.key, "name": a.name }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Remove a user-added plugin source. Plugins installed from it stay but get no updates.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn remove_plugin_source(
+        &self,
+        Parameters(a): Parameters<PluginSourceArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.simple(
+            "remove_plugin_source",
+            method::PLUGINS_SOURCES_REMOVE,
+            json!({ "source": a.source }),
         )
         .await
     }

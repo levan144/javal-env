@@ -2,6 +2,8 @@
 
 #![deny(unsafe_code)]
 
+mod pack;
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -17,10 +19,12 @@ use javal_env_core::resolve::resolve_binary;
 use javal_env_core::rpc::{
     AvailableResult, DbCreateParams, DbCredentials, DbPasswordParams, Event, HostsStatus,
     InstallParams, InstallResult, InstalledResult, LogsParams, LogsResult, ModuleInfo,
-    ModuleParams, ModuleSettings, ModuleSettingsPatch, ModulesResult, PluginInfo,
-    PluginInstallLocalParams, PluginRemoveParams, PluginsResult, RemoveParams, ServiceInfo,
-    ServiceParams, ServicesResult, Settings, SettingsPatch, SiteAddParams, SiteInfo, SiteParams,
-    SiteRemoved, SitesResult, StatusResult, TlsStatus, ToolFilter, TopicsParams, method, topic,
+    ModuleParams, ModuleSettings, ModuleSettingsPatch, ModulesResult, PluginIdParams, PluginInfo,
+    PluginInstallLocalParams, PluginInstallParams, PluginRemoveParams, PluginSourceAddParams,
+    PluginSourceRemoveParams, PluginSourcesResult, PluginsAvailableResult, PluginsResult,
+    RemoveParams, ServiceInfo, ServiceParams, ServicesResult, Settings, SettingsPatch,
+    SiteAddParams, SiteInfo, SiteParams, SiteRemoved, SitesResult, StatusResult, TlsStatus,
+    ToolFilter, TopicsParams, method, topic,
 };
 use serde_json::Value;
 
@@ -170,13 +174,42 @@ enum Cmd {
 enum PluginCmd {
     /// List installed plugins and whether they load.
     List,
-    /// Install or update a plugin from a folder (for plugin authors).
+    /// Plugins the official registry and your sources offer.
+    #[command(alias = "available")]
+    Search {
+        /// Only plugins whose id, name or description contains this.
+        query: Option<String>,
+    },
+    /// Install a plugin: `jve plugin install dev.example.mailpit[@1.2]`, or a
+    /// folder with `--dev` (unsigned, for plugin authors).
     Install {
-        /// Folder with plugin.toml.
-        path: PathBuf,
-        /// Confirm that the plugin is unsigned and comes from this computer.
+        /// Plugin id (optionally `@version`), or a folder with `--dev`.
+        target: String,
+        /// Install the unsigned plugin in this folder.
         #[arg(long)]
         dev: bool,
+        /// Source URL or name, when several sources offer the id.
+        #[arg(long, conflicts_with = "dev")]
+        source: Option<String>,
+    },
+    /// Install the newest version from the source a plugin came from.
+    Update { id: String },
+    /// Plugin sources: registries besides the official one.
+    Source {
+        #[command(subcommand)]
+        action: SourceCmd,
+    },
+    /// Zip a plugin folder for a registry and print its index entry.
+    Pack {
+        /// Folder with plugin.toml.
+        path: PathBuf,
+        /// Where to write the zip; `<id>-<version>.zip` here if omitted.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// URL for the entry, relative to the registry or https://;
+        /// `plugins/<id>/<file name>` if omitted.
+        #[arg(long)]
+        url: Option<String>,
     },
     /// Stop a plugin's services and delete it.
     #[command(alias = "rm")]
@@ -204,6 +237,29 @@ enum PluginCmd {
         /// `key=value` pairs.
         #[arg(required = true, value_parser = parse_key_value)]
         values: Vec<(String, String)>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SourceCmd {
+    /// List plugin sources.
+    List,
+    /// Add a source. Only plugins signed with its key are accepted from it.
+    Add {
+        /// Base URL holding index.json and index.json.sig.
+        url: String,
+        /// Hex Ed25519 public key of the source.
+        #[arg(long)]
+        key: String,
+        /// Short name shown next to its plugins.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Remove a source (its plugins stay installed but get no updates).
+    #[command(alias = "rm")]
+    Remove {
+        /// URL or name.
+        source: String,
     },
 }
 
@@ -838,7 +894,9 @@ async fn plugin_cmd(
                 Some(p) => p,
                 None => std::env::current_dir()?,
             };
-            match javal_env_core::plugin::lint(&dir) {
+            // Publishers lint official plugins too, so the reserved id
+            // prefix is allowed here; installs check it again.
+            match javal_env_core::plugin::lint(&dir, true) {
                 Ok(m) => {
                     if json {
                         println!("{}", serde_json::json!({ "ok": true, "id": m.id }));
@@ -886,17 +944,134 @@ async fn plugin_cmd(
             }
             Ok(ExitCode::SUCCESS)
         }
-        PluginCmd::Install { path, dev } => {
-            if !dev {
-                anyhow::bail!(
-                    "only local folders can be installed for now; add --dev to install this \
-                     unsigned plugin from {}",
-                    path.display()
+        PluginCmd::Search { query } => {
+            let mut c = client(endpoint).await?;
+            let r: PluginsAvailableResult =
+                c.call_as(method::PLUGINS_AVAILABLE, Value::Null).await?;
+            let q = query.map(|q| q.to_lowercase());
+            let hits: Vec<_> = r
+                .plugins
+                .iter()
+                .filter(|p| {
+                    q.as_deref().is_none_or(|q| {
+                        p.id.to_lowercase().contains(q)
+                            || p.name.to_lowercase().contains(q)
+                            || p.description.to_lowercase().contains(q)
+                    })
+                })
+                .collect();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "plugins": hits, "problems": r.problems })
+                );
+            } else {
+                for p in &r.problems {
+                    eprintln!("warning: {p}");
+                }
+                if hits.is_empty() {
+                    println!("no plugins found");
+                }
+                for p in hits {
+                    let state = match (&p.installed_version, p.update) {
+                        (Some(_), true) => "update",
+                        (Some(_), false) => "installed",
+                        (None, _) => "",
+                    };
+                    println!(
+                        "{:<32} {:<10} {:<10} {:<9} {}",
+                        p.id, p.version, p.source, state, p.name
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        PluginCmd::Install {
+            target,
+            dev: false,
+            source,
+        } => {
+            let (id, version) = match target.split_once('@') {
+                Some((id, v)) => (id.to_owned(), Some(v.to_owned())),
+                None => (target.clone(), None),
+            };
+            if Path::new(&target).is_dir() || target.contains(['/', '\\']) {
+                bail!(
+                    "{target} looks like a folder; add --dev to install an unsigned plugin folder"
                 );
             }
-            let path = std::path::absolute(&path)?;
-            let m = javal_env_core::plugin::lint(&path).map_err(|e| anyhow::anyhow!(e))?;
-            let perms = permissions_text(&m);
+            let mut c = client(endpoint).await?;
+            let p: PluginInfo = c
+                .call_as(
+                    method::PLUGINS_INSTALL,
+                    serde_json::to_value(PluginInstallParams {
+                        id,
+                        version,
+                        source,
+                    })?,
+                )
+                .await?;
+            print_installed(&p, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        PluginCmd::Update { id } => {
+            let mut c = client(endpoint).await?;
+            let p: PluginInfo = c
+                .call_as(
+                    method::PLUGINS_UPDATE,
+                    serde_json::to_value(PluginIdParams { id })?,
+                )
+                .await?;
+            print_installed(&p, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        PluginCmd::Source { action } => {
+            let mut c = client(endpoint).await?;
+            let r: PluginSourcesResult = match action {
+                SourceCmd::List => c.call_as(method::PLUGINS_SOURCES_LIST, Value::Null).await?,
+                SourceCmd::Add { url, key, name } => {
+                    c.call_as(
+                        method::PLUGINS_SOURCES_ADD,
+                        serde_json::to_value(PluginSourceAddParams { url, key, name })?,
+                    )
+                    .await?
+                }
+                SourceCmd::Remove { source } => {
+                    c.call_as(
+                        method::PLUGINS_SOURCES_REMOVE,
+                        serde_json::to_value(PluginSourceRemoveParams { source })?,
+                    )
+                    .await?
+                }
+            };
+            if json {
+                println!("{}", serde_json::to_string(&r)?);
+            } else {
+                for s in &r.sources {
+                    println!(
+                        "{:<12} {} {}",
+                        s.name,
+                        s.url,
+                        if s.official {
+                            "(built-in keys)"
+                        } else {
+                            &s.key
+                        }
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        PluginCmd::Pack { path, out, url } => {
+            let entry = pack::pack(&path, out.as_deref(), url.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&entry)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        PluginCmd::Install {
+            target, dev: true, ..
+        } => {
+            let path = std::path::absolute(PathBuf::from(&target))?;
+            let m = javal_env_core::plugin::lint(&path, false).map_err(|e| anyhow::anyhow!(e))?;
             if !json {
                 println!(
                     "{} {} (unsigned, from {})",
@@ -904,7 +1079,6 @@ async fn plugin_cmd(
                     m.version.as_deref().unwrap_or("?"),
                     path.display()
                 );
-                println!("{perms}");
             }
             let mut c = client(endpoint).await?;
             let p: PluginInfo = c
@@ -915,19 +1089,7 @@ async fn plugin_cmd(
                     })?,
                 )
                 .await?;
-            if json {
-                println!("{}", serde_json::to_string(&p)?);
-            } else {
-                for w in &p.warnings {
-                    eprintln!("warning: {w}");
-                }
-                println!(
-                    "installed {} {}; it is {}",
-                    p.name,
-                    p.version.as_deref().unwrap_or(""),
-                    if p.enabled { "on" } else { "off" }
-                );
-            }
+            print_installed(&p, json)?;
             Ok(ExitCode::SUCCESS)
         }
         PluginCmd::Remove { id, purge } => {
@@ -988,9 +1150,28 @@ async fn plugin_cmd(
     }
 }
 
-/// What a plugin will do, as printed before it is installed.
-fn permissions_text(m: &javal_env_core::module::Manifest) -> String {
-    let ports: Vec<u16> = m.services.iter().flat_map(|s| s.ports.clone()).collect();
+fn print_installed(p: &PluginInfo, json: bool) -> anyhow::Result<()> {
+    if json {
+        println!("{}", serde_json::to_string(p)?);
+        return Ok(());
+    }
+    for w in &p.warnings {
+        eprintln!("warning: {w}");
+    }
+    println!(
+        "installed {} {} from {}; it is {}",
+        p.name,
+        p.version.as_deref().unwrap_or(""),
+        p.source,
+        if p.enabled { "on" } else { "off" }
+    );
+    println!("{}", permissions_text(&p.permissions));
+    Ok(())
+}
+
+/// What a plugin will do, as printed around an install.
+fn permissions_text(m: &javal_env_core::rpc::PluginPermissions) -> String {
+    let ports = &m.ports;
     let mut out = Vec::new();
     if !ports.is_empty() {
         out.push(format!(
@@ -1005,10 +1186,10 @@ fn permissions_text(m: &javal_env_core::module::Manifest) -> String {
     if !m.binaries.is_empty() {
         out.push(format!("  adds commands {}", m.binaries.join(", ")));
     }
-    if m.services.iter().any(|s| s.outlive) {
+    if m.keeps_running {
         out.push("  keeps running after Javal Env exits".to_owned());
     }
-    let steps: usize = m.services.iter().map(|s| s.init.len()).sum();
+    let steps = m.setup_steps;
     if steps > 0 {
         out.push(format!(
             "  runs {steps} setup step(s) before its first start"
@@ -1436,6 +1617,38 @@ mod tests {
                 action: PluginCmd::Install { dev: true, .. }
             }
         ));
+        let c = Cli::try_parse_from(["jve", "plugin", "install", "a.b.c@1.2"]).expect("id");
+        assert!(matches!(
+            c.command,
+            Cmd::Plugin {
+                action: PluginCmd::Install { dev: false, .. }
+            }
+        ));
+        let c = Cli::try_parse_from([
+            "jve",
+            "plugin",
+            "source",
+            "add",
+            "https://x/",
+            "--key",
+            "ab",
+            "--name",
+            "x",
+        ])
+        .expect("source add");
+        assert!(matches!(
+            c.command,
+            Cmd::Plugin {
+                action: PluginCmd::Source {
+                    action: SourceCmd::Add { .. }
+                }
+            }
+        ));
+        assert!(Cli::try_parse_from(["jve", "plugin", "source", "add", "https://x/"]).is_err());
+        assert!(
+            Cli::try_parse_from(["jve", "plugin", "install", "./p", "--dev", "--source", "x"])
+                .is_err()
+        );
         let c = Cli::try_parse_from(["jve", "plugin", "rm", "a.b.c", "--purge"]).expect("rm");
         assert!(matches!(
             c.command,

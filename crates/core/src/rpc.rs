@@ -96,6 +96,15 @@ pub mod method {
     /// Stop a plugin's services and delete it. Params:
     /// [`super::PluginRemoveParams`]. Result: [`super::PluginInfo`] (as it was).
     pub const PLUGINS_REMOVE: &str = "plugins.remove";
+    /// Plugins the official registry and the user's sources offer.
+    pub const PLUGINS_AVAILABLE: &str = "plugins.available";
+    /// Download, verify and install a plugin from a registry.
+    pub const PLUGINS_INSTALL: &str = "plugins.install";
+    /// Install the newest version from the source a plugin came from.
+    pub const PLUGINS_UPDATE: &str = "plugins.update";
+    pub const PLUGINS_SOURCES_LIST: &str = "plugins.sources.list";
+    pub const PLUGINS_SOURCES_ADD: &str = "plugins.sources.add";
+    pub const PLUGINS_SOURCES_REMOVE: &str = "plugins.sources.remove";
     /// A module's settings with their current values. Params:
     /// [`super::ModuleParams`]. Result: [`super::ModuleSettings`].
     pub const MODULES_SETTINGS: &str = "modules.settings";
@@ -345,6 +354,7 @@ pub struct ModuleParams {
 
 /// What a plugin will do on this computer, shown before it is installed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PluginPermissions {
     /// Ports its services listen on (127.0.0.1 only).
     pub ports: Vec<u16>,
@@ -390,6 +400,84 @@ pub struct PluginsResult {
 pub struct PluginInstallLocalParams {
     /// Absolute path of the plugin folder.
     pub path: String,
+}
+
+/// A plugin a registry offers (its newest version that runs here).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AvailablePlugin {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub author: Option<String>,
+    pub license: Option<String>,
+    pub homepage: Option<String>,
+    pub category: Option<String>,
+    /// Display name of the source (`official` for the official registry).
+    pub source: String,
+    /// Base URL of the source.
+    pub source_url: String,
+    pub official: bool,
+    pub permissions: PluginPermissions,
+    /// The version installed now, if any.
+    pub installed_version: Option<String>,
+    /// A newer version than the installed one, from the same source.
+    pub update: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginsAvailableResult {
+    pub plugins: Vec<AvailablePlugin>,
+    /// Sources that could not be read (the others are still listed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginInstallParams {
+    pub id: String,
+    /// Version request (`1.2`, `1.2.3`, `latest`); default latest.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Source URL or name; needed only when several sources list the id.
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginIdParams {
+    pub id: String,
+}
+
+/// A plugin registry the daemon reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginSourceInfo {
+    pub name: String,
+    pub url: String,
+    /// Hex public key; empty for the official registry (its keys are built in).
+    pub key: String,
+    pub official: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginSourcesResult {
+    pub sources: Vec<PluginSourceInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginSourceAddParams {
+    /// `https://` (or `file://`) base URL holding `index.json` and `index.json.sig`.
+    pub url: String,
+    /// Hex Ed25519 public key that signs the source's index.
+    pub key: String,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginSourceRemoveParams {
+    /// URL or name of the source.
+    pub source: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

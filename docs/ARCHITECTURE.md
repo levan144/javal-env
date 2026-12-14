@@ -46,7 +46,8 @@ are split out once their boundaries are stable.
   `sites.add`, `sites.remove`, `tls.status`, `tls.trust`, `tls.untrust`, `hosts.status`, `hosts.sync`,
   `helper.install`, `helper.uninstall`, `events.subscribe`, `events.unsubscribe`,
   `metrics.history`, `plugins.list`, `plugins.inspect_local`, `plugins.install_local`, `plugins.remove`,
-  `modules.settings`, `modules.set_settings`.
+  `plugins.available`, `plugins.install`, `plugins.update`, `plugins.sources.list`,
+  `plugins.sources.add`, `plugins.sources.remove`, `modules.settings`, `modules.set_settings`.
 - Error codes beyond JSON-RPC's own: `-32001` registry, `-32002` not found, `-32003`
   install failed, `-32004` module is off, `-32005` port in use.
 
@@ -204,12 +205,54 @@ still stopped), switches it off and deletes the folder; `purge` also deletes its
 services' state folders and saved settings. `modules.set_settings` checks every value
 against its definition, checks the manifest still loads, saves only the values the user
 chose (defaults stay defaults, so a newer plugin's defaults apply), and restarts the
-module's running services; one that fails is reported in `problems`. Signed plugin sources
-follow in 5b.
+module's running services; one that fails is reported in `problems`.
 
-CLI: `jve plugin list|install|remove|lint|settings|set`. MCP: `list_plugins`,
-`module_settings` (read), `set_module_settings`, `inspect_plugin_folder` (change),
-`install_plugin_folder`, `remove_plugin` (full). The app gets its plugin pages in 5c.
+### Plugin registries
+
+Plugins are published in the same signed `index.json` as tool versions, under
+`plugins."<id>".versions`: `version`, `api`, `name`, `description`, `author`, `license`,
+`homepage`, `category`, `platforms`, `permissions` (ports, binaries, services,
+keeps_running, setup_steps) and `artifact` (zip of the plugin folder, at most 8 MiB,
+same URL, size and SHA-256 rules as tool archives). `jve plugin pack <dir>` writes a
+reproducible zip and prints that entry; `jve registry sign` signs the index.
+
+Sources:
+
+- The official registry (`[registry] url`, keys built in or in `trusted_keys`). Only it
+  may offer ids under `ge.javal.`; plugins installed from it are recorded as `official`
+  and may use the `ge.javal.env.` prefix.
+- User-added sources, `[[plugin_sources]] url, key, name` in `config.toml`
+  (`plugins.sources.add`, `jve plugin source add <url> --key <hex>`). Each is verified
+  only with its own key, never the official keys and never another source's, and keeps
+  its own rollback serial. `https://` (or `file://` for mirrors) only. Reserved ids it
+  lists are ignored and reported in `problems`.
+- Local folders (`--dev`), unsigned, as above.
+
+`plugins.available` lists the newest installable version (plugin format `api = 1`, this
+platform) of every plugin from every source, with the installed version and whether a
+newer one exists from the same source; a source that cannot be read is reported in
+`problems` and the rest are still listed. `plugins.install {id, version?, source?}` picks
+the named source, else the official registry when it offers the id, else the only source
+that does (several: an error asking to choose). It downloads into `<data>/tmp`, checks
+size and SHA-256 against the signed entry, unpacks, lints, and refuses the package unless
+its id, version and permissions are exactly what the entry (and so the marketplace)
+showed. Then it goes through the same install path as a folder, recording the source in
+`.javal-env-plugin.json`. A plugin installed from one registry cannot be replaced from
+another (remove it first), so a second source cannot take over its updates.
+`plugins.update {id}` installs the newest version from the recorded source and returns
+the current one with a warning when nothing is newer. Removing a source keeps its
+plugins; their updates then fail with a clear message.
+
+Tools of a plugin installed from a user-added source (`versions.install <tool>`) are
+downloaded from that source's own `tools` block and verified with its key; every other
+tool comes from the official registry.
+
+CLI: `jve plugin list|search|install|update|remove|lint|pack|settings|set` and
+`jve plugin source list|add|remove`. MCP: `list_plugins`, `module_settings`,
+`list_available_plugins`, `list_plugin_sources` (read), `set_module_settings`,
+`inspect_plugin_folder` (change), `install_plugin_folder`, `install_plugin`,
+`update_plugin`, `add_plugin_source`, `remove_plugin_source`, `remove_plugin` (full).
+The app gets its plugin pages in 5c.
 
 ## Services
 

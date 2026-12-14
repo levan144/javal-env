@@ -428,7 +428,7 @@ fn render_files(
     if t.files.is_empty() {
         return Ok(());
     }
-    let Origin::Plugin { dir } = &m.origin else {
+    let Origin::Plugin { dir, .. } = &m.origin else {
         return Err(InstallError::Failed(format!(
             "{} lists template files but is not a plugin",
             m.name
