@@ -1,0 +1,85 @@
+// Plain helpers for the plugin pages, kept out of the components so they
+// can be tested.
+
+import type { AvailablePlugin, PluginPermissions, SettingInfo, SettingValue } from "./types";
+
+/** One line per thing a plugin will do, for the review before install. */
+export function permissionLines(p: PluginPermissions): string[] {
+  const out: string[] = [];
+  if (p.ports.length > 0) {
+    out.push(`Listens on 127.0.0.1 port${p.ports.length > 1 ? "s" : ""} ${p.ports.join(", ")}`);
+  }
+  if (p.binaries.length > 0) out.push(`Adds command${p.binaries.length > 1 ? "s" : ""} ${p.binaries.join(", ")}`);
+  if (p.services.length > 0) out.push(`Runs service${p.services.length > 1 ? "s" : ""} ${p.services.join(", ")}`);
+  if (p.setup_steps > 0) {
+    out.push(`Runs ${p.setup_steps} setup step${p.setup_steps > 1 ? "s" : ""} before its first start`);
+  }
+  if (p.keeps_running) out.push("Keeps running after Javal Env exits");
+  if (out.length === 0) out.push("No services, commands or ports");
+  return out;
+}
+
+/** Plugins matching a search text and category ("" = all), official first. */
+export function filterAvailable(list: AvailablePlugin[], query: string, category: string): AvailablePlugin[] {
+  const q = query.trim().toLowerCase();
+  return list
+    .filter((p) => !category || (p.category ?? "other") === category)
+    .filter(
+      (p) =>
+        !q ||
+        p.id.toLowerCase().includes(q) ||
+        p.name.toLowerCase().includes(q) ||
+        p.description.toLowerCase().includes(q),
+    )
+    .sort((a, b) => Number(b.official) - Number(a.official) || a.name.localeCompare(b.name));
+}
+
+/** Short label for where a plugin came from. */
+export function sourceLabel(source: string): string {
+  if (source === "official") return "Official";
+  if (source === "local") return "Local folder (unsigned)";
+  return source.replace(/^[a-z]+:\/\//, "").replace(/\/$/, "");
+}
+
+/**
+ * The value to send for a setting edited as text in the form, or an error
+ * message. The daemon checks again; this only gives quick feedback.
+ */
+export function parseSetting(s: SettingInfo, raw: string | boolean): { value: SettingValue } | { error: string } {
+  switch (s.kind) {
+    case "bool":
+      return { value: raw === true || raw === "true" };
+    case "port":
+    case "int": {
+      const text = String(raw).trim();
+      if (!/^-?\d+$/.test(text)) return { error: "Enter a whole number" };
+      const n = Number(text);
+      const min = s.kind === "port" ? Math.max(s.min ?? 1024, 1024) : s.min;
+      const max = s.kind === "port" ? Math.min(s.max ?? 65535, 65535) : s.max;
+      if (min !== null && n < min) return { error: `At least ${min}` };
+      if (max !== null && n > max) return { error: `At most ${max}` };
+      return { value: n };
+    }
+    case "choice":
+      return s.choices.includes(String(raw)) ? { value: String(raw) } : { error: "Pick one of the choices" };
+    default: {
+      const text = String(raw);
+      if (text.length > 256) return { error: "At most 256 characters" };
+      if (/[{}\u0000-\u001f]/.test(text)) return { error: "No braces or control characters" };
+      return { value: text };
+    }
+  }
+}
+
+/** Settings whose value differs from what is in effect now. */
+export function changedSettings(
+  settings: SettingInfo[],
+  edits: Record<string, SettingValue>,
+): Record<string, SettingValue> {
+  const out: Record<string, SettingValue> = {};
+  for (const s of settings) {
+    const v = edits[s.key];
+    if (v !== undefined && v !== s.value) out[s.key] = v;
+  }
+  return out;
+}

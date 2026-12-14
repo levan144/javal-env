@@ -4,12 +4,16 @@
 import type { Connection, LogBatch, Transport } from "./daemon";
 import { DaemonError } from "./daemon";
 import type {
+  AvailablePlugin,
   DaemonEvent,
   DbCredentials,
   HostsStatus,
   MetricSample,
   ModuleInfo,
+  PluginInfo,
+  PluginSourceInfo,
   ServiceInfo,
+  SettingInfo,
   SiteAddParams,
   SiteInfo,
   TlsStatus,
@@ -115,6 +119,96 @@ export function mockTransport(): Transport {
     m.enabled = on;
     for (const svc of services) if (svc.module === m.id) svc.module_enabled = on;
     return structuredClone(m);
+  };
+  // Plugins: two on offer, one installed.
+  const perms = (ports: number[], name: string, steps = 0) => ({
+    ports,
+    binaries: [name],
+    services: [name],
+    keeps_running: false,
+    setup_steps: steps,
+  });
+  const offeredPlugins: AvailablePlugin[] = [
+    {
+      id: "ge.javal.env.mailpit",
+      name: "Mailpit",
+      version: "1.1.0",
+      description: "Catches outgoing mail from your sites and shows it in the browser.",
+      author: "Javal",
+      license: "MIT",
+      homepage: "https://mailpit.axllent.org/",
+      category: "mail",
+      source: "official",
+      source_url: "https://registry.env.javal.ge/",
+      official: true,
+      permissions: perms([1025, 8025], "mailpit"),
+      installed_version: "1.0.0",
+      update: true,
+    },
+    {
+      id: "ge.javal.env.valkey",
+      name: "Valkey",
+      version: "8.0.1",
+      description: "Redis-compatible in-memory cache.",
+      author: "Javal",
+      license: "BSD-3-Clause",
+      homepage: null,
+      category: "cache",
+      source: "official",
+      source_url: "https://registry.env.javal.ge/",
+      official: true,
+      permissions: perms([6379], "valkey", 1),
+      installed_version: null,
+      update: false,
+    },
+  ];
+  const installedPlugins: PluginInfo[] = [
+    {
+      id: "ge.javal.env.mailpit",
+      name: "Mailpit",
+      version: "1.0.0",
+      author: "Javal",
+      license: "MIT",
+      description: "Catches outgoing mail from your sites and shows it in the browser.",
+      homepage: null,
+      source: "official",
+      enabled: true,
+      error: null,
+      permissions: perms([1025, 8025], "mailpit"),
+    },
+  ];
+  const pluginSources: PluginSourceInfo[] = [
+    { name: "official", url: "https://registry.env.javal.ge/", key: "", official: true },
+  ];
+  const pluginSettings: Record<string, SettingInfo[]> = {
+    "ge.javal.env.mailpit": [
+      { key: "smtp_port", kind: "port", label: "SMTP port", description: "Point your app's mailer here.", default: 1025, value: 1025, min: null, max: null, choices: [] },
+      { key: "ui_port", kind: "port", label: "Web UI port", description: "", default: 8025, value: 8025, min: null, max: null, choices: [] },
+      { key: "verbose", kind: "bool", label: "Verbose log", description: "", default: false, value: false, min: null, max: null, choices: [] },
+    ],
+  };
+  const installPlugin = (id: string): PluginInfo => {
+    const offer = offeredPlugins.find((p) => p.id === id);
+    if (!offer) throw new DaemonError({ code: -32002, message: `no plugin source offers ${id}` });
+    offer.installed_version = offer.version;
+    offer.update = false;
+    const info: PluginInfo = {
+      id,
+      name: offer.name,
+      version: offer.version,
+      author: offer.author,
+      license: offer.license,
+      description: offer.description,
+      homepage: offer.homepage,
+      source: offer.official ? "official" : offer.source_url,
+      enabled: true,
+      error: null,
+      permissions: offer.permissions,
+    };
+    const i = installedPlugins.findIndex((p) => p.id === id);
+    if (i >= 0) installedPlugins[i] = info;
+    else installedPlugins.push(info);
+    return structuredClone(info);
   };
   const superuser = (service: string) => (service === "postgresql" ? "postgres" : "root");
   const passwords: Record<string, string> = { root: "q8XkT2mVb7Lp4RwN9sHc3JdF", postgres: "Zt6Yp2Hn8Rk4Wm3Qx7Vb5Lc9" };
@@ -284,6 +378,53 @@ export function mockTransport(): Transport {
       return hostsStatus();
     },
     "helper.uninstall": () => ((helper = false), hostsStatus()),
+    "plugins.list": () => ({ plugins: structuredClone(installedPlugins) }),
+    "plugins.available": () => ({ plugins: structuredClone(offeredPlugins) }),
+    "plugins.install": async (p) => {
+      await new Promise((r) => setTimeout(r, 900));
+      return installPlugin(p.id);
+    },
+    "plugins.update": async (p) => {
+      await new Promise((r) => setTimeout(r, 900));
+      return installPlugin(p.id);
+    },
+    "plugins.remove": (p) => {
+      const i = installedPlugins.findIndex((x) => x.id === p.id);
+      if (i < 0) throw new DaemonError({ code: -32002, message: `plugin ${p.id} is not installed` });
+      const [gone] = installedPlugins.splice(i, 1);
+      const offer = offeredPlugins.find((x) => x.id === p.id);
+      if (offer) (offer.installed_version = null), (offer.update = false);
+      return gone;
+    },
+    "plugins.inspect_local": (p) => ({
+      ...structuredClone(installedPlugins[0]),
+      id: "dev.example.local",
+      name: "Local plugin",
+      version: "0.1.0",
+      source: "local",
+      description: `From ${p.path}`,
+    }),
+    "plugins.install_local": () => {
+      throw new DaemonError({ code: -32602, message: "the mock cannot install folders" });
+    },
+    "plugins.sources.list": () => ({ sources: structuredClone(pluginSources) }),
+    "plugins.sources.add": (p) => {
+      if (!/^[0-9a-f]{64}$/i.test(p.key)) throw new DaemonError({ code: -32602, message: "key: not a valid public key" });
+      pluginSources.push({ name: p.name ?? p.url.replace(/^https:\/\//, "").replace(/\/$/, ""), url: p.url, key: p.key, official: false });
+      return { sources: structuredClone(pluginSources) };
+    },
+    "plugins.sources.remove": (p) => {
+      const i = pluginSources.findIndex((s) => !s.official && (s.url === p.source || s.name === p.source));
+      if (i < 0) throw new DaemonError({ code: -32002, message: `no user-added plugin source \`${p.source}\`` });
+      pluginSources.splice(i, 1);
+      return { sources: structuredClone(pluginSources) };
+    },
+    "modules.settings": (p) => ({ module: p.module, settings: structuredClone(pluginSettings[p.module] ?? []), restarted: [] }),
+    "modules.set_settings": (p) => {
+      const list = pluginSettings[p.module] ?? [];
+      for (const s of list) if (s.key in p.values) s.value = p.values[s.key];
+      return { module: p.module, settings: structuredClone(list), restarted: ["mailpit"] };
+    },
   };
 
   return {
