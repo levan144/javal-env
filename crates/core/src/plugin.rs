@@ -54,6 +54,17 @@ use crate::paths::Paths;
 use crate::registry::current_platform;
 use crate::version::Version;
 
+/// Why a plugin folder was refused; the message names the file or value.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct PluginError(pub String);
+
+impl From<String> for PluginError {
+    fn from(message: String) -> Self {
+        Self(message)
+    }
+}
+
 /// Manifest file name inside a plugin folder.
 pub const PLUGIN_FILE: &str = "plugin.toml";
 /// The plugin format this build reads.
@@ -480,12 +491,30 @@ pub fn port_settings_used(
         .collect()
 }
 
-/// Text in a config template that would make a program listen on every
-/// network interface.
-pub fn template_binds_everywhere(text: &str) -> Option<&'static str> {
-    ["0.0.0.0", "[::]", "*:"]
-        .into_iter()
-        .find(|needle| text.contains(needle))
+/// The first address in a config text (template output or environment
+/// value) that would listen on every network interface: a wildcard address
+/// anywhere (`0.0.0.0`, `::`, `[::]`, `::0`, `*:80`), a bare `*` after a
+/// `bind`/`listen` directive, or a `listen` with only a port (nginx).
+pub fn template_binds_everywhere(text: &str) -> Option<String> {
+    let split =
+        |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '=' | '(' | ')');
+    for line in text.lines() {
+        let words: Vec<&str> = line.split(split).filter(|w| !w.is_empty()).collect();
+        let directive = words
+            .first()
+            .map(|w| w.to_ascii_lowercase())
+            .unwrap_or_default();
+        let listens = directive.contains("bind") || directive.contains("listen");
+        for (i, w) in words.iter().enumerate() {
+            if crate::module::binds_everywhere(w) && (*w != "*" || listens) {
+                return Some((*w).to_owned());
+            }
+            if i == 1 && directive == "listen" && w.bytes().all(|b| b.is_ascii_digit()) {
+                return Some(format!("listen {w}"));
+            }
+        }
+    }
+    None
 }
 
 /// A path inside a package: relative, `/`-separated, plain names only.
@@ -600,10 +629,16 @@ pub fn runs_here(m: &Manifest) -> bool {
     m.platforms.is_empty() || m.platforms.iter().any(|p| *p == here || p == os)
 }
 
+/// Files a plugin package holds (`plugin.toml`, README, licence, icon and
+/// `templates/`), sorted; anything else is refused.
+pub fn package_files(dir: &Path) -> Result<Vec<String>, PluginError> {
+    Ok(package_files_inner(dir)?)
+}
+
 /// The files of a plugin folder that belong in its package, relative and
 /// `/`-separated, checked against the package rules. Hidden top-level
 /// entries (`.git`) are skipped; anything else unexpected is an error.
-pub fn package_files(dir: &Path) -> Result<Vec<String>, String> {
+fn package_files_inner(dir: &Path) -> Result<Vec<String>, String> {
     let mut files = Vec::new();
     let mut total = 0u64;
     let entries = fs::read_dir(dir).map_err(|e| format!("reading {}: {e}", dir.display()))?;
@@ -735,19 +770,16 @@ pub fn load_dir(
     dir: &Path,
     chosen: &BTreeMap<String, SettingValue>,
     official: bool,
+) -> Result<Manifest, PluginError> {
+    Ok(load_dir_inner(dir, chosen, official)?)
+}
+
+fn load_dir_inner(
+    dir: &Path,
+    chosen: &BTreeMap<String, SettingValue>,
+    official: bool,
 ) -> Result<Manifest, String> {
-    let file = dir.join(PLUGIN_FILE);
-    let text = fs::read_to_string(&file).map_err(|e| format!("reading {}: {e}", file.display()))?;
-    let m = Manifest::parse_as(
-        &file.display().to_string(),
-        &text,
-        Origin::Plugin {
-            dir: dir.to_path_buf(),
-            official,
-        },
-        chosen,
-    )
-    .map_err(|e| e.to_string())?;
+    let m = parse_dir(dir, chosen, official)?;
     if !runs_here(&m) {
         return Err(format!(
             "{} does not support {} (it lists {})",
@@ -759,11 +791,38 @@ pub fn load_dir(
     Ok(m)
 }
 
+/// [`load_dir`] without the platform check, for publishers: a Windows-only
+/// plugin can be linted and packed anywhere.
+fn parse_dir(
+    dir: &Path,
+    chosen: &BTreeMap<String, SettingValue>,
+    official: bool,
+) -> Result<Manifest, String> {
+    let file = dir.join(PLUGIN_FILE);
+    let text = fs::read_to_string(&file).map_err(|e| format!("reading {}: {e}", file.display()))?;
+    Manifest::parse_as(
+        &file.display().to_string(),
+        &text,
+        Origin::Plugin {
+            dir: dir.to_path_buf(),
+            official,
+        },
+        chosen,
+    )
+    .map_err(|e| e.to_string())
+}
+
 /// Full check of a plugin folder before it is installed or published:
 /// package rules, manifest, and every template it names.
-pub fn lint(dir: &Path, official: bool) -> Result<Manifest, String> {
-    let files = package_files(dir)?;
-    let m = load_dir(dir, &BTreeMap::new(), official)?;
+pub fn lint(dir: &Path, official: bool) -> Result<Manifest, PluginError> {
+    Ok(lint_inner(dir, official)?)
+}
+
+/// Full check of a plugin folder before it is installed or published:
+/// package rules, manifest, and every template it names.
+fn lint_inner(dir: &Path, official: bool) -> Result<Manifest, String> {
+    let files = package_files_inner(dir)?;
+    let m = parse_dir(dir, &BTreeMap::new(), official)?;
     for s in &m.services {
         for f in &s.files {
             if !files.contains(&f.template) {
@@ -777,18 +836,47 @@ pub fn lint(dir: &Path, official: bool) -> Result<Manifest, String> {
             let Ok(text) = String::from_utf8(text) else {
                 return Err(format!("template `{}` is not UTF-8 text", f.template));
             };
-            let text = crate::template::render(&text, &m.settings, &m.values)
-                .map_err(|e| format!("template `{}`: {e}", f.template))?;
-            if let Some(found) = template_binds_everywhere(&text) {
-                return Err(format!(
-                    "template `{}` contains `{found}`, which would listen on every network \
-                     interface; services must use 127.0.0.1",
-                    f.template
-                ));
-            }
+            check_rendered_inner(&f.template, &text, &m)?;
         }
     }
     Ok(m)
+}
+
+/// Render a template with the manifest's current settings and refuse output
+/// that would listen on every interface. Run at lint, when settings change
+/// and before each start, since a setting can put any value into a template.
+pub fn check_rendered(name: &str, text: &str, m: &Manifest) -> Result<String, PluginError> {
+    Ok(check_rendered_inner(name, text, m)?)
+}
+
+/// Render a template with the manifest's current settings and refuse output
+/// that would listen on every interface. Run at lint, when settings change
+/// and before each start, since a setting can put any value into a template.
+fn check_rendered_inner(name: &str, text: &str, m: &Manifest) -> Result<String, String> {
+    let out = crate::template::render(text, &m.settings, &m.values)
+        .map_err(|e| format!("template `{name}`: {e}"))?;
+    if let Some(found) = template_binds_everywhere(&out) {
+        return Err(format!(
+            "template `{name}` contains `{found}`, which would listen on every network \
+             interface; services must use 127.0.0.1"
+        ));
+    }
+    Ok(out)
+}
+
+/// [`check_rendered`] for every template of a plugin folder.
+pub fn check_templates(dir: &Path, m: &Manifest) -> Result<(), PluginError> {
+    Ok(check_templates_inner(dir, m)?)
+}
+
+/// [`check_rendered`] for every template of a plugin folder.
+fn check_templates_inner(dir: &Path, m: &Manifest) -> Result<(), String> {
+    for f in m.services.iter().flat_map(|s| &s.files) {
+        let text = fs::read_to_string(dir.join(&f.template))
+            .map_err(|e| format!("reading {}: {e}", f.template))?;
+        check_rendered_inner(&f.template, &text, m)?;
+    }
+    Ok(())
 }
 
 /// What a module will do, for the review before install.
@@ -839,7 +927,7 @@ pub fn catalog(paths: &Paths, config: &Config) -> Result<(Catalog, Vec<Problem>)
     for (name, dir) in dirs {
         let chosen = config.module_settings.get(&name).unwrap_or(&none);
         let official = read_meta(&dir).is_official();
-        let loaded = load_dir(&dir, chosen, official).and_then(|m| {
+        let loaded = load_dir_inner(&dir, chosen, official).and_then(|m| {
             if m.id != name {
                 return Err(format!("its id is `{}`, not the folder name", m.id));
             }
@@ -993,6 +1081,9 @@ creates = "{state}/data"
             "0:8025",
             "--listen=:8025",
             "--host=*",
+            "::0",
+            "--bind=::0",
+            "[::0]:80",
             "--bind=0.0.0.0",
         ] {
             assert!(binds_everywhere(bad), "{bad}");
@@ -1007,8 +1098,33 @@ creates = "{state}/data"
         ] {
             assert!(!binds_everywhere(fine), "{fine}");
         }
-        assert_eq!(template_binds_everywhere("bind 0.0.0.0\n"), Some("0.0.0.0"));
-        assert_eq!(template_binds_everywhere("bind 127.0.0.1\n"), None);
+        for (text, found) in [
+            ("bind 0.0.0.0\n", "0.0.0.0"),
+            ("bind * -::*\n", "*"),
+            ("listen [::]:80;\n", "[::]:80"),
+            ("listen 8080;\n", "listen 8080"),
+            ("    listen 80 default_server;\n", "listen 80"),
+            ("host = \"::0\"\n", "::0"),
+            ("{\"Address\": \"0.0.0.0\"}", "0.0.0.0"),
+            ("addr=*:9000\n", "*:9000"),
+        ] {
+            assert_eq!(
+                template_binds_everywhere(text).as_deref(),
+                Some(found),
+                "{text}"
+            );
+        }
+        for fine in [
+            "bind 127.0.0.1\n",
+            "listen 127.0.0.1:8080;\n",
+            "add_header Access-Control-Allow-Origin *;\n",
+            "include conf.d/*.conf;\n",
+            "{\"Address\": \"127.0.0.1\", \"Port\": 6379}",
+            "*\n",
+            "time 10:30\n",
+        ] {
+            assert_eq!(template_binds_everywhere(fine), None, "{fine}");
+        }
     }
 
     #[test]
@@ -1245,6 +1361,20 @@ choices = ["read", "write"]
             vec!["plugin.toml".to_owned(), "templates/extra.conf".to_owned()]
         );
         assert_eq!(lint(&dir, false).expect("lint").id, "dev.example.mailpit");
+
+        // A plugin for another platform lints (publishers pack anywhere) but
+        // does not load here.
+        let elsewhere = if cfg!(windows) { "linux" } else { "windows" };
+        write_plugin(
+            &dir,
+            &MAILPIT.replace(
+                "binaries = [\"mailpit\"]",
+                &format!("binaries = [\"mailpit\"]\nplatforms = [\"{elsewhere}\"]"),
+            ),
+        );
+        assert!(lint(&dir, false).is_ok());
+        assert!(load_dir(&dir, &BTreeMap::new(), false).is_err());
+        write_plugin(&dir, MAILPIT);
 
         fs::write(dir.join("run.sh"), "x").expect("write");
         assert!(lint(&dir, false).is_err());

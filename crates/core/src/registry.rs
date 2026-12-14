@@ -74,6 +74,9 @@ pub struct Index {
     /// Plugins this registry offers, by plugin id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub plugins: BTreeMap<String, PluginEntry>,
+    /// Plugin entries left out when the index was checked, and why.
+    #[serde(skip)]
+    pub skipped: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,7 +254,7 @@ pub fn verify_index(
     if head.schema != SCHEMA_VERSION {
         return Err(RegistryError::UnsupportedSchema(head.schema));
     }
-    let index: Index =
+    let mut index: Index =
         serde_json::from_slice(index_bytes).map_err(|e| RegistryError::BadIndex(e.to_string()))?;
     if index.expires <= now {
         return Err(RegistryError::Expired {
@@ -267,6 +270,21 @@ pub fn verify_index(
     }
     index.validate()?;
     Ok(index)
+}
+
+fn check_plugin_version(id: &str, v: &PluginVersion) -> Result<(), String> {
+    if Version::parse(&v.version).is_none() || !is_valid_name(&v.version) {
+        return Err(format!("invalid version `{}` for plugin {id}", v.version));
+    }
+    let what = format!("plugin {id} {}", v.version);
+    check_artifact(&what, &v.artifact).map_err(|e| e.to_string())?;
+    if v.artifact.size > MAX_PLUGIN_BYTES {
+        return Err(format!("{what}: packages are at most 8 MiB"));
+    }
+    if v.name.trim().is_empty() || v.name.len() > 64 {
+        return Err(format!("{what}: name must be 1-64 bytes"));
+    }
+    Ok(())
 }
 
 /// Size, hash and URL rules shared by tool archives and plugin packages.
@@ -338,26 +356,29 @@ impl Index {
             .find(|v| Version::parse(&v.version).is_some_and(|p| request.matches(&p)))
     }
 
-    fn validate(&self) -> Result<(), RegistryError> {
+    /// Check the index. Tools must all be valid; a plugin entry this build
+    /// cannot use is dropped instead, so one odd or newer-format plugin does
+    /// not stop every tool install. The dropped entries are in `skipped`.
+    fn validate(&mut self) -> Result<(), RegistryError> {
         let bad = |msg: String| Err(RegistryError::BadIndex(msg));
-        for (id, entry) in &self.plugins {
+        let mut skipped = Vec::new();
+        self.plugins.retain(|id, entry| {
             if !crate::module::is_valid_id(id) {
-                return bad(format!("invalid plugin id `{id}`"));
+                skipped.push(format!("invalid plugin id `{id}`"));
+                return false;
             }
-            for v in &entry.versions {
-                if Version::parse(&v.version).is_none() || !is_valid_name(&v.version) {
-                    return bad(format!("invalid version `{}` for plugin {id}", v.version));
-                }
-                let what = format!("plugin {id} {}", v.version);
-                check_artifact(&what, &v.artifact)?;
-                if v.artifact.size > MAX_PLUGIN_BYTES {
-                    return bad(format!("{what}: packages are at most 8 MiB"));
-                }
-                if v.name.trim().is_empty() || v.name.len() > 64 {
-                    return bad(format!("{what}: name must be 1-64 bytes"));
-                }
-            }
-        }
+            entry
+                .versions
+                .retain(|v| match check_plugin_version(id, v) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        skipped.push(e);
+                        false
+                    }
+                });
+            !entry.versions.is_empty()
+        });
+        self.skipped = skipped;
         for (tool, entry) in &self.tools {
             if !is_valid_name(tool) {
                 return bad(format!("invalid tool name `{tool}`"));
@@ -465,7 +486,7 @@ mod tests {
     }
 
     fn plugin_index(versions: serde_json::Value) -> Result<Index, RegistryError> {
-        let index: Index = serde_json::from_value(serde_json::json!({
+        let mut index: Index = serde_json::from_value(serde_json::json!({
             "schema": 1, "serial": 1, "expires": 10,
             "plugins": { "dev.example.mail": { "versions": versions } }
         }))
@@ -512,16 +533,29 @@ mod tests {
                 .is_none()
         );
 
-        for bad in [
-            v("1.0.0", 1, serde_json::json!([]), "../x.zip"),
-            v("1.0.0", 1, serde_json::json!([]), "http://x/a.zip"),
-            v("x", 1, serde_json::json!([]), "a.zip"),
-        ] {
-            assert!(plugin_index(serde_json::json!([bad])).is_err());
-        }
-        let mut big = v("1.0.0", 1, serde_json::json!([]), "a.zip");
+        // A bad plugin entry is left out; the rest of the index stays usable.
+        let mut big = v("1.0.1", 1, serde_json::json!([]), "a.zip");
         big["artifact"]["size"] = serde_json::json!(MAX_PLUGIN_BYTES + 1);
-        assert!(plugin_index(serde_json::json!([big])).is_err());
+        let mut long = v("1.0.2", 1, serde_json::json!([]), "b.zip");
+        long["name"] = serde_json::json!("x".repeat(65));
+        for bad in [
+            v("1.0.3", 1, serde_json::json!([]), "../x.zip"),
+            v("1.0.4", 1, serde_json::json!([]), "http://x/a.zip"),
+            v("x", 1, serde_json::json!([]), "a.zip"),
+            big,
+            long,
+        ] {
+            let index = plugin_index(serde_json::json!([
+                bad,
+                v("1.0.0", 1, serde_json::json!([]), "ok.zip")
+            ]))
+            .expect("still usable");
+            assert_eq!(index.skipped.len(), 1, "{:?}", index.skipped);
+            let found = index
+                .find_plugin("dev.example.mail", &any, PLATFORM)
+                .expect("good one");
+            assert_eq!(found.version, "1.0.0");
+        }
         // Fields added by newer registries are ignored.
         let mut unknown = v("1.0.0", 1, serde_json::json!([]), "a.zip");
         unknown["icon"] = serde_json::json!("x");

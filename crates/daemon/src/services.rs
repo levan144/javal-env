@@ -460,8 +460,8 @@ fn render_files(
         let src = dir.join(&f.template);
         let text = fs::read_to_string(&src)
             .map_err(|e| InstallError::Failed(format!("reading {}: {e}", src.display())))?;
-        let text = javal_env_core::template::render(&text, &m.settings, &m.values)
-            .map_err(|e| InstallError::Failed(format!("template {}: {e}", src.display())))?;
+        // Settings may have put anything into the text: check it again.
+        let text = javal_env_core::plugin::check_rendered(&f.template, &text, m)?;
         let text = expand_arg(&text, version_dir, state, logs);
         let dest = state_path(state, &f.dest);
         if let Some(parent) = dest.parent() {

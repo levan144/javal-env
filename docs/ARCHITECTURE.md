@@ -253,8 +253,12 @@ Plugin fields on top of the module format:
 
 Rules only plugins follow (built-in manifests are reviewed with the code): ids under
 `ge.javal.env.` are reserved; no built-in `config`; ports 1024 and up; no argument that
-listens on every interface (`0.0.0.0`, `[::]`, `::`, `*`, or a host-less `:8025`,
-`*:8025`, `0:8025`), and no template containing `0.0.0.0`, `[::]` or `*:`. Plugins must
+listens on every interface (`0.0.0.0`, `[::]`, `::`, `::0`, `[::0]`, `*`, or a host-less
+`:8025`, `*:8025`, `0:8025`), and no template or environment value holding such an
+address, a bare `*` after a `bind`/`listen` directive, or a `listen` with only a port.
+Templates are checked rendered: at lint with the defaults, again with the new values
+when settings change (`modules.set_settings` refuses), and again before every start, so
+a setting cannot put a wildcard address into a config. Plugins must
 name 127.0.0.1 explicitly; a program whose default is every interface needs its bind
 option set. Every module still has its own
 tool, binaries and service names, so a plugin cannot take over PHP's shim or MariaDB's
@@ -318,7 +322,16 @@ plugins; their updates then fail with a clear message.
 
 Tools of a plugin installed from a user-added source (`versions.install <tool>`) are
 downloaded from that source's own `tools` block and verified with its key; every other
-tool comes from the official registry.
+tool comes from the official registry. The owner is found from the installed plugin
+folders directly, so a plugin that does not load right now still keeps its tool away
+from the official registry; two sources naming one tool is an error.
+
+A plugin entry this build cannot use (bad id, version, URL, size or name) is left out of
+the index with a warning in the daemon log; tools must all be valid. One odd plugin entry
+therefore never blocks tool installs. `jve plugin lint` and `jve plugin pack` skip the
+platform check, so a Windows-only plugin can be packed on Linux CI; installing still
+checks it. `jve plugin install --dev` asks `plugins.inspect_local` first and installs
+exactly what it showed (with the saved settings), like the app.
 
 CLI: `jve plugin list|search|install|update|remove|lint|pack|settings|set` and
 `jve plugin source list|add|remove`. MCP: `list_plugins`, `module_settings`,
@@ -775,6 +788,8 @@ daemon starts on its own when a tool needs it. Built on the official Rust SDK (`
   whole token in a result: logs, error messages, URLs (so a password `postgres` does not
   hide the service `postgresql`; name fields such as `service` and `user` are never
   masked). It also masks `password=`/`token:` pairs, `--password x` and URL passwords.
+  Below `full`, every plugin `secret` setting value is masked the same way (a service
+  log that prints its arguments, for example).
   Errors are also masked with passwords from the arguments and, after a failed change,
   with the superuser passwords read again. `database_info` shows the superuser password
   only at `full`. A password the agent chose or asked for (`create_database` user,

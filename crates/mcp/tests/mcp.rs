@@ -331,6 +331,15 @@ binaries = ["acts"]
 [description]
 en = "Has actions."
 
+[settings.key]
+type = "secret"
+default = ""
+
+[[services]]
+name = "acts"
+binary = "acts"
+args = ["--key={settings.key}"]
+
 [[actions]]
 id = "wipe"
 binary = "acts"
@@ -391,4 +400,22 @@ required = true
     let audit = std::fs::read_to_string(audit_path(&s)).expect("audit");
     assert!(audit.contains("run_module_action"), "{audit}");
     assert!(!audit.contains(TOKEN), "{audit}");
+
+    // A secret setting a service prints in its log is masked below full.
+    const KEY: &str = "Pq4Wn8Ys2Ku6Ze1Rf5Hv9Lc3";
+    let set = call(
+        &full,
+        "set_module_settings",
+        json!({"module": "dev.example.acts", "values": {"key": KEY}}),
+    )
+    .await;
+    assert_ne!(set.is_error, Some(true), "{}", text(&set));
+    std::fs::write(
+        s.dir.path().join("data").join("logs").join("acts.log"),
+        format!("starting acts --key={KEY}\n"),
+    )
+    .expect("log");
+    let logs = text(&call(&change, "service_logs", json!({"service": "acts"})).await);
+    assert!(logs.contains("starting acts"), "{logs}");
+    assert!(!logs.contains(KEY), "{logs}");
 }

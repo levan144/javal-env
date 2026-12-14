@@ -368,6 +368,26 @@ impl JavalEnvMcp {
                 out.push(p);
             }
         }
+        // Below full, plugin secret settings are masked wherever they show
+        // up, such as a service log that prints its arguments.
+        if self.opts.level < Level::Full
+            && let Ok(v) = c.call(method::PLUGINS_LIST, json!({})).await
+        {
+            for id in v["plugins"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p["id"].as_str())
+            {
+                if let Ok(settings) = c
+                    .call(method::MODULES_SETTINGS, json!({ "module": id }))
+                    .await
+                {
+                    out.extend(secret_setting_values(&settings));
+                }
+            }
+        }
+        out.retain(|s| !s.is_empty());
         out
     }
 

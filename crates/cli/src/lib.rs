@@ -934,7 +934,10 @@ async fn plugin_cmd(
                 }
                 Err(e) => {
                     if json {
-                        println!("{}", serde_json::json!({ "ok": false, "error": e }));
+                        println!(
+                            "{}",
+                            serde_json::json!({ "ok": false, "error": e.to_string() })
+                        );
                     } else {
                         eprintln!("{e}");
                     }
@@ -1103,16 +1106,26 @@ async fn plugin_cmd(
                 );
             }
             let mut c = client(endpoint).await?;
+            // Ask the daemon what this folder will do with the settings saved
+            // for it (a reinstall keeps them), and install exactly that.
+            let seen: PluginInfo = c
+                .call_as(
+                    method::PLUGINS_INSPECT_LOCAL,
+                    serde_json::to_value(PluginInstallLocalParams {
+                        path: path.display().to_string(),
+                        expected: None,
+                    })?,
+                )
+                .await?;
             let p: PluginInfo = c
                 .call_as(
                     method::PLUGINS_INSTALL_LOCAL,
                     serde_json::to_value(PluginInstallLocalParams {
                         path: path.display().to_string(),
-                        // What was just checked here is what gets installed.
                         expected: Some(javal_env_core::rpc::PluginExpected {
-                            id: m.id.clone(),
-                            version: m.version.clone(),
-                            permissions: javal_env_core::plugin::permissions(&m),
+                            id: seen.id.clone(),
+                            version: seen.version.clone(),
+                            permissions: seen.permissions.clone(),
                         }),
                     })?,
                 )

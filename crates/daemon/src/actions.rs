@@ -108,8 +108,9 @@ pub fn fill_args(
     a.args
         .iter()
         .map(|arg| {
-            // Inputs go in last-to-first over the original text, so a value
-            // that looks like a placeholder is never expanded again.
+            // Left to right: the text between input tags gets its paths
+            // expanded, input values are spliced in as they are, so a value
+            // that looks like a placeholder is never expanded.
             let mut out = String::new();
             let mut rest = arg.as_str();
             for key in input_tags(arg) {
