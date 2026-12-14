@@ -12,7 +12,7 @@
 //!
 //! A `{#each ...}` or `{/each}` tag followed by a line break drops that line
 //! break, so a tag on a line of its own leaves no blank line. Other braces
-//! (nginx blocks, JSON) are plain text. Path placeholders such as `{state}`
+//! (nginx blocks, JSON), and `{item.x}` outside a loop, are plain text. Path placeholders such as `{state}`
 //! are filled in afterwards by the daemon.
 //!
 //! A template is parsed before it is rendered, so a mistake inside a loop is
@@ -100,9 +100,10 @@ fn parse<'a>(text: &'a str, defs: &BTreeMap<String, SettingDef>) -> Result<Vec<P
                     },
                     Scope::Item => {
                         let Some((list, _)) = stack.last() else {
-                            return Err(format!(
-                                "line {at}: `{{item.{key}}}` is only allowed inside {{#each}}"
-                            ));
+                            // Outside a loop it is plain text (another
+                            // tool's own template syntax, say).
+                            parts.push(Part::Text(&tag_text[..tag.len]));
+                            continue;
                         };
                         if !defs.get(*list).is_some_and(|d| d.fields.contains_key(key)) {
                             return Err(format!(
@@ -348,7 +349,6 @@ default = false
         for (bad, why) in [
             ("{settings.nope}", "names no setting"),
             ("{settings.users}", "is a list"),
-            ("{item.name}", "only allowed inside"),
             (
                 "{#each settings.users}{item.nope}{/each}",
                 "no field `nope`",
@@ -365,5 +365,10 @@ default = false
             assert!(e.contains(why), "{bad}: {e}");
         }
         assert!(check("server { listen {settings.port}; } {other} {", &defs).is_ok());
+        let (_, values) = setup();
+        assert_eq!(
+            render("id={item.id}", &defs, &values).expect("text"),
+            "id={item.id}"
+        );
     }
 }

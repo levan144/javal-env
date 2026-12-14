@@ -349,13 +349,32 @@ pub fn resolve_settings(
             .map_err(|e| format!("setting `{key}` default: {e}"))?;
         let value = match chosen.get(key) {
             Some(v) => def
-                .check(v)
+                .check(&drop_unknown_fields(def, v))
                 .map_err(|e| format!("setting `{key}` in config.toml: {e}"))?,
             None => default,
         };
         out.insert(key.clone(), value);
     }
     Ok(out)
+}
+
+/// A stored list without the fields its definition no longer has, so an
+/// update that drops or renames a field still loads (like dropped settings).
+fn drop_unknown_fields(def: &SettingDef, v: &SettingValue) -> SettingValue {
+    match v {
+        SettingValue::List(items) if def.kind == SettingKind::List => SettingValue::List(
+            items
+                .iter()
+                .map(|i| {
+                    i.iter()
+                        .filter(|(k, _)| def.fields.contains_key(*k))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect()
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 /// Replace `{settings.<key>}` in every string under `value`. Inside a
@@ -1044,6 +1063,16 @@ choices = ["read", "write"]
                 .check(&SettingValue::Str("a{b".into()))
                 .is_err()
         );
+
+        // A field an update dropped is ignored in what config.toml holds.
+        let old = BTreeMap::from([(
+            "users".to_owned(),
+            SettingValue::List(vec![BTreeMap::from([
+                ("name".to_owned(), SettingValue::Str("ann".into())),
+                ("pass".to_owned(), SettingValue::Str("x".into())),
+            ])]),
+        )]);
+        assert!(resolve_settings(&defs, &old).is_ok());
 
         // Lists in config.toml read back as lists.
         let cfg: BTreeMap<String, SettingValue> =

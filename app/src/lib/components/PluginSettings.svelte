@@ -80,7 +80,10 @@
     raw[key] = rows(key).filter((_, j) => j !== i);
   }
 
-  const isDefault = (s: SettingInfo) => JSON.stringify(raw[s.key]) === JSON.stringify(rawOf(s, s.default));
+  const isDefault = (s: SettingInfo) => {
+    const r = parseSetting(s, raw[s.key] ?? "");
+    return "value" in r && Object.keys(changedSettings([{ ...s, value: s.default }], { [s.key]: r.value })).length === 0;
+  };
 </script>
 
 {#if loadError}

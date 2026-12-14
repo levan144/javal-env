@@ -174,7 +174,11 @@ Plugin fields on top of the module format:
   refuses two items with the same value. Lists are for templates only; `{settings.<key>}`
   of a list in an argument is an error. Over RPC (`modules.settings`, `set_settings`) a
   list value is a JSON array of objects, and `SettingInfo.fields` describes the fields;
-  the CLI takes JSON: `jve plugin set <id> users='[{"name":"ann"}]'`.
+  the CLI takes JSON: `jve plugin set <id> users='[{"name":"ann"}]'`. Stored items keep
+  loading after an update drops or renames a field (the old field is ignored). An MCP
+  client below `full` sees secrets as `[redacted]`; sending that back keeps the stored
+  value (a list item is matched by its `unique` field), and new secret values are masked
+  in the audit log.
 - `{settings.<key>}` in any string under `[[services]]`. It is filled when the manifest is
   loaded, as values in the parsed TOML (never by editing the text): as text everywhere,
   and as a number inside `ports`, so `ports = ["{settings.port}"]` reads as a port. An
@@ -186,8 +190,8 @@ Plugin fields on top of the module format:
   (JSON: quoted, escaped text, or a list as an array of objects), and
   `{#each settings.<list>}` ... `{/each}` repeating its block per item with
   `{item.<field>}` / `{item.<field>|json}` inside (no nesting). A loop tag followed by a
-  line break drops it, so tags on their own lines leave no blank lines. Other braces are
-  plain text. Templates are parsed against the definitions, so a wrong tag inside a loop
+  line break drops it, so tags on their own lines leave no blank lines. Other braces, and
+  `{item.<x>}` outside a loop, are plain text. Templates are parsed against the definitions, so a wrong tag inside a loop
   is reported by `jve plugin lint` even while the list is empty.
 - `[[services.init]]` `binary`, `args`, `creates` (`{state}/...`) and `timeout_secs`
   (default 120, at most 600): run in order before a start while `creates` is missing;

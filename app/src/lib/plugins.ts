@@ -151,7 +151,16 @@ export function changedSettings(
   const out: Record<string, SettingValue> = {};
   for (const s of settings) {
     const v = edits[s.key];
-    if (v !== undefined && JSON.stringify(v) !== JSON.stringify(s.value)) out[s.key] = v;
+    if (v !== undefined && canonical(v) !== canonical(s.value)) out[s.key] = v;
   }
   return out;
+}
+
+/** JSON with object keys sorted, so field order does not count as a change. */
+function canonical(v: SettingValue): string {
+  return JSON.stringify(v, (_, x: unknown) =>
+    x && typeof x === "object" && !Array.isArray(x)
+      ? Object.fromEntries(Object.entries(x as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)))
+      : x,
+  );
 }

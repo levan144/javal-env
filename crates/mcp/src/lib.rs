@@ -496,6 +496,104 @@ impl JavalEnvMcp {
 
 const HIDDEN: &str = "[redacted]";
 
+/// Secret settings and list fields in a settings reply: top-level secret
+/// keys, and per list key its secret fields and unique field.
+type ListSecrets = Vec<(String, Vec<String>, Option<String>)>;
+
+fn secret_shape(settings: &Value) -> (Vec<String>, ListSecrets) {
+    let mut top = Vec::new();
+    let mut lists = Vec::new();
+    for s in settings["settings"].as_array().into_iter().flatten() {
+        let Some(key) = s["key"].as_str() else {
+            continue;
+        };
+        match s["kind"].as_str() {
+            Some("secret") => top.push(key.to_owned()),
+            Some("list") => {
+                let fields: Vec<String> = s["fields"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|f| f["kind"] == "secret")
+                    .filter_map(|f| f["key"].as_str().map(str::to_owned))
+                    .collect();
+                if !fields.is_empty() {
+                    lists.push((
+                        key.to_owned(),
+                        fields,
+                        s["unique"].as_str().map(str::to_owned),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    (top, lists)
+}
+
+/// In a settings patch from an agent, put back the stored value wherever it
+/// sent a secret it only saw masked (a list item is matched by the list's
+/// unique field). Returns the secret values the patch really sets, to keep
+/// them out of the audit log.
+fn restore_masked_secrets(
+    values: &mut std::collections::BTreeMap<String, Value>,
+    current: &Value,
+) -> Result<Vec<String>, String> {
+    let (top, lists) = secret_shape(current);
+    let stored = |key: &str| {
+        current["settings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|s| s["key"] == key)
+            .map(|s| s["value"].clone())
+            .unwrap_or(Value::Null)
+    };
+    let mut secrets = Vec::new();
+    for key in &top {
+        match values.get(key) {
+            Some(Value::String(v)) if v == HIDDEN => {
+                values.remove(key);
+            }
+            Some(Value::String(v)) if !v.is_empty() => secrets.push(v.clone()),
+            _ => {}
+        }
+    }
+    for (key, fields, unique) in &lists {
+        let Some(items) = values.get_mut(key).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let old = stored(key);
+        for (n, item) in items.iter_mut().enumerate() {
+            for f in fields {
+                match item.get(f) {
+                    Some(Value::String(v)) if v == HIDDEN => {
+                        let found = unique.as_ref().and_then(|u| {
+                            old.as_array()?
+                                .iter()
+                                .find(|o| o[u] == item[u])
+                                .map(|o| o[f].clone())
+                        });
+                        match found {
+                            Some(real) => item[f] = real,
+                            None => {
+                                return Err(format!(
+                                    "setting `{key}`, item {}: field `{f}` is hidden ({HIDDEN}); \
+                                     send its real value",
+                                    n + 1
+                                ));
+                            }
+                        }
+                    }
+                    Some(Value::String(v)) if !v.is_empty() => secrets.push(v.clone()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(secrets)
+}
+
 /// Hide the values of `secret` settings (and `secret` fields of list
 /// settings) in a [`javal_env_core::rpc::ModuleSettings`] reply.
 fn mask_secret_settings(v: &mut Value) {
@@ -521,10 +619,12 @@ fn mask_secret_settings(v: &mut Value) {
                     .filter(|f| f["kind"] == "secret")
                     .filter_map(|f| f["key"].as_str().map(str::to_owned))
                     .collect();
-                for item in s["value"].as_array_mut().into_iter().flatten() {
-                    for f in &secret_fields {
-                        if let Some(x) = item.get_mut(f) {
-                            hide(x);
+                for part in ["value", "default"] {
+                    for item in s[part].as_array_mut().into_iter().flatten() {
+                        for f in &secret_fields {
+                            if let Some(x) = item.get_mut(f) {
+                                hide(x);
+                            }
                         }
                     }
                 }
@@ -693,11 +793,31 @@ impl JavalEnvMcp {
         &self,
         Parameters(a): Parameters<ModuleSettingsArg>,
     ) -> Result<CallToolResult, McpError> {
-        self.settings_call(
-            "set_module_settings",
-            method::MODULES_SET_SETTINGS,
-            json!({ "module": a.module, "values": a.values }),
-        )
+        // The settings as stored, to put back secrets the agent only saw
+        // masked and to keep the new secret values out of the audit log.
+        let current = match self.connect().await {
+            Ok(mut c) => c
+                .call(method::MODULES_SETTINGS, json!({ "module": a.module }))
+                .await
+                .ok(),
+            Err(_) => None,
+        };
+        let mut values = a.values;
+        let secrets = match &current {
+            Some(cur) => restore_masked_secrets(&mut values, cur)
+                .map_err(|e| McpError::invalid_params(e, None))?,
+            None => Vec::new(),
+        };
+        let params = json!({ "module": a.module, "values": values });
+        let logged = redact::Redactor::new(secrets).json(&params);
+        let reveal = self.opts.level >= Level::Full;
+        self.run("set_module_settings", logged, move |mut c| async move {
+            let mut v = c.call(method::MODULES_SET_SETTINGS, params).await?;
+            if !reveal {
+                mask_secret_settings(&mut v);
+            }
+            Ok((v, Vec::new()))
+        })
         .await
     }
 
@@ -1350,5 +1470,35 @@ mod tests {
         assert_eq!(v["settings"][2]["value"][0]["password"], "[redacted]");
         assert_eq!(v["settings"][2]["value"][0]["name"], "ann");
         assert_eq!(v["settings"][2]["value"][1]["password"], "");
+    }
+
+    #[test]
+    fn masked_secrets_are_put_back() {
+        let current = json!({"settings": [
+            {"key": "token", "kind": "secret", "value": "old-token"},
+            {"key": "users", "kind": "list", "unique": "name",
+             "value": [{"name": "ann", "password": "pw1"}],
+             "fields": [{"key": "name", "kind": "string"}, {"key": "password", "kind": "secret"}]}
+        ]});
+        let mut values = std::collections::BTreeMap::from([
+            ("token".to_owned(), json!("[redacted]")),
+            (
+                "users".to_owned(),
+                json!([
+                    {"name": "ann", "password": "[redacted]"},
+                    {"name": "ben", "password": "new-pw"}
+                ]),
+            ),
+        ]);
+        let secrets = restore_masked_secrets(&mut values, &current).expect("restore");
+        assert!(!values.contains_key("token"));
+        assert_eq!(values["users"][0]["password"], "pw1");
+        assert_eq!(values["users"][1]["password"], "new-pw");
+        assert_eq!(secrets, vec!["new-pw".to_owned()]);
+        let mut unknown = std::collections::BTreeMap::from([(
+            "users".to_owned(),
+            json!([{"name": "zed", "password": "[redacted]"}]),
+        )]);
+        assert!(restore_masked_secrets(&mut unknown, &current).is_err());
     }
 }

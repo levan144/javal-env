@@ -107,6 +107,8 @@ describe("plugins", () => {
     expect(rawOf(users, [{ admin: true, name: "ann", password: "x" }])).toEqual(rows);
     const s = [{ ...users, value: [{ admin: true, name: "ann", password: "x" }] }];
     expect(changedSettings(s, { k: [{ admin: true, name: "ann", password: "x" }] })).toEqual({});
+    // Field order differs between the manifest and the daemon's reply.
+    expect(changedSettings(s, { k: [{ name: "ann", password: "x", admin: true }] })).toEqual({});
     expect(changedSettings(s, { k: [] })).toEqual({ k: [] });
   });
 });

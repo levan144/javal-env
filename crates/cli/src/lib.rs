@@ -1130,9 +1130,23 @@ async fn plugin_cmd(
         }
         PluginCmd::Set { module, values } => {
             let mut c = client(endpoint).await?;
+            let current: ModuleSettings = c
+                .call_as(
+                    method::MODULES_SETTINGS,
+                    serde_json::to_value(ModuleParams {
+                        module: module.clone(),
+                    })?,
+                )
+                .await?;
             let values = values
                 .into_iter()
-                .map(|(k, v)| Ok((k.clone(), setting_arg(&k, v)?)))
+                .map(|(k, v)| {
+                    let list = current
+                        .settings
+                        .iter()
+                        .any(|s| s.key == k && s.kind == "list");
+                    Ok((k.clone(), setting_arg(&k, v, list)?))
+                })
                 .collect::<anyhow::Result<_>>()?;
             let s: ModuleSettings = c
                 .call_as(
@@ -1211,8 +1225,8 @@ fn permissions_text(m: &javal_env_core::rpc::PluginPermissions) -> String {
 
 /// A `key=value` argument as JSON: a list setting is written as a JSON
 /// array; anything else goes as text, which the daemon converts by type.
-fn setting_arg(key: &str, v: String) -> anyhow::Result<Value> {
-    if v.trim_start().starts_with('[') {
+fn setting_arg(key: &str, v: String, list: bool) -> anyhow::Result<Value> {
+    if list {
         serde_json::from_str(&v)
             .map_err(|e| anyhow::anyhow!("setting `{key}`: the list is not valid JSON: {e}"))
     } else {
@@ -1815,11 +1829,15 @@ mod tests {
     #[test]
     fn list_settings_take_json() {
         assert_eq!(
-            setting_arg("port", "2525".into()).expect("text"),
+            setting_arg("port", "2525".into(), false).expect("text"),
             Value::String("2525".into())
         );
-        let v = setting_arg("users", r#"[{"name":"ann"}]"#.into()).expect("list");
+        assert_eq!(
+            setting_arg("motd", "[info] hi".into(), false).expect("text"),
+            Value::String("[info] hi".into())
+        );
+        let v = setting_arg("users", r#"[{"name":"ann"}]"#.into(), true).expect("list");
         assert_eq!(v[0]["name"], "ann");
-        assert!(setting_arg("users", "[{".into()).is_err());
+        assert!(setting_arg("users", "[{".into(), true).is_err());
     }
 }
