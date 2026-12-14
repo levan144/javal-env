@@ -191,13 +191,29 @@ fn is_local_site(url: &str) -> bool {
         || host.ends_with(".localhost")
 }
 
-/// Open a local site in the default browser.
+/// Whether `url` is a plain `https://` web page (a plugin's homepage): a
+/// host, no user name, no spaces or control characters.
+fn is_web_page(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    url.len() <= 2048
+        && !authority.is_empty()
+        && !authority.contains('@')
+        && authority
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Open a local site, or a plugin's https homepage, in the default browser.
 #[tauri::command]
 fn open_url(app: AppHandle, url: String) -> Result<(), UiError> {
-    if !is_local_site(&url) {
+    if !is_local_site(&url) && !is_web_page(&url) {
         return Err(UiError {
             code: javal_env_core::rpc::code::INVALID_PARAMS,
-            message: format!("the app opens only local sites, not `{url}`"),
+            message: format!("the app opens only local sites and https pages, not `{url}`"),
         });
     }
     app.opener()
@@ -629,6 +645,18 @@ mod tests {
             "http://shop.test:80x/",
         ] {
             assert!(!is_local_site(bad), "{bad}");
+        }
+        assert!(is_web_page("https://mailpit.axllent.org/docs?x=1"));
+        for bad in [
+            "http://example.com",
+            "https://",
+            "https://u@example.com/",
+            "https://exa mple.com/",
+            "https://example.com/\n",
+            "javascript:alert(1)",
+            "file:///C:/Windows",
+        ] {
+            assert!(!is_web_page(bad), "{bad}");
         }
     }
 }

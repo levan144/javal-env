@@ -252,7 +252,19 @@ CLI: `jve plugin list|search|install|update|remove|lint|pack|settings|set` and
 `list_available_plugins`, `list_plugin_sources` (read), `set_module_settings`,
 `inspect_plugin_folder` (change), `install_plugin_folder`, `install_plugin`,
 `update_plugin`, `add_plugin_source`, `remove_plugin_source`, `remove_plugin` (full).
-The app gets its plugin pages in 5c.
+App: a Plugins page with three tabs. Browse lists `plugins.available` with search and
+category filter, and shows a plugin's permissions for review before Install (updates show
+as a button). Installed lists `plugins.list` with update, remove (with or without data)
+and a settings form built from `modules.settings` (port, int, bool, string, choice;
+checked in the page, again by the daemon; only changed values are sent). Sources lists and
+adds or removes user sources (https URL plus a 64-hex key). "Install from folder" runs
+`plugins.inspect_local` and asks before `plugins.install_local`, passing what was reviewed
+as `expected` (id, version, permissions) so a folder that changed in between is refused;
+every install also checks that the staged copy matches the checked source. Install and
+update send the exact version and source shown, and updates show the new version's
+permissions first. Remove offers "keep data" and "delete data" as separate buttons. A
+plugin's homepage opens only if it is a plain `https://` page. Turning plugins on or
+off and installing their program versions stays on the Modules page.
 
 ## Services
 

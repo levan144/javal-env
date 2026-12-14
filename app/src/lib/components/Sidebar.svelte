@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Blocks, Database, Globe, LayoutDashboard, Server, Settings } from "@lucide/svelte";
+  import { Blocks, Database, Globe, LayoutDashboard, Puzzle, Server, Settings } from "@lucide/svelte";
   import { app } from "../state.svelte";
 
   let { page }: { page: string } = $props();
@@ -13,6 +13,7 @@
     { id: "sites", label: "Sites", icon: Globe },
     ...(hasDb ? [{ id: "databases", label: "Databases", icon: Database }] : []),
     { id: "modules", label: "Modules", icon: Blocks },
+    { id: "plugins", label: "Plugins", icon: Puzzle },
   ]);
 </script>
 

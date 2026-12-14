@@ -309,6 +309,28 @@ async fn unsafe_plugins_are_refused() {
         .await;
         assert!(r.error.is_some(), "{r:?}");
     }
+    // A folder that changed since it was reviewed is refused.
+    let _ = std::fs::remove_file(src.join("templates").join("x"));
+    let r = call(
+        &state,
+        method::PLUGINS_INSTALL_LOCAL,
+        json!({
+            "path": src.display().to_string(),
+            "expected": {
+                "id": ID,
+                "version": "0.1.0",
+                "permissions": { "ports": [20001], "binaries": ["fakesvc"], "services": ["fakesvc"],
+                                 "keeps_running": false, "setup_steps": 1 }
+            }
+        }),
+    )
+    .await;
+    assert!(
+        r.error
+            .as_ref()
+            .is_some_and(|e| e.message.contains("changed since")),
+        "{r:?}"
+    );
     // A relative path is refused.
     let r = call(
         &state,

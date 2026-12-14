@@ -142,3 +142,84 @@ export interface HostsStatus {
   mapped: string[];
   warnings?: string[];
 }
+
+/** What a plugin will do on this computer, shown before it is installed. */
+export interface PluginPermissions {
+  ports: number[];
+  binaries: string[];
+  services: string[];
+  keeps_running: boolean;
+  setup_steps: number;
+}
+
+/** An installed plugin (`plugins.list`). */
+export interface PluginInfo {
+  id: string;
+  name: string;
+  version: string | null;
+  author: string | null;
+  license: string | null;
+  description: string;
+  homepage: string | null;
+  /** `official`, `local`, or the base URL of a user-added source. */
+  source: string;
+  enabled: boolean;
+  /** Why it does not load, when it does not. */
+  error: string | null;
+  permissions: PluginPermissions;
+  warnings?: string[];
+}
+
+/** A plugin a registry offers (`plugins.available`). */
+export interface AvailablePlugin {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  author: string | null;
+  license: string | null;
+  homepage: string | null;
+  category: string | null;
+  /** Source display name (`official` for the official registry). */
+  source: string;
+  source_url: string;
+  official: boolean;
+  permissions: PluginPermissions;
+  installed_version: string | null;
+  update: boolean;
+}
+
+export interface PluginsAvailableResult {
+  plugins: AvailablePlugin[];
+  problems?: string[];
+}
+
+export interface PluginSourceInfo {
+  name: string;
+  url: string;
+  /** Empty for the official registry (its keys are built in). */
+  key: string;
+  official: boolean;
+}
+
+export type SettingValue = number | boolean | string;
+
+export interface SettingInfo {
+  key: string;
+  /** `port`, `int`, `bool`, `string` or `choice`. */
+  kind: string;
+  label: string;
+  description: string;
+  default: SettingValue;
+  value: SettingValue;
+  min: number | null;
+  max: number | null;
+  choices: string[];
+}
+
+export interface ModuleSettings {
+  module: string;
+  settings: SettingInfo[];
+  restarted: string[];
+  problems?: string[];
+}

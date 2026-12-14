@@ -8,6 +8,7 @@
   import Services from "./pages/Services.svelte";
   import Databases from "./pages/Databases.svelte";
   import Modules from "./pages/Modules.svelte";
+  import Plugins from "./pages/Plugins.svelte";
   import Settings from "./pages/Settings.svelte";
   import Sites from "./pages/Sites.svelte";
 
@@ -17,6 +18,7 @@
     sites: Sites,
     databases: Databases,
     modules: Modules,
+    plugins: Plugins,
     settings: Settings,
   } as const;
   type Page = keyof typeof pages;

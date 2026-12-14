@@ -10,6 +10,11 @@
     ["database", "Databases"],
     ["web-app", "Web apps"],
     ["tool", "Tools"],
+    ["cache", "Caches"],
+    ["mail", "Mail"],
+    ["search", "Search"],
+    ["storage", "Storage"],
+    ["queue", "Queues"],
   ];
 
   let modules = $state<ModuleInfo[]>([]);
