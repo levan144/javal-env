@@ -163,6 +163,18 @@ To let each server use its own ports instead (Nginx 80/443, Apache 8080/8443), r
 Apache sites read `.htaccess` files, so WordPress and Laravel rewrite rules work as they
 are.
 
+The front proxy also gives `.test` names to programs you run yourself, and sends parts of
+a site elsewhere:
+
+```sh
+jve site add api --proxy 3000             # https://api.test/ -> your dev server on 3000
+jve site route add shop /socket 6001      # shop.test/socket -> a WebSocket server on 6001
+jve site route ls shop
+```
+
+Modules with a web page get a name too, such as the Mailpit inbox at
+`https://mailpit.test/` while Mailpit runs (`jve modules` lists them).
+
 ### `.test` names
 
 Windows only lets administrators edit the hosts file, so `.test` names need the small

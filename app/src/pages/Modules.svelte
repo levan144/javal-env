@@ -164,6 +164,18 @@
                 {/if}
               </div>
               <p class="mt-0.5 text-xs text-muted">{m.description}</p>
+              {#if m.enabled}
+                {#each m.web ?? [] as w (w.domain)}
+                  <p class="mt-1 text-xs">
+                    {#if w.problem}
+                      <span class="text-warn">Web page on 127.0.0.1:{w.port}; no name: {w.problem}</span>
+                    {:else}
+                      <a href={w.url} target="_blank" rel="noreferrer" class="text-accent hover:underline">{w.label ?? w.domain}</a>
+                      <span class="text-muted">while {w.service} runs</span>
+                    {/if}
+                  </p>
+                {/each}
+              {/if}
               {#if m.installed.length > 0}
                 <div class="mt-2 flex flex-wrap gap-1.5">
                   {#each m.installed as v (v)}

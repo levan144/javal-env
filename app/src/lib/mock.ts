@@ -67,6 +67,16 @@ export function mockTransport(): Transport {
       server: "nginx",
       url: "http://blog.test/",
       https_url: "https://blog.test/",
+      routes: [{ path: "/socket", port: 6001 }],
+    },
+    {
+      name: "api",
+      domain: "api.test",
+      root: "",
+      proxy: 3000,
+      server: "app",
+      url: "http://api.test/",
+      https_url: "https://api.test/",
     },
     {
       name: "phpmyadmin",
@@ -99,6 +109,11 @@ export function mockTransport(): Transport {
     mod("postgresql", "PostgreSQL", "database", "PostgreSQL database on port 5432.", true, ["17.2"]),
     mod("phpmyadmin", "phpMyAdmin", "web-app", "Manage MariaDB in the browser at phpmyadmin.test.", true, ["5.2.3"]),
     mod("composer", "Composer", "tool", "PHP dependency manager.", false, []),
+    {
+      ...mod("mailpit", "Mailpit", "mail", "Catches every email your apps send and shows it in a web inbox.", true, ["1.21.8"]),
+      plugin: true,
+      web: [{ domain: "mailpit.test", url: "https://mailpit.test/", service: "mailpit", port: 8025 }],
+    },
   ];
   const offered: Record<string, string[]> = {
     nginx: ["1.27.3", "1.26.2"],
@@ -351,13 +366,26 @@ export function mockTransport(): Transport {
         name: p.name,
         domain,
         root: p.root,
-        server: p.server ?? "nginx",
+        ...(p.proxy ? { proxy: p.proxy } : {}),
+        ...(p.routes?.length ? { routes: p.routes } : {}),
+        server: p.proxy ? "app" : (p.server ?? "nginx"),
         url: `http://${domain}/`,
         https_url: `https://${domain}/`,
         ...(p.php ? { php: p.php, php_version: "8.3.14", pool: "php-8.3" } : {}),
       };
       sites.push(site);
       return site;
+    },
+    "sites.set_routes": (p) => {
+      const site = sites.find((s) => s.name === p.name);
+      if (!site) throw new DaemonError({ code: -32002, message: `no site named \`${p.name}\`` });
+      for (const r of p.routes ?? []) {
+        if (!/^\/[A-Za-z0-9\/._~-]*$/.test(r.path)) {
+          throw new DaemonError({ code: -32602, message: `invalid site: route path \`${r.path}\` must start with \`/\`` });
+        }
+      }
+      site.routes = p.routes ?? [];
+      return structuredClone(site);
     },
     "sites.remove": (p) => {
       const i = sites.findIndex((s) => s.name === p.name);
@@ -419,6 +447,9 @@ export function mockTransport(): Transport {
       https_port: settings.front_proxy ? 443 : undefined,
       routes: settings.front_proxy
         ? [
+            { domain: "api.test", kind: "app", server: "app", port: 3000 },
+            { domain: "blog.test", server: "nginx", port: 18080, paths: [{ path: "/socket", port: 6001 }] },
+            { domain: "mailpit.test", kind: "web", server: "mailpit", port: 8025 },
             { domain: "phpmyadmin.test", server: "nginx", port: 18080 },
             { domain: "shop.test", server: "nginx", port: 18080 },
           ]

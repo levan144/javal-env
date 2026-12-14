@@ -1,9 +1,12 @@
 //! Front proxy: owns `127.0.0.1:80` and `:443`, ends TLS, and forwards
-//! each request by its host name to the web server that serves the site
-//! (Nginx or Apache on their internal ports).
+//! each request by its host name: to the web server that serves the site
+//! (Nginx or Apache on their internal ports), to an app site's port, or to
+//! a module's web page (`[[web]]`). A site's path rules (`[[routes]]`) send
+//! some paths to other local ports first. Every target is on 127.0.0.1.
 //!
-//! It runs only while a site server runs behind it, so ports 80/443 stay
-//! free otherwise. Routes and certificates are swapped in place when sites
+//! It runs only while something runs behind it (a site server or a service
+//! with a web page) or an app site exists, so ports 80/443 stay free
+//! otherwise. Routes and certificates are swapped in place when sites
 //! change; connections in flight keep the old ones.
 
 use std::collections::BTreeMap;
@@ -21,6 +24,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use javal_env_core::rpc::ProxyRoute;
+use javal_env_core::site::{PathRoute, route_for};
 use rustls::ServerConfig;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
@@ -50,14 +54,52 @@ pub enum ProxyError {
     Cert { path: String, message: String },
 }
 
+/// What a host name is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A site with files, served by Nginx or Apache.
+    Site,
+    /// An app site: the user's own dev server on a port.
+    App,
+    /// A module's web page (`[[web]]`).
+    Web,
+}
+
+impl Kind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Kind::Site => "site",
+            Kind::App => "app",
+            Kind::Web => "web",
+        }
+    }
+}
+
 /// Where requests for one host name go.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Backend {
-    /// `nginx` or `apache`, for messages.
+    pub kind: Kind,
+    /// What serves it, for messages: `nginx`, `apache`, the service of a
+    /// web page, or `app`.
     pub server: String,
-    /// Internal ports for requests that came over HTTP and over HTTPS
-    /// (`site::backend_ports`); `None` while that server is not running.
+    /// Ports for requests that came over HTTP and over HTTPS: a site
+    /// server's two internal ports (`site::backend_ports`), or one port
+    /// twice. `None` while that server or service is not running.
     pub ports: Option<(u16, u16)>,
+    /// Path rules, tried before the rest.
+    pub paths: Vec<PathRoute>,
+}
+
+impl Backend {
+    /// A site server's backend.
+    pub fn server(server: &str, ports: Option<(u16, u16)>) -> Self {
+        Self {
+            kind: Kind::Site,
+            server: server.to_owned(),
+            ports,
+            paths: Vec::new(),
+        }
+    }
 }
 
 /// Host name (lowercase, no port) to backend, plus where other names go.
@@ -77,10 +119,16 @@ impl Routes {
     pub fn list(&self) -> Vec<ProxyRoute> {
         self.hosts
             .iter()
-            .map(|(domain, b)| ProxyRoute {
-                domain: domain.clone(),
-                server: b.server.clone(),
-                port: b.ports.map(|p| p.0),
+            .map(|(domain, b)| {
+                let mut paths = b.paths.clone();
+                paths.sort_by_key(|r| std::cmp::Reverse(r.path.trim_end_matches('/').len()));
+                ProxyRoute {
+                    domain: domain.clone(),
+                    kind: b.kind.as_str().to_owned(),
+                    server: b.server.clone(),
+                    port: b.ports.map(|p| p.0),
+                    paths,
+                }
             })
             .collect()
     }
@@ -96,42 +144,63 @@ pub struct Plan {
 }
 
 /// Routes for every site (to its server's internal ports when that server
-/// is in `running`), and certificates from the local CA, created or renewed
-/// as needed. A certificate problem turns HTTPS off, never HTTP.
+/// is in `running`), app site and module web page (when its service is in
+/// `services`), and certificates from the local CA, created or renewed as
+/// needed. A certificate problem turns HTTPS off, never HTTP.
 pub fn plan(
     paths: &javal_env_core::paths::Paths,
     running: &[(String, (u16, u16))],
+    services: &[String],
 ) -> Result<Plan, crate::installer::InstallError> {
     let sites = crate::sites::load_sites(paths)?;
     let port_of = |server: &str| running.iter().find(|(s, _)| s == server).map(|(_, p)| *p);
     let mut routes = Routes {
         // Names without a site get the first server's welcome page.
-        fallback: running.first().map(|(server, ports)| Backend {
-            server: server.clone(),
-            ports: Some(*ports),
-        }),
+        fallback: running
+            .first()
+            .map(|(server, ports)| Backend::server(server, Some(*ports))),
         ..Routes::default()
     };
     for s in &sites {
+        let mut b = match s.proxy {
+            Some(port) => Backend {
+                kind: Kind::App,
+                server: "app".to_owned(),
+                ports: Some((port, port)),
+                paths: Vec::new(),
+            },
+            None => Backend::server(s.server(), port_of(s.server())),
+        };
+        b.paths = s.routes.clone();
+        routes.hosts.insert(s.domain(), b);
+    }
+    let mut warnings = Vec::new();
+    for p in crate::web::pages(paths)? {
+        if let Some(problem) = &p.problem {
+            warnings.push(format!("{} is not reachable by name: {problem}", p.domain));
+            continue;
+        }
+        let up = services.contains(&p.service);
         routes.hosts.insert(
-            s.domain(),
+            p.domain.clone(),
             Backend {
-                server: s.server().to_owned(),
-                ports: port_of(s.server()),
+                kind: Kind::Web,
+                server: p.service.clone(),
+                ports: up.then_some((p.port, p.port)),
+                paths: Vec::new(),
             },
         );
     }
-    let mut warnings = Vec::new();
-    let names: Vec<(String, String)> = sites.iter().map(|s| (s.name.clone(), s.domain())).collect();
+    let names = crate::web::local_names(paths)?;
     let tls = crate::tls::ensure(paths, &names)
         .map_err(|e| e.to_string())
         .and_then(|notes| {
             warnings.extend(notes);
-            let files: Vec<_> = sites
+            let files: Vec<_> = names
                 .iter()
-                .map(|s| {
-                    let (crt, key) = crate::tls::cert_files(paths, &s.name);
-                    (s.domain(), crt, key)
+                .map(|(key, domain)| {
+                    let (crt, key) = crate::tls::cert_files(paths, key);
+                    (domain.clone(), crt, key)
                 })
                 .collect();
             let refs: Vec<(String, &Path, &Path)> = files
@@ -599,6 +668,15 @@ fn page(status: StatusCode, title: &str, text: &str) -> Response<Body> {
     resp
 }
 
+/// What a request is forwarded to, for the error page.
+#[derive(Debug, Clone, Copy)]
+enum Target {
+    /// A server or service Javal Env runs.
+    Service,
+    /// A port the user's own program should listen on.
+    Port,
+}
+
 async fn handle(
     shared: &Shared,
     mut req: Request<Incoming>,
@@ -621,18 +699,32 @@ async fn handle(
             &format!("No site uses {host}. Add one with `jve site add`."),
         );
     };
-    let Some((http_port, https_port)) = backend.ports else {
-        return page(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Web server not running",
-            &format!(
-                "{host} is served by {server}, which is not running. Start it with \
-                 `jve start {server}`.",
-                server = backend.server
-            ),
-        );
+    let rule = route_for(&backend.paths, req.uri().path()).cloned();
+    let (port, target) = match (&rule, backend.ports) {
+        (Some(r), _) => (r.port, Target::Port),
+        (None, Some((http_port, https_port))) => (
+            if secure { https_port } else { http_port },
+            match backend.kind {
+                Kind::App => Target::Port,
+                Kind::Site | Kind::Web => Target::Service,
+            },
+        ),
+        (None, None) => {
+            let (title, what) = match backend.kind {
+                Kind::Web => ("Service not running", "service"),
+                _ => ("Web server not running", "web server"),
+            };
+            return page(
+                StatusCode::SERVICE_UNAVAILABLE,
+                title,
+                &format!(
+                    "{host} is served by the {what} {server}, which is not running. Start it \
+                     with `jve start {server}`.",
+                    server = backend.server
+                ),
+            );
+        }
     };
-    let port = if secure { https_port } else { http_port };
     let upgrade = is_upgrade(&req);
     let path = req
         .uri()
@@ -663,15 +755,26 @@ async fn handle(
         Ok(r) => r,
         Err(e) => {
             debug!(%host, port, error = %e, "front proxy backend failed");
-            return page(
-                StatusCode::BAD_GATEWAY,
-                "Web server did not answer",
-                &format!(
-                    "{host} is served by {server} on port {port}, which did not answer. See \
-                     `jve logs {server}`.",
-                    server = backend.server
+            return match target {
+                Target::Service => page(
+                    StatusCode::BAD_GATEWAY,
+                    "Server did not answer",
+                    &format!(
+                        "{host} is served by {server} on port {port}, which did not answer. \
+                         See `jve logs {server}`.",
+                        server = backend.server
+                    ),
                 ),
-            );
+                Target::Port => page(
+                    StatusCode::BAD_GATEWAY,
+                    "Nothing answered",
+                    &format!(
+                        "{host}{path} goes to port {port} on 127.0.0.1, where nothing \
+                         answered. Start your app there.",
+                        path = rule.as_ref().map_or("", |r| r.path.as_str())
+                    ),
+                ),
+            };
         }
     };
     if resp.status() == StatusCode::SWITCHING_PROTOCOLS
@@ -751,18 +854,10 @@ mod tests {
 
     #[test]
     fn routes_fall_back_for_unknown_names() {
-        let nginx = Backend {
-            server: "nginx".into(),
-            ports: Some((18080, 18443)),
-        };
+        let nginx = Backend::server("nginx", Some((18080, 18443)));
         let mut r = Routes::default();
-        r.hosts.insert(
-            "shop.test".into(),
-            Backend {
-                server: "apache".into(),
-                ports: None,
-            },
-        );
+        r.hosts
+            .insert("shop.test".into(), Backend::server("apache", None));
         assert_eq!(r.lookup("other.test"), None);
         r.fallback = Some(nginx.clone());
         assert_eq!(r.lookup("other.test"), Some(&nginx));

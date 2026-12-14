@@ -23,6 +23,8 @@ export function permissionLines(p: PluginPermissions): string[] {
   if (actions.length > 0) {
     out.push(`Offers action${actions.length > 1 ? "s" : ""} you run yourself: ${actions.join(", ")}`);
   }
+  const web = p.web ?? [];
+  if (web.length > 0) out.push(`Serves a web page at ${web.join(", ")}`);
   if (out.length === 0) out.push("No services, commands or ports");
   return out;
 }

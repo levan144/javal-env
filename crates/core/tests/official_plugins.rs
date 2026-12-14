@@ -41,6 +41,15 @@ fn every_official_plugin_lints() {
 }
 
 #[test]
+fn mailpit_inbox_is_a_web_page() {
+    let m = lint(&plugins_dir().join("mailpit"), true).expect("lint");
+    assert_eq!(m.web.len(), 1);
+    assert_eq!(m.web[0].domain_of(&m), "mailpit.test");
+    assert_eq!(m.web[0].port, 8025);
+    assert_eq!(permissions(&m).web, vec!["mailpit.test".to_owned()]);
+}
+
+#[test]
 fn garnet_config_is_json_with_settings_filled() {
     let dir = plugins_dir().join("garnet");
     let m = lint(&dir, true).expect("lint");

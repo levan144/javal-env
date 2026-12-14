@@ -71,6 +71,102 @@ pub enum Listen<'a> {
     Proxied,
 }
 
+/// Most path rules one site may have.
+pub const MAX_ROUTES: usize = 32;
+
+/// Ports a proxy target may not use: the front proxy's own and the site
+/// servers' internal ones, which would loop back into the proxy.
+pub fn is_reserved_port(port: u16) -> bool {
+    port == 0
+        || port == PROXY_HTTP_PORT
+        || port == PROXY_HTTPS_PORT
+        || SERVERS.iter().any(|s| {
+            let (a, b) = backend_ports(s);
+            port == a || port == b
+        })
+}
+
+/// A path rule (`[[routes]]`): requests whose path is `path` or below it
+/// go to a local port instead of the site's server, such as a WebSocket
+/// server next to a PHP app. The path is sent on unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathRoute {
+    /// Starts with `/`, such as `/socket` or `/api/`.
+    pub path: String,
+    /// Port on `127.0.0.1`.
+    pub port: u16,
+}
+
+impl PathRoute {
+    /// Whether `request_path` (no query) falls under this rule: the same
+    /// path, or below it at a `/` boundary (`/socket` takes `/socket/x`,
+    /// not `/sockets`).
+    pub fn matches(&self, request_path: &str) -> bool {
+        let p = self.path.trim_end_matches('/');
+        if p.is_empty() {
+            return true;
+        }
+        request_path == p
+            || request_path
+                .strip_prefix(p)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+
+    pub fn validate(&self) -> Result<(), SiteError> {
+        let p = &self.path;
+        let ok = p.starts_with('/')
+            && p.len() <= 200
+            && !p.contains("//")
+            && !p.split('/').any(|seg| seg == ".." || seg == ".")
+            && p.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~')
+            });
+        if !ok {
+            return Err(SiteError::Invalid(format!(
+                "route path `{p}` must start with `/` and hold only letters, digits and - _ . ~ /"
+            )));
+        }
+        if is_reserved_port(self.port) {
+            return Err(SiteError::Invalid(format!(
+                "route {p}: port {} is used by the front proxy or a web server",
+                self.port
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Order rules so the longest path is tried first, and refuse duplicates
+/// and too many rules.
+pub fn check_routes(routes: &[PathRoute]) -> Result<(), SiteError> {
+    if routes.len() > MAX_ROUTES {
+        return Err(SiteError::Invalid(format!(
+            "a site may have at most {MAX_ROUTES} path rules"
+        )));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for r in routes {
+        r.validate()?;
+        let key = r.path.trim_end_matches('/').to_owned();
+        if !seen.insert(key) {
+            return Err(SiteError::Invalid(format!(
+                "route path `{}` is listed twice",
+                r.path
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The rule for `request_path`, longest match first.
+pub fn route_for<'a>(routes: &'a [PathRoute], request_path: &str) -> Option<&'a PathRoute> {
+    routes
+        .iter()
+        .filter(|r| r.matches(request_path))
+        .max_by_key(|r| r.path.trim_end_matches('/').len())
+}
+
 /// Most PHP workers per version.
 pub const MAX_PHP_WORKERS: u16 = 8;
 
@@ -98,14 +194,24 @@ pub struct Site {
     /// Host name; defaults to `<name>.test`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
-    /// Folder served as the document root.
-    pub root: PathBuf,
+    /// Folder served as the document root. Missing for an app site
+    /// (`proxy`), which has no files of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<PathBuf>,
     /// PHP version request (`8.3`, `8`, `latest`); none serves static files only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub php: Option<String>,
     /// Web server that serves it: `nginx` (default) or `apache`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
+    /// App site: every request goes to this port on `127.0.0.1` (a Node,
+    /// Go or Python dev server) through the front proxy. Takes the place of
+    /// `root`, `php` and `server`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<u16>,
+    /// Path rules, served by the front proxy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<PathRoute>,
 }
 
 impl Site {
@@ -115,6 +221,12 @@ impl Site {
 
     /// `http://<domain>/`, with the port when it is not 80.
     pub fn url(&self, layout: Layout) -> String {
+        // Only the front proxy serves app sites.
+        let layout = if self.is_app() {
+            Layout::Proxied
+        } else {
+            layout
+        };
         let http = match layout {
             Layout::Direct => server_ports(self.server()).0,
             Layout::Proxied => PROXY_HTTP_PORT,
@@ -127,6 +239,11 @@ impl Site {
 
     /// `https://<domain>/`, with the port when it is not 443.
     pub fn https_url(&self, layout: Layout) -> String {
+        let layout = if self.is_app() {
+            Layout::Proxied
+        } else {
+            layout
+        };
         let https = match layout {
             Layout::Direct => server_ports(self.server()).1,
             Layout::Proxied => PROXY_HTTPS_PORT,
@@ -135,6 +252,16 @@ impl Site {
             443 => format!("https://{}/", self.domain()),
             p => format!("https://{}:{p}/", self.domain()),
         }
+    }
+
+    /// Whether the site is an app site: a proxy port instead of files.
+    pub fn is_app(&self) -> bool {
+        self.proxy.is_some()
+    }
+
+    /// Whether a web server (Nginx or Apache) serves it.
+    pub fn has_files(&self) -> bool {
+        self.root.is_some()
     }
 
     pub fn domain(&self) -> String {
@@ -163,16 +290,43 @@ impl Site {
                 LOCAL_TLDS.join(" or ")
             )));
         }
-        if !self.root.is_absolute() {
+        check_routes(&self.routes)?;
+        let root = match (&self.root, self.proxy) {
+            (Some(_), Some(_)) => {
+                return Err(SiteError::Invalid(
+                    "a site has either a root folder or a proxy port, not both".into(),
+                ));
+            }
+            (None, None) => {
+                return Err(SiteError::Invalid(
+                    "a site needs a root folder or a proxy port".into(),
+                ));
+            }
+            (None, Some(port)) => {
+                if self.php.is_some() || self.server.is_some() {
+                    return Err(SiteError::Invalid(
+                        "an app site (proxy port) has no php or server".into(),
+                    ));
+                }
+                if is_reserved_port(port) {
+                    return Err(SiteError::Invalid(format!(
+                        "proxy port {port} is used by the front proxy or a web server"
+                    )));
+                }
+                return Ok(());
+            }
+            (Some(root), None) => root,
+        };
+        if !root.is_absolute() {
             return Err(SiteError::Invalid(format!(
                 "root `{}` must be an absolute path",
-                self.root.display()
+                root.display()
             )));
         }
         // The root goes inside double-quoted Nginx and Apache values (and a
         // `\Q...\E` regex for Apache), so only what can end or expand such a
         // value is refused. On Windows `\` becomes `/` before it is written.
-        let root = self.root.to_string_lossy();
+        let root = root.to_string_lossy();
         if root.chars().any(|c| {
             c.is_control() || matches!(c, '"' | '$' | '`') || (c == '\\' && !cfg!(windows))
         }) {
@@ -341,7 +495,13 @@ pub fn nginx_server(
     fastcgi_params: &str,
     listen: Listen<'_>,
 ) -> String {
-    let root = slashes(&site.root.to_string_lossy());
+    let root = slashes(
+        &site
+            .root
+            .as_deref()
+            .map(|r| r.to_string_lossy())
+            .unwrap_or_default(),
+    );
     let listens = match listen {
         Listen::Direct(_) => format!("    listen       127.0.0.1:{};\n", server_ports("nginx").0),
         Listen::Proxied => {
@@ -453,7 +613,13 @@ pub fn apache_vhost(site: &Site, pool: Option<&str>, listen: Listen<'_>) -> Stri
         Listen::Direct(tls) => (direct_http, tls),
         Listen::Proxied => (backend_http, None),
     };
-    let root = slashes(&site.root.to_string_lossy());
+    let root = slashes(
+        &site
+            .root
+            .as_deref()
+            .map(|r| r.to_string_lossy())
+            .unwrap_or_default(),
+    );
     let mut body = format!(
         "    ServerName {domain}\n    DocumentRoot \"{root}\"\n    \
          <Directory \"{root}\">\n        Options FollowSymLinks\n        \
@@ -510,10 +676,89 @@ mod tests {
         Site {
             name: name.into(),
             domain: None,
-            root: root.to_path_buf(),
+            root: Some(root.to_path_buf()),
             php: Some("8.3".into()),
             server: None,
+            proxy: None,
+            routes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn app_sites_and_routes() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let app = Site {
+            name: "api".into(),
+            domain: None,
+            root: None,
+            php: None,
+            server: None,
+            proxy: Some(3000),
+            routes: Vec::new(),
+        };
+        app.validate().expect("app site");
+        assert!(app.is_app() && !app.has_files());
+        assert_eq!(app.url(Layout::Direct), "http://api.test/");
+        assert_eq!(app.https_url(Layout::Direct), "https://api.test/");
+        for port in [0, 80, 443, 18080, 18081, 18443, 18444] {
+            let bad = Site {
+                proxy: Some(port),
+                ..app.clone()
+            };
+            assert!(bad.validate().is_err(), "{port}");
+        }
+        let both = Site {
+            root: Some(dir.path().to_path_buf()),
+            ..app.clone()
+        };
+        assert!(both.validate().is_err());
+        let neither = Site {
+            proxy: None,
+            ..app.clone()
+        };
+        assert!(neither.validate().is_err());
+        let with_php = Site {
+            php: Some("8.3".into()),
+            ..app.clone()
+        };
+        assert!(with_php.validate().is_err());
+
+        let route = |path: &str, port| PathRoute {
+            path: path.into(),
+            port,
+        };
+        let mut s = site("shop", dir.path());
+        s.routes = vec![
+            route("/socket", 6001),
+            route("/api/v2/", 7000),
+            route("/api", 7001),
+        ];
+        s.validate().expect("routes");
+        assert_eq!(route_for(&s.routes, "/socket").map(|r| r.port), Some(6001));
+        assert_eq!(
+            route_for(&s.routes, "/socket/x").map(|r| r.port),
+            Some(6001)
+        );
+        assert_eq!(route_for(&s.routes, "/sockets"), None);
+        assert_eq!(
+            route_for(&s.routes, "/api/v2/x").map(|r| r.port),
+            Some(7000)
+        );
+        assert_eq!(route_for(&s.routes, "/api/v1").map(|r| r.port), Some(7001));
+        assert_eq!(route_for(&s.routes, "/"), None);
+        assert!(route("/", 5000).matches("/anything"));
+        for bad in ["socket", "/a b", "/../x", "/a//b", "/a\"\"", "/x?y", "/./x"] {
+            s.routes = vec![route(bad, 6001)];
+            assert!(s.validate().is_err(), "{bad}");
+        }
+        s.routes = vec![route("/x", 443)];
+        assert!(s.validate().is_err());
+        s.routes = vec![route("/x", 1), route("/x/", 2)];
+        assert!(s.validate().is_err(), "same path twice");
+        s.routes = (0..=MAX_ROUTES as u16)
+            .map(|i| route(&format!("/r{i}"), 5000 + i))
+            .collect();
+        assert!(s.validate().is_err(), "too many");
     }
 
     #[test]
@@ -535,19 +780,19 @@ mod tests {
         assert!(s.validate().is_err());
 
         let mut s = ok.clone();
-        s.root = PathBuf::from("relative/path");
+        s.root = Some(PathBuf::from("relative/path"));
         assert!(s.validate().is_err());
-        s.root = dir.path().join("a\";evil");
+        s.root = Some(dir.path().join("a\";evil"));
         assert!(s.validate().is_err());
-        s.root = dir.path().join("$host");
+        s.root = Some(dir.path().join("$host"));
         assert!(s.validate().is_err());
         // Common in Windows user names and folders, and safe in quotes.
         for fine in ["O'Brien", "a;b", "{x}", "50% off", "#tag"] {
-            s.root = dir.path().join(fine);
+            s.root = Some(dir.path().join(fine));
             s.validate().expect(fine);
         }
         if !cfg!(windows) {
-            s.root = dir.path().join("odd\\");
+            s.root = Some(dir.path().join("odd\\"));
             assert!(
                 s.validate().is_err(),
                 "a backslash would escape the closing quote"

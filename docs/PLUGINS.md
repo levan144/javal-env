@@ -114,6 +114,26 @@ Placeholders in arguments, environment values and destinations:
 | `{logs}` | the Javal Env logs folder |
 | `{settings.<key>}` | a setting's current value |
 
+### Web pages
+
+A service that serves a page in the browser (an inbox, a dashboard) can give it a `.test`
+name. The daemon's front proxy then serves it at `https://<domain>/`, with a certificate
+from the local CA, while the service runs; the app and `jve modules` link to it.
+
+```toml
+[[web]]
+port = "{settings.http_port}"   # one of the service's ports
+service = "mything"             # optional; the first service when left out
+domain = "mything.test"         # optional; `<tool>.test` when left out
+label = "Dashboard"             # optional
+```
+
+At most 4 pages per plugin; the domain must end in `.test` or `.localhost`. Names are
+shared with sites: a user's site with the same name wins, then built-in modules, official
+plugins and other plugins. A page that loses its name still works on its port. Users see
+the names on the review screen before install (`permissions.web`), and a registry entry
+must list them too.
+
 ### Templates
 
 Templates are plain text with:
@@ -165,7 +185,7 @@ default = 0
 - At most 32 actions; templates and settings must refer to settings that exist.
 
 Before install, users see what the plugin will do: ports, added commands, setup steps,
-actions, and whether it keeps running after exit. A registry entry must declare the same.
+actions, web page names, and whether it keeps running after exit. A registry entry must declare the same.
 
 ## Programs
 

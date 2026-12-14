@@ -67,9 +67,11 @@ fn find(paths: &Paths) -> Result<Option<Site>> {
     let s = Site {
         name: NAME.to_owned(),
         domain: None,
-        root,
+        root: Some(root),
         php: Some("latest".to_owned()),
         server: None,
+        proxy: None,
+        routes: Vec::new(),
     };
     s.validate()
         .map_err(|e| InstallError::Invalid(e.to_string()))?;
@@ -80,7 +82,10 @@ fn find(paths: &Paths) -> Result<Option<Site>> {
 /// served from the installed versions.
 pub fn is_builtin(paths: &Paths, site: &Site) -> bool {
     site.name == NAME
-        && site.root.starts_with(paths.versions_dir().join(NAME))
+        && site
+            .root
+            .as_ref()
+            .is_some_and(|r| r.starts_with(paths.versions_dir().join(NAME)))
         && !site::site_file(&site::sites_dir(paths), NAME).exists()
 }
 
@@ -216,12 +221,12 @@ mod tests {
         }
         let s = site(&paths).expect("built in");
         assert_eq!(s.domain(), "phpmyadmin.test");
-        assert_eq!(s.root, paths.versions_dir().join(NAME).join("5.2.10"));
+        assert_eq!(s.root, Some(paths.versions_dir().join(NAME).join("5.2.10")));
         assert!(s.php_request().is_some());
         s.validate().expect("valid");
         assert!(is_builtin(&paths, &s));
         let mut own = s.clone();
-        own.root = dir.path().join("www");
+        own.root = Some(dir.path().join("www"));
         assert!(!is_builtin(&paths, &own));
         // A user site of that name is never the built-in one, wherever it points.
         let sites = site::sites_dir(&paths);

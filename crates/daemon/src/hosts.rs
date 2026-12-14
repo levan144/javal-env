@@ -29,14 +29,14 @@ impl HelperError {
     }
 }
 
-/// Every site domain (built-in sites included), sorted. Fails when any
-/// site file does not load: a partial list would remove the other names
-/// from the hosts file.
+/// Every site domain (built-in sites included) and module web page name,
+/// sorted. Fails when any site file does not load: a partial list would
+/// remove the other names from the hosts file.
 pub fn wanted(paths: &Paths) -> Result<Vec<String>, String> {
-    let mut names: Vec<String> = crate::sites::load_sites(paths)
+    let mut names: Vec<String> = crate::web::local_names(paths)
         .map_err(|e| e.to_string())?
-        .iter()
-        .map(|s| s.domain())
+        .into_iter()
+        .map(|(_, domain)| domain)
         .collect();
     names.sort();
     names.dedup();

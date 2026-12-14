@@ -43,7 +43,7 @@ are split out once their boundaries are stable.
   `versions.installed`, `versions.available`, `versions.install`, `versions.remove`,
   `modules.list`, `modules.enable`, `modules.disable`, `services.list`, `services.start`,
   `services.stop`, `services.restart`, `services.logs`, `db.credentials`, `db.set_password`, `db.create`, `sites.list`,
-  `sites.add`, `sites.remove`, `proxy.status`, `tls.status`, `tls.trust`, `tls.untrust`, `hosts.status`, `hosts.sync`,
+  `sites.add`, `sites.remove`, `sites.set_routes`, `proxy.status`, `tls.status`, `tls.trust`, `tls.untrust`, `hosts.status`, `hosts.sync`,
   `helper.install`, `helper.uninstall`, `events.subscribe`, `events.unsubscribe`,
   `metrics.history`, `plugins.list`, `plugins.inspect_local`, `plugins.install_local`, `plugins.remove`,
   `plugins.available`, `plugins.install`, `plugins.update`, `plugins.sources.list`,
@@ -639,9 +639,24 @@ between the two layouts, and changing it restarts running web servers.
   (`tls/sites/<site>.crt`) and the `localhost` certificate for other names. ALPN offers
   HTTP/2 and HTTP/1.1; backends always get HTTP/1.1. WebSocket and other upgrades pass
   through.
-- **Lifecycle.** The proxy listens only while at least one site server runs behind it
-  (a server is "behind it" when its running spec has its internal port), so 80/443 stay
-  free otherwise. Starting such a server binds 80 first: a taken port 80 fails the start
+- **Route types.** A host name goes to one of: a site with files (its server's internal
+  ports), an **app site** (`proxy = 3000` in the site file instead of `root`, for a Node,
+  Go or Python dev server), or a module **web page** (`[[web]]` in a manifest, such as
+  Mailpit's inbox at `mailpit.test`). Any site may add **path rules** (`[[routes]]` with
+  `path` and `port`): a request whose path is the rule's path or below it at a `/` boundary
+  goes to that port, longest path first, path unchanged. Every target is a port on
+  `127.0.0.1`; ports 80, 443 and the servers' internal ports are refused, so a rule cannot
+  loop back into the proxy.
+- **Names.** Sites and web pages share one namespace (`web::local_names`), which drives
+  certificates and the hosts file. The user's sites win, then built-in sites (phpMyAdmin),
+  then web pages of built-in modules, official plugins and other plugins, in that order; a
+  page that loses keeps its port and reports why it has no name (`WebPage.problem`). Page
+  certificates are stored under the key `_web-<domain>`, which no site name can take.
+- **Lifecycle.** The proxy listens only while something needs it: a site server running
+  behind it (its running spec has its internal port), a running service with a web page,
+  or an app site (which exists while its dev server may come and go), so 80/443 stay
+  free otherwise. With the setting off, app sites, web page names and path rules are not
+  served, and `sites.list` says so on each affected site. Starting such a server binds 80 first: a taken port 80 fails the start
   with `-32005` (port in use); a taken 443 only turns HTTPS off with a warning, and the
   next start or site change tries 443 again. Starting a server whose layout differs from
   the other running server's (the setting was edited by hand) is refused with `-32005`,
@@ -652,13 +667,22 @@ between the two layouts, and changing it restarts running web servers.
   servers; a server that does not come back is reported in `Settings.warnings`, not as an
   error, since the setting itself was saved.
 - **Answers of its own.** Unknown names go to the first running server's welcome page. A
-  site whose server is stopped gets a 503 page naming `jve start <server>`; a server that
-  does not answer, a 502 naming `jve logs <server>`.
-- **API.** `proxy.status` (`ProxyStatus`: enabled, running, ports, routes, warnings); CLI
-  `jve proxy`; MCP `proxy_status` (read); app Settings, "Front proxy".
+  site whose server (or a page whose service) is stopped gets a 503 page naming
+  `jve start <name>`; a server that does not answer, a 502 naming `jve logs <name>`; an
+  app site or path rule whose port has nothing listening, a 502 saying to start the app.
+  Path rules still work while the site's own server is stopped.
+- **Changes.** Routes are rebuilt after site changes, `sites.set_routes`, the start or stop
+  of a site server or of a service with a web page, a module switch, and a plugin install,
+  removal or settings change that changes its pages (a page's port or name may come from a
+  setting); the last three also sync the hosts file.
+- **API.** `proxy.status` (`ProxyStatus`: enabled, running, ports, routes with `kind`
+  site/app/web and `paths`, warnings); `sites.add` takes `proxy` and `routes`;
+  `sites.set_routes` replaces one site's rules; `modules.list` reports each module's
+  `web` pages. CLI `jve proxy`, `jve site add <name> --proxy <port>`,
+  `jve site route add|remove|list`; MCP `proxy_status` (read), `add_site` with `proxy`,
+  `set_site_routes` (change); app Sites (app sites, path rules) and Modules (page links).
 
-Not in this step (later Phase 6 PRs): plugin web UIs (`[[web]]`), app proxy sites to any
-local port, per-site path rules, and starting a stopped server on the first request.
+Not yet: starting a stopped server on the first request (Phase 6c).
 
 ## HTTPS (local CA)
 

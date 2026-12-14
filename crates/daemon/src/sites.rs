@@ -185,7 +185,7 @@ pub fn needed_pools(paths: &Paths, servers: &[String]) -> Result<Vec<Pool>> {
     let n = workers(paths)?;
     let mut pools: Vec<Pool> = load_sites(paths)?
         .iter()
-        .filter(|s| servers.iter().any(|x| x == s.server()))
+        .filter(|s| s.has_files() && servers.iter().any(|x| x == s.server()))
         .filter_map(|s| site_pool(paths, s, &installed, n))
         .collect();
     pools.sort_by(|a, b| a.name.cmp(&b.name));
@@ -213,8 +213,17 @@ pub fn pool_by_name(paths: &Paths, name: &str) -> Result<Pool> {
 
 fn info(site: &Site, installed: &[String], paths: &Paths, n: u16, layout: Layout) -> SiteInfo {
     let mut warnings = Vec::new();
-    if !site.root.is_dir() {
-        warnings.push(format!("folder {} does not exist", site.root.display()));
+    if let Some(root) = &site.root
+        && !root.is_dir()
+    {
+        warnings.push(format!("folder {} does not exist", root.display()));
+    }
+    if layout == Layout::Direct && (site.is_app() || !site.routes.is_empty()) {
+        warnings.push(
+            "the front proxy is off, so this site's proxy port and path rules are not \
+             served; turn it on with `jve settings --front-proxy on`"
+                .to_owned(),
+        );
     }
     let pool = site_pool(paths, site, installed, n);
     if let (Some(php), None) = (&site.php, &pool) {
@@ -226,16 +235,28 @@ fn info(site: &Site, installed: &[String], paths: &Paths, n: u16, layout: Layout
             "the PHP module is off, so .php files answer 503; try `jve enable php`".to_owned()
         });
     }
-    if let Some(w) = server_missing(paths, site.server()) {
+    if site.has_files()
+        && let Some(w) = server_missing(paths, site.server())
+    {
         warnings.push(w);
     }
     SiteInfo {
         name: site.name.clone(),
-        server: site.server().to_owned(),
+        server: if site.is_app() {
+            "app".to_owned()
+        } else {
+            site.server().to_owned()
+        },
         url: site.url(layout),
         https_url: site.https_url(layout),
         domain: site.domain(),
-        root: site.root.display().to_string(),
+        root: site
+            .root
+            .as_ref()
+            .map(|r| r.display().to_string())
+            .unwrap_or_default(),
+        proxy: site.proxy,
+        routes: site.routes.clone(),
         php: site.php.clone(),
         php_version: pool.as_ref().map(|p| p.version.clone()),
         pool: pool.map(|p| p.name),
@@ -285,28 +306,34 @@ pub fn add(paths: &Paths, p: SiteAddParams) -> Result<SiteInfo> {
             .domain
             .map(|d| d.trim().to_ascii_lowercase())
             .filter(|d| !d.is_empty()),
-        root: PathBuf::from(p.root.trim()),
+        root: Some(p.root.trim())
+            .filter(|r| !r.is_empty())
+            .map(PathBuf::from),
         php,
         server: p
             .server
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty() && s != site::SERVERS[0]),
+        proxy: p.proxy,
+        routes: p.routes,
     };
     site.validate().map_err(site_err)?;
-    // Apache hands php-cgi the file path URL-encoded and the config decodes
-    // it, so a literal `%` in the folder cannot survive. Checked only when
-    // adding: a site saved before stays loadable.
-    if site.server() == "apache" && site.root.to_string_lossy().contains('%') {
-        return Err(InstallError::Invalid(format!(
-            "folder {} contains `%`, which Apache sites cannot use; serve it with Nginx",
-            site.root.display()
-        )));
-    }
-    if !site.root.is_dir() {
-        return Err(InstallError::Invalid(format!(
-            "folder {} does not exist",
-            site.root.display()
-        )));
+    if let Some(root) = &site.root {
+        // Apache hands php-cgi the file path URL-encoded and the config
+        // decodes it, so a literal `%` in the folder cannot survive. Checked
+        // only when adding: a site saved before stays loadable.
+        if site.server() == "apache" && root.to_string_lossy().contains('%') {
+            return Err(InstallError::Invalid(format!(
+                "folder {} contains `%`, which Apache sites cannot use; serve it with Nginx",
+                root.display()
+            )));
+        }
+        if !root.is_dir() {
+            return Err(InstallError::Invalid(format!(
+                "folder {} does not exist",
+                root.display()
+            )));
+        }
     }
     // Built-in sites give way to the user's, so only theirs can clash.
     let existing = user_sites(paths)?;
@@ -331,6 +358,32 @@ pub fn add(paths: &Paths, p: SiteAddParams) -> Result<SiteInfo> {
         }
     }
     save(&site::sites_dir(paths), &site)?;
+    let layout = crate::services::site_layout(paths)?;
+    Ok(info(&site, &installed, paths, n, layout))
+}
+
+/// Replace the path rules of one of the user's sites.
+pub fn set_routes(paths: &Paths, name: &str, routes: Vec<site::PathRoute>) -> Result<SiteInfo> {
+    let mut site = user_sites(paths)?
+        .into_iter()
+        .find(|s| s.name == name)
+        .ok_or_else(|| {
+            let builtin = load_sites(paths)
+                .map(|all| all.iter().any(|s| s.name == name))
+                .unwrap_or(false);
+            if builtin {
+                InstallError::Invalid(format!(
+                    "`{name}` is built in; add a site of your own to give it path rules"
+                ))
+            } else {
+                InstallError::NotFound(format!("no site named `{name}`"))
+            }
+        })?;
+    site.routes = routes;
+    site.validate().map_err(site_err)?;
+    save(&site::sites_dir(paths), &site)?;
+    let installed = installed_php(paths)?;
+    let n = workers(paths)?;
     let layout = crate::services::site_layout(paths)?;
     Ok(info(&site, &installed, paths, n, layout))
 }
@@ -408,10 +461,8 @@ pub fn render_sites(
     let all = load_sites(paths)?;
     let mut warnings = Vec::new();
     let https = https && {
-        // Certificates for every site, so switching server needs no new one.
-        let names: Vec<(String, String)> =
-            all.iter().map(|s| (s.name.clone(), s.domain())).collect();
-        match tls::ensure(paths, &names) {
+        // Certificates for every name, so switching server needs no new one.
+        match tls::ensure(paths, &crate::web::local_names(paths)?) {
             Ok(notes) => {
                 warnings.extend(notes);
                 true
@@ -441,7 +492,7 @@ pub fn render_sites(
     );
     let mut upstreams = String::from("# Written by Javal Env; edits are lost.\n");
     let mut seen = Vec::new();
-    for s in all.iter().filter(|s| s.server() == server) {
+    for s in all.iter().filter(|s| s.has_files() && s.server() == server) {
         let pool = site_pool(paths, s, &installed, n);
         if let Some(p) = &pool
             && !seen.contains(&p.name)
@@ -460,7 +511,8 @@ pub fn render_sites(
             }
         });
         if phpmyadmin::is_builtin(paths, s)
-            && let Err(e) = phpmyadmin::write_config(paths, &s.root)
+            && let Some(root) = &s.root
+            && let Err(e) = phpmyadmin::write_config(paths, root)
         {
             warnings.push(format!("phpMyAdmin config not written: {}", e));
         }
@@ -615,6 +667,7 @@ mod tests {
             domain: None,
             php: php.map(str::to_owned),
             server: None,
+            ..SiteAddParams::default()
         }
     }
 

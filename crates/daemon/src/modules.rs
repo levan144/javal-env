@@ -53,7 +53,12 @@ fn installed_sorted(paths: &Paths, tool: &str) -> Result<Vec<String>> {
     Ok(versions.into_iter().rev().map(|v| v.to_string()).collect())
 }
 
-fn info(paths: &Paths, m: &Manifest, enabled: &[String]) -> Result<ModuleInfo> {
+fn info(
+    paths: &Paths,
+    m: &Manifest,
+    enabled: &[String],
+    pages: &[crate::web::Page],
+) -> Result<ModuleInfo> {
     let category = serde_json::to_value(m.category)
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))
@@ -68,16 +73,30 @@ fn info(paths: &Paths, m: &Manifest, enabled: &[String]) -> Result<ModuleInfo> {
         enabled: enabled.contains(&m.id),
         binaries: m.binaries.clone(),
         installed: installed_sorted(paths, &m.tool)?,
+        // Pages of a module that is off are listed too, so the app can say
+        // what turning it on brings.
+        web: crate::web::pages_of(m)
+            .iter()
+            .map(|p| {
+                pages
+                    .iter()
+                    .find(|q| q.module == p.module && q.domain == p.domain)
+                    .unwrap_or(p)
+                    .info()
+            })
+            .collect(),
     })
 }
 
 /// Every known module with its state.
 pub fn list(paths: &Paths) -> Result<Vec<ModuleInfo>> {
     let enabled = load_config(paths)?.enabled_modules();
+    // A broken site file must not hide the module list.
+    let pages = crate::web::pages(paths).unwrap_or_default();
     catalog(paths)?
         .all()
         .iter()
-        .map(|m| info(paths, m, &enabled))
+        .map(|m| info(paths, m, &enabled, &pages))
         .collect()
 }
 
@@ -124,7 +143,8 @@ pub fn set_enabled(
     }
     // The switch is saved; a shim problem must not report it as failed.
     sync_shims_or_warn(paths, shim_exe);
-    info(paths, m, &enabled)
+    let pages = crate::web::pages(paths).unwrap_or_default();
+    info(paths, m, &enabled, &pages)
 }
 
 /// Rewrite only `[modules] enabled` in `config.toml`, keeping the rest of

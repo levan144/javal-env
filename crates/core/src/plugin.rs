@@ -461,9 +461,13 @@ fn fill(
             Ok(())
         }
         toml::Value::Array(items) => items.iter_mut().try_for_each(|v| fill(v, values, in_ports)),
-        toml::Value::Table(t) => t
-            .iter_mut()
-            .try_for_each(|(k, v)| fill(v, values, k == "ports" || k == "port_ranges")),
+        toml::Value::Table(t) => t.iter_mut().try_for_each(|(k, v)| {
+            fill(
+                v,
+                values,
+                matches!(k.as_str(), "ports" | "port_ranges" | "port"),
+            )
+        }),
         _ => Ok(()),
     }
 }
@@ -891,6 +895,7 @@ pub fn permissions(m: &Manifest) -> crate::rpc::PluginPermissions {
         keeps_running: m.services.iter().any(|s| s.outlive),
         setup_steps: m.services.iter().map(|s| s.init.len()).sum(),
         actions: m.actions.iter().map(|a| a.id.clone()).collect(),
+        web: m.web.iter().map(|w| w.domain_of(m)).collect(),
     }
 }
 

@@ -5,7 +5,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use javal_env_daemon::proxy::{Backend, FrontProxy, Routes, tls_config};
+use javal_env_core::site::PathRoute;
+use javal_env_daemon::proxy::{Backend, FrontProxy, Kind, Routes, tls_config};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -71,7 +72,16 @@ async fn get<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     host: &str,
     extra: &str,
 ) -> (String, String) {
-    let req = format!("GET /a/b?c=1 HTTP/1.1\r\nHost: {host}\r\n{extra}Connection: close\r\n\r\n");
+    get_path(s, host, "/a/b?c=1", extra).await
+}
+
+async fn get_path<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    s: &mut S,
+    host: &str,
+    path: &str,
+    extra: &str,
+) -> (String, String) {
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{extra}Connection: close\r\n\r\n");
     s.write_all(req.as_bytes()).await.expect("write");
     let mut out = Vec::new();
     tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out))
@@ -91,18 +101,10 @@ fn routes(port: u16) -> Routes {
     let mut r = Routes::default();
     r.hosts.insert(
         "shop.test".into(),
-        Backend {
-            server: "nginx".into(),
-            ports: Some((port, port)),
-        },
+        Backend::server("nginx", Some((port, port))),
     );
-    r.hosts.insert(
-        "legacy.test".into(),
-        Backend {
-            server: "apache".into(),
-            ports: None,
-        },
-    );
+    r.hosts
+        .insert("legacy.test".into(), Backend::server("apache", None));
     r
 }
 
@@ -306,12 +308,13 @@ fn plan_routes_every_site_and_loads_certificates() {
                 domain: None,
                 php: None,
                 server: server.map(Into::into),
+                ..Default::default()
             },
         )
         .expect("site");
     }
-    let plan =
-        javal_env_daemon::proxy::plan(&paths, &[("nginx".into(), (18080, 18443))]).expect("plan");
+    let plan = javal_env_daemon::proxy::plan(&paths, &[("nginx".into(), (18080, 18443))], &[])
+        .expect("plan");
     assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
     assert!(plan.tls.is_some(), "certificates from the local CA");
     let shop = &plan.routes.hosts["shop.test"];
@@ -360,4 +363,151 @@ async fn status_and_setting_through_rpc() {
         serde_json::from_value(call(method::PROXY_STATUS, serde_json::Value::Null).await)
             .expect("status");
     assert!(!st.enabled);
+}
+
+#[tokio::test]
+async fn path_rules_app_sites_and_web_pages() {
+    let live = echo_backend().await;
+    let dead = {
+        let l = TcpListener::bind(any_port()).await.expect("bind");
+        l.local_addr().expect("addr").port()
+    };
+    let mut r = Routes::default();
+    // A PHP site whose server is down, with a WebSocket server beside it.
+    let mut shop = Backend::server("nginx", None);
+    shop.paths = vec![PathRoute {
+        path: "/socket".into(),
+        port: live,
+    }];
+    r.hosts.insert("shop.test".into(), shop);
+    r.hosts.insert(
+        "api.test".into(),
+        Backend {
+            kind: Kind::App,
+            server: "app".into(),
+            ports: Some((dead, dead)),
+            paths: Vec::new(),
+        },
+    );
+    r.hosts.insert(
+        "ui.test".into(),
+        Backend {
+            kind: Kind::App,
+            server: "app".into(),
+            ports: Some((live, live)),
+            paths: Vec::new(),
+        },
+    );
+    r.hosts.insert(
+        "mailpit.test".into(),
+        Backend {
+            kind: Kind::Web,
+            server: "mailpit".into(),
+            ports: None,
+            paths: Vec::new(),
+        },
+    );
+    let listed = r.list();
+    let shop_route = listed
+        .iter()
+        .find(|x| x.domain == "shop.test")
+        .expect("shop");
+    assert_eq!(
+        (shop_route.kind.as_str(), shop_route.paths.len()),
+        ("site", 1)
+    );
+    let proxy = FrontProxy::default();
+    proxy.set_routes(r);
+    let l = proxy.start(any_port(), any_port()).await.expect("start");
+    let fetch = |host: &'static str, path: &'static str| async move {
+        let mut s = TcpStream::connect(l.http).await.expect("connect");
+        get_path(&mut s, host, path, "").await
+    };
+
+    let (status, body) = fetch("shop.test", "/socket/x?y=1").await;
+    assert!(status.contains("200"), "{status}");
+    assert!(
+        body.starts_with("GET /socket/x?y=1 HTTP/1.1"),
+        "path kept: {body}"
+    );
+    assert!(
+        body.to_ascii_lowercase().contains("host: shop.test"),
+        "{body}"
+    );
+    let (status, body) = fetch("shop.test", "/sockets").await;
+    assert!(status.contains("503"), "not under the rule: {status}");
+    assert!(body.contains("jve start nginx"), "{body}");
+
+    let (status, body) = fetch("ui.test", "/").await;
+    assert!(status.contains("200"), "{status}");
+    assert!(body.starts_with("GET / HTTP/1.1"), "{body}");
+    let (status, body) = fetch("api.test", "/").await;
+    assert!(status.contains("502"), "{status}");
+    assert!(body.contains(&format!("port {dead}")), "{body}");
+    assert!(body.contains("Start your app"), "{body}");
+
+    let (status, body) = fetch("mailpit.test", "/").await;
+    assert!(status.contains("503"), "{status}");
+    assert!(body.contains("service mailpit"), "{body}");
+    assert!(body.contains("jve start mailpit"), "{body}");
+    proxy.stop().await;
+}
+
+#[test]
+fn plan_includes_app_sites_rules_and_web_pages() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let paths = javal_env_core::paths::Paths::under(tmp.path());
+    javal_env_daemon::sites::add(
+        &paths,
+        javal_env_core::rpc::SiteAddParams {
+            name: "api".into(),
+            proxy: Some(3000),
+            ..Default::default()
+        },
+    )
+    .expect("app site");
+    javal_env_daemon::sites::add(
+        &paths,
+        javal_env_core::rpc::SiteAddParams {
+            name: "shop".into(),
+            root: tmp.path().display().to_string(),
+            routes: vec![PathRoute {
+                path: "/socket".into(),
+                port: 6001,
+            }],
+            ..Default::default()
+        },
+    )
+    .expect("site");
+    // A plugin with a web page, turned on.
+    let dir = javal_env_core::plugin::plugin_dir(&paths, "com.example.inbox");
+    std::fs::create_dir_all(&dir).expect("dir");
+    std::fs::write(
+        dir.join("plugin.toml"),
+        "api = 1\nid = \"com.example.inbox\"\nname = \"Inbox\"\nversion = \"1.0.0\"\n\
+         tool = \"inbox\"\ncategory = \"mail\"\n[[services]]\nname = \"inbox\"\n\
+         binary = \"inbox\"\nports = [8025]\n[[web]]\nport = 8025\n",
+    )
+    .expect("plugin");
+    std::fs::write(
+        paths.config_file(),
+        "[modules]\nenabled = [\"com.example.inbox\"]\n",
+    )
+    .expect("config");
+
+    let plan = javal_env_daemon::proxy::plan(&paths, &[], &["inbox".to_owned()]).expect("plan");
+    assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+    let api = &plan.routes.hosts["api.test"];
+    assert_eq!((api.kind, api.ports), (Kind::App, Some((3000, 3000))));
+    let shop = &plan.routes.hosts["shop.test"];
+    assert_eq!((shop.kind, shop.ports), (Kind::Site, None));
+    assert_eq!(shop.paths[0].port, 6001);
+    let inbox = &plan.routes.hosts["inbox.test"];
+    assert_eq!((inbox.kind, inbox.ports), (Kind::Web, Some((8025, 8025))));
+    assert!(plan.routes.fallback.is_none());
+    // Every name has a certificate, the page's under its own key.
+    let (crt, _) = javal_env_daemon::tls::cert_files(&paths, "_web-inbox.test");
+    assert!(crt.is_file(), "{}", crt.display());
+    let stopped = javal_env_daemon::proxy::plan(&paths, &[], &[]).expect("plan");
+    assert_eq!(stopped.routes.hosts["inbox.test"].ports, None);
 }
