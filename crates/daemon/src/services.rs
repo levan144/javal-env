@@ -452,12 +452,9 @@ fn render_files(
         let src = dir.join(&f.template);
         let text = fs::read_to_string(&src)
             .map_err(|e| InstallError::Failed(format!("reading {}: {e}", src.display())))?;
-        let text = expand_arg(
-            &javal_env_core::plugin::fill_text(&text, &m.values),
-            version_dir,
-            state,
-            logs,
-        );
+        let text = javal_env_core::template::render(&text, &m.settings, &m.values)
+            .map_err(|e| InstallError::Failed(format!("template {}: {e}", src.display())))?;
+        let text = expand_arg(&text, version_dir, state, logs);
         let dest = state_path(state, &f.dest);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)

@@ -231,7 +231,9 @@ enum PluginCmd {
         module: String,
     },
     /// Change module settings: `jve plugin set <id> port=2525 verbose=true`.
-    /// Running services of the module restart.
+    /// A list setting takes JSON:
+    /// `users='[{"name":"ann","password":"..."}]'`. Running services of the
+    /// module restart.
     Set {
         module: String,
         /// `key=value` pairs.
@@ -1130,8 +1132,8 @@ async fn plugin_cmd(
             let mut c = client(endpoint).await?;
             let values = values
                 .into_iter()
-                .map(|(k, v)| (k, Value::String(v)))
-                .collect();
+                .map(|(k, v)| Ok((k.clone(), setting_arg(&k, v)?)))
+                .collect::<anyhow::Result<_>>()?;
             let s: ModuleSettings = c
                 .call_as(
                     method::MODULES_SET_SETTINGS,
@@ -1207,6 +1209,17 @@ fn permissions_text(m: &javal_env_core::rpc::PluginPermissions) -> String {
     out.join("\n")
 }
 
+/// A `key=value` argument as JSON: a list setting is written as a JSON
+/// array; anything else goes as text, which the daemon converts by type.
+fn setting_arg(key: &str, v: String) -> anyhow::Result<Value> {
+    if v.trim_start().starts_with('[') {
+        serde_json::from_str(&v)
+            .map_err(|e| anyhow::anyhow!("setting `{key}`: the list is not valid JSON: {e}"))
+    } else {
+        Ok(Value::String(v))
+    }
+}
+
 fn print_module_settings(s: &ModuleSettings, json: bool) -> anyhow::Result<()> {
     if json {
         println!("{}", serde_json::to_string(s)?);
@@ -1218,6 +1231,7 @@ fn print_module_settings(s: &ModuleSettings, json: bool) -> anyhow::Result<()> {
     for st in &s.settings {
         let show = |v: &Value| match v {
             Value::String(t) => t.clone(),
+            Value::Array(items) => format!("{} items", items.len()),
             other => other.to_string(),
         };
         println!(
@@ -1232,6 +1246,14 @@ fn print_module_settings(s: &ModuleSettings, json: bool) -> anyhow::Result<()> {
                 format!(" (default {})", show(&st.default))
             }
         );
+        for item in st.value.as_array().into_iter().flatten() {
+            let fields: Vec<String> = st
+                .fields
+                .iter()
+                .map(|f| format!("{}={}", f.key, show(&item[&f.key])))
+                .collect();
+            println!("{:<20} - {}", "", fields.join(" "));
+        }
     }
     Ok(())
 }
@@ -1788,5 +1810,16 @@ mod tests {
         let sig_bytes = std::fs::read(sig).expect("sig");
         javal_env_core::registry::verify_index(body, &sig_bytes, &[public], 1, 0)
             .expect("verifies");
+    }
+
+    #[test]
+    fn list_settings_take_json() {
+        assert_eq!(
+            setting_arg("port", "2525".into()).expect("text"),
+            Value::String("2525".into())
+        );
+        let v = setting_arg("users", r#"[{"name":"ann"}]"#.into()).expect("list");
+        assert_eq!(v[0]["name"], "ann");
+        assert!(setting_arg("users", "[{".into()).is_err());
     }
 }

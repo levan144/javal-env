@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { changedSettings, filterAvailable, parseSetting, permissionLines, sourceLabel } from "./plugins";
+import { changedSettings, filterAvailable, newRow, parseSetting, permissionLines, rawOf, sourceLabel } from "./plugins";
 import type { AvailablePlugin, SettingInfo } from "./types";
 
 const none = { ports: [], binaries: [], services: [], keeps_running: false, setup_steps: 0 };
@@ -84,5 +84,29 @@ describe("plugins", () => {
   it("sends only changed settings", () => {
     const s = [setting("port", { key: "port", value: 1025 }), setting("bool", { key: "v", value: false })];
     expect(changedSettings(s, { port: 1025, v: true })).toEqual({ v: true });
+  });
+
+  it("checks list settings row by row", () => {
+    const f = (key: string, kind: string, extra: Partial<SettingInfo> = {}): SettingInfo => ({
+      ...setting(kind, extra),
+      key,
+      label: key,
+      default: kind === "bool" ? false : "",
+    });
+    const users = setting("list", {
+      unique: "name",
+      max_items: 2,
+      fields: [f("admin", "bool"), f("name", "string", { required: true }), f("password", "secret")],
+    });
+    expect(newRow(users)).toEqual({ admin: false, name: "", password: "" });
+    const rows = [{ admin: true, name: "ann", password: "x" }];
+    expect(parseSetting(users, rows)).toEqual({ value: [{ admin: true, name: "ann", password: "x" }] });
+    expect(parseSetting(users, [{ admin: false, name: " ", password: "" }])).toEqual({ error: "Item 1, name: Required" });
+    expect(parseSetting(users, [...rows, ...rows])).toEqual({ error: '"ann" is used twice' });
+    expect("error" in parseSetting(users, [...rows, ...rows, ...rows])).toBe(true);
+    expect(rawOf(users, [{ admin: true, name: "ann", password: "x" }])).toEqual(rows);
+    const s = [{ ...users, value: [{ admin: true, name: "ann", password: "x" }] }];
+    expect(changedSettings(s, { k: [{ admin: true, name: "ann", password: "x" }] })).toEqual({});
+    expect(changedSettings(s, { k: [] })).toEqual({ k: [] });
   });
 });

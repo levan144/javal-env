@@ -202,11 +202,13 @@ export interface PluginSourceInfo {
   official: boolean;
 }
 
-export type SettingValue = number | boolean | string;
+export type ScalarSetting = number | boolean | string;
+/** A list setting holds records with the list's fields. */
+export type SettingValue = ScalarSetting | Record<string, ScalarSetting>[];
 
 export interface SettingInfo {
   key: string;
-  /** `port`, `int`, `bool`, `string` or `choice`. */
+  /** `port`, `int`, `bool`, `string`, `secret`, `choice` or `list`. */
   kind: string;
   label: string;
   description: string;
@@ -215,6 +217,14 @@ export interface SettingInfo {
   min: number | null;
   max: number | null;
   choices: string[];
+  /** Text that may not be empty (list fields). */
+  required?: boolean;
+  /** For a list: each item's fields. */
+  fields?: SettingInfo[];
+  /** For a list: the field no two items may share. */
+  unique?: string | null;
+  /** For a list: most items. */
+  max_items?: number | null;
 }
 
 export interface ModuleSettings {

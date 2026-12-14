@@ -161,18 +161,34 @@ Plugin fields on top of the module format:
 
 - `api = 1` (required), `version` (required, the plugin's own), `author`, `license`,
   `platforms` (`windows-x86_64`, or just `windows`; empty means all).
-- `[settings.<key>]`: `type` (`port`, `int`, `bool`, `string`, `choice`), `default`,
-  optional `label`, `description` (string or translations), `min`, `max`, `choices`.
-  Ports are 1024-65535; text has no braces or control characters and 256 bytes at most.
-  Values chosen by the user are kept in `config.toml` under
-  `[module_settings."<id>"]`.
+- `[settings.<key>]`: `type` (`port`, `int`, `bool`, `string`, `secret`, `choice`,
+  `list`), `default`, optional `label`, `description` (string or translations), `min`,
+  `max`, `choices`. Ports are 1024-65535; text has no braces or control characters and
+  256 bytes at most. `secret` is text shown as a password field and hidden from MCP
+  clients below `full`. Values chosen by the user are kept in `config.toml` under
+  `[module_settings."<id>"]` (a list as an array of inline tables).
+- A `list` setting (such as FTP users) holds up to `max_items` (default and most 100)
+  records with the `[settings.<key>.fields.<field>]` it defines: 1 to 16 fields of type
+  `int`, `bool`, `string`, `secret` or `choice`, each with a `default` (used when an item
+  leaves it out) and optional `required = true` (text may not be empty). `unique = "<field>"`
+  refuses two items with the same value. Lists are for templates only; `{settings.<key>}`
+  of a list in an argument is an error. Over RPC (`modules.settings`, `set_settings`) a
+  list value is a JSON array of objects, and `SettingInfo.fields` describes the fields;
+  the CLI takes JSON: `jve plugin set <id> users='[{"name":"ann"}]'`.
 - `{settings.<key>}` in any string under `[[services]]`. It is filled when the manifest is
   loaded, as values in the parsed TOML (never by editing the text): as text everywhere,
   and as a number inside `ports`, so `ports = ["{settings.port}"]` reads as a port. An
   unknown key is an error, and a service that names a `port` setting must list it in
   `ports` (so it is checked before start and shown before install).
 - `[[services.files]]` `template` (path in the package) and `dest` (`{state}/...`): written
-  before every start with settings and path placeholders filled in.
+  before every start with settings and path placeholders filled in. Template tags
+  (`crates/core/src/template.rs`): `{settings.<key>}` (text), `{settings.<key>|json}`
+  (JSON: quoted, escaped text, or a list as an array of objects), and
+  `{#each settings.<list>}` ... `{/each}` repeating its block per item with
+  `{item.<field>}` / `{item.<field>|json}` inside (no nesting). A loop tag followed by a
+  line break drops it, so tags on their own lines leave no blank lines. Other braces are
+  plain text. Templates are parsed against the definitions, so a wrong tag inside a loop
+  is reported by `jve plugin lint` even while the list is empty.
 - `[[services.init]]` `binary`, `args`, `creates` (`{state}/...`) and `timeout_secs`
   (default 120, at most 600): run in order before a start while `creates` is missing;
   output in `<state>/logs/init.log`; an empty file is written at `creates` if the step

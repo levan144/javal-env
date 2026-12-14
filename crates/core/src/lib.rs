@@ -18,6 +18,7 @@ pub mod registry;
 pub mod resolve;
 pub mod rpc;
 pub mod site;
+pub mod template;
 pub mod version;
 
 #[cfg(feature = "ipc")]

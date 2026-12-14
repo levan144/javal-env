@@ -460,6 +460,26 @@ impl JavalEnvMcp {
             .map_err(|e| McpError::internal_error(format!("tool call failed: {e}"), None))?
     }
 
+    /// A call that returns module settings: `secret` values are hidden
+    /// below full access.
+    async fn settings_call(
+        &self,
+        tool: &str,
+        rpc: &'static str,
+        params: Value,
+    ) -> Result<CallToolResult, McpError> {
+        let reveal = self.opts.level >= Level::Full;
+        let args = params.clone();
+        self.run(tool, args, move |mut c| async move {
+            let mut v = c.call(rpc, params).await?;
+            if !reveal {
+                mask_secret_settings(&mut v);
+            }
+            Ok((v, Vec::new()))
+        })
+        .await
+    }
+
     async fn simple(
         &self,
         tool: &str,
@@ -471,6 +491,46 @@ impl JavalEnvMcp {
             Ok((c.call(rpc, params).await?, Vec::new()))
         })
         .await
+    }
+}
+
+const HIDDEN: &str = "[redacted]";
+
+/// Hide the values of `secret` settings (and `secret` fields of list
+/// settings) in a [`javal_env_core::rpc::ModuleSettings`] reply.
+fn mask_secret_settings(v: &mut Value) {
+    let Some(settings) = v.get_mut("settings").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let hide = |x: &mut Value| {
+        if x.as_str().is_some_and(|s| !s.is_empty()) {
+            *x = Value::String(HIDDEN.to_owned());
+        }
+    };
+    for s in settings {
+        match s["kind"].as_str() {
+            Some("secret") => {
+                hide(&mut s["value"]);
+                hide(&mut s["default"]);
+            }
+            Some("list") => {
+                let secret_fields: Vec<String> = s["fields"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|f| f["kind"] == "secret")
+                    .filter_map(|f| f["key"].as_str().map(str::to_owned))
+                    .collect();
+                for item in s["value"].as_array_mut().into_iter().flatten() {
+                    for f in &secret_fields {
+                        if let Some(x) = item.get_mut(f) {
+                            hide(x);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -612,7 +672,7 @@ impl JavalEnvMcp {
         &self,
         Parameters(a): Parameters<ModuleArg>,
     ) -> Result<CallToolResult, McpError> {
-        self.simple(
+        self.settings_call(
             "module_settings",
             method::MODULES_SETTINGS,
             json!({ "module": a.module }),
@@ -633,7 +693,7 @@ impl JavalEnvMcp {
         &self,
         Parameters(a): Parameters<ModuleSettingsArg>,
     ) -> Result<CallToolResult, McpError> {
-        self.simple(
+        self.settings_call(
             "set_module_settings",
             method::MODULES_SET_SETTINGS,
             json!({ "module": a.module, "values": a.values }),
@@ -1268,5 +1328,27 @@ mod tests {
             Level::Full,
             "unknown tools fail closed"
         );
+    }
+
+    #[test]
+    fn secret_settings_are_masked() {
+        let mut v = json!({"module": "x", "settings": [
+            {"key": "token", "kind": "secret", "value": "s3cret", "default": ""},
+            {"key": "name", "kind": "string", "value": "bob", "default": "a"},
+            {"key": "users", "kind": "list", "value": [
+                {"name": "ann", "password": "pw1"},
+                {"name": "ben", "password": ""}
+            ], "fields": [
+                {"key": "name", "kind": "string"},
+                {"key": "password", "kind": "secret"}
+            ]}
+        ]});
+        mask_secret_settings(&mut v);
+        assert_eq!(v["settings"][0]["value"], "[redacted]");
+        assert_eq!(v["settings"][0]["default"], "");
+        assert_eq!(v["settings"][1]["value"], "bob");
+        assert_eq!(v["settings"][2]["value"][0]["password"], "[redacted]");
+        assert_eq!(v["settings"][2]["value"][0]["name"], "ann");
+        assert_eq!(v["settings"][2]["value"][1]["password"], "");
     }
 }

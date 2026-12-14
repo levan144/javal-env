@@ -504,7 +504,7 @@ pub struct PluginRemoveParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingInfo {
     pub key: String,
-    /// `port`, `int`, `bool`, `string` or `choice`.
+    /// `port`, `int`, `bool`, `string`, `secret`, `choice` or `list`.
     pub kind: String,
     pub label: String,
     pub description: String,
@@ -513,6 +513,18 @@ pub struct SettingInfo {
     pub min: Option<i64>,
     pub max: Option<i64>,
     pub choices: Vec<String>,
+    /// Text that may not be empty (list fields).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub required: bool,
+    /// For a list: each item's fields (their `value` is null).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<SettingInfo>,
+    /// For a list: the field no two items may share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unique: Option<String>,
+    /// For a list: most items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_items: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
