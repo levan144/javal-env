@@ -56,10 +56,11 @@ ES_JAVA_OPTS = "-Xms{settings.heap_mb}m -Xmx{settings.heap_mb}m"
 [[actions]]
 id = "install-plugin"
 label = "Install an analysis plugin"
-description = "Adds one of Elastic's official plugins. Restart Elasticsearch afterwards."
+description = "Adds one of Elastic's official plugins to the Elasticsearch version the service runs. Plugins belong to one version: install them again after an update."
 binary = "elasticsearch-plugin"
 launcher = "script"
 args = ["install", "--batch", "{input.plugin}"]
+requires_stopped = true
 timeout_secs = 300
 
 [actions.inputs.plugin]
@@ -85,12 +86,23 @@ binary = "elasticsearch-plugin"
 launcher = "script"
 args = ["remove", "{input.plugin}"]
 confirm = "Remove this plugin? Indices that use it stop working."
+requires_stopped = true
 
 [actions.inputs.plugin]
-type = "string"
-label = "Plugin name"
-default = ""
-required = true
+type = "choice"
+label = "Plugin"
+default = "analysis-icu"
+choices = [
+    "analysis-icu",
+    "analysis-kuromoji",
+    "analysis-nori",
+    "analysis-phonetic",
+    "analysis-smartcn",
+    "analysis-stempel",
+    "analysis-ukrainian",
+    "mapper-murmur3",
+    "mapper-size",
+]
 
 [[actions]]
 id = "list-plugins"

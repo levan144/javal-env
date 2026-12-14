@@ -229,7 +229,7 @@ Plugin fields on top of the module format:
   and `launcher` (from the module's tool, like a service), `args`, `[actions.inputs.<key>]`
   (typed like settings, except `list`, kept in the listed order; `required` text may
   default to empty), `confirm` (a question; the daemon refuses to run without
-  `confirmed`), `service` (default: the module's first service), `requires_running`,
+  `confirmed`), `service` (default: the module's first service), `requires_running` or `requires_stopped`,
   `timeout_secs` (default 60, at most 600). Arguments may use `{version}`, `{state}`,
   `{logs}`, `{settings.<key>}` (filled at load) and `{input.<key>}` (filled once at run
   time, never expanded again; no shell; for script launchers input values are refused if

@@ -110,7 +110,7 @@ Placeholders in arguments, environment values and destinations:
 | Placeholder | Meaning |
 | --- | --- |
 | `{version}` | the version folder being run |
-| `{state}` | the service's own data folder (the only place it may write) |
+| `{state}` | the service's own data folder; rendered files and setup outputs must be here |
 | `{logs}` | the Javal Env logs folder |
 | `{settings.<key>}` | a setting's current value |
 
@@ -123,8 +123,10 @@ Templates are plain text with:
   YAML or any format where a password could break quoting.
 - `{#each settings.list}...{/each}` with `{item.field}` / `{item.field|json}` inside: one
   copy per row, for things like FTP users.
+- `{state}`, `{version}` and `{logs}`: the same paths as in arguments, filled after the
+  settings.
 
-Anything else in braces is left alone, so `{` in your config format is fine.
+Any other text in braces is left alone, so `{` in your config format is fine.
 
 ### Actions
 
@@ -138,7 +140,8 @@ label = "Flush all keys"
 binary = "mything-cli"
 args = ["-p", "{settings.port}", "flush", "{input.db}"]
 confirm = "Delete every key?"        # the user must confirm; MCP needs full access
-requires_running = true
+requires_running = true              # or requires_stopped, for actions that change
+                                     # files the running program holds open
 timeout_secs = 60                    # at most 600
 
 [actions.inputs.db]
@@ -153,7 +156,8 @@ default = 0
 
 - Listen on `127.0.0.1` only. Arguments, environment values, rendered templates and action
   inputs that would bind every interface (`0.0.0.0`, `[::]`, `*:`) are refused.
-- Write only under `{state}`. Destinations and `creates` must stay inside it.
+- Rendered files (`dest`) and setup outputs (`creates`) must be inside `{state}`. Point the
+  program's data at `{state}` and its logs at `{logs}`.
 - Ports below 1024 are refused; only numbers and `{settings.*}` port values are allowed.
 - Script launchers: arguments and input values may not contain `% ! " ^ & | < > ( )`.
 - Environment names that change how programs load (`PATH`, `LD_PRELOAD`, ...) are refused.
@@ -175,9 +179,11 @@ looked up in the folder and its `bin/`.
 1. `jve plugin lint` and test with `jve plugin install --dev .`.
 2. `jve plugin pack . --url plugins/<id>/<file>.zip` writes the zip and prints its index
    entry.
-3. Add the entry (and any tool versions) to your registry's `index.json`, raise `serial`,
-   then `jve registry sign index.json --key <secret key>`.
-4. Host `index.json`, `index.json.sig` and the zips over HTTPS. Users add the source with
+3. Once: `jve registry keygen --out <secret key file>` creates your signing key and prints
+   the public key users will trust. Keep the file private.
+4. Add the entry (and any tool versions) to your registry's `index.json`, raise `serial`,
+   then `jve registry sign index.json --key <secret key file>`.
+5. Host `index.json`, `index.json.sig` and the zips over HTTPS. Users add the source with
    `jve plugin source add <url> --key <public key>`.
 
 Official plugins live in this repository under `plugins/` and are checked by

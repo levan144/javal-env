@@ -996,6 +996,12 @@ timeout_secs = 1
 id = "orphan"
 binary = "actsvc"
 args = ["--orphan"]
+
+[[actions]]
+id = "offline"
+binary = "actsvc"
+args = ["--echo", "offline"]
+requires_stopped = true
 "#
     );
     std::fs::create_dir_all(&src).expect("mkdir");
@@ -1009,7 +1015,9 @@ args = ["--orphan"]
     .await);
     assert_eq!(
         p.permissions.actions,
-        ["echo", "wipe", "ping", "broken", "slow", "orphan"]
+        [
+            "echo", "wipe", "ping", "broken", "slow", "orphan", "offline"
+        ]
     );
     let dir = paths.versions_dir().join("actsvc").join("1.0.0");
     std::fs::create_dir_all(&dir).expect("mkdir");
@@ -1086,8 +1094,17 @@ args = ["--orphan"]
             .is_some_and(|e| e.message.contains("running")),
         "{r:?}"
     );
+    let r: ActionResult = ok(run("offline", json!({}), false).await);
+    assert!(r.output.contains("offline"), "{}", r.output);
     ok::<ServiceInfo>(call(&state, method::SERVICES_START, json!({"service": "actsvc"})).await);
     wait_for_port(port).await;
+    let r = run("offline", json!({}), false).await;
+    assert!(
+        r.error
+            .as_ref()
+            .is_some_and(|e| e.message.contains("stopped")),
+        "{r:?}"
+    );
     let r: ActionResult = ok(run("ping", json!({}), false).await);
     assert!(r.output.contains("pong"), "{}", r.output);
     // A failing command is a result, not an error.
