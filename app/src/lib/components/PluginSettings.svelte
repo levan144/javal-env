@@ -98,7 +98,7 @@
             <input {id} type="checkbox" class="size-4 accent-accent" bind:checked={raw[s.key] as boolean} />
           {:else if s.kind === "choice"}
             <select {id} class="field" bind:value={raw[s.key]}>
-              {#each s.choices as c (c)}<option value={c}>{c}</option>{/each}
+              {#each s.choices as c, i (i)}<option value={c}>{c}</option>{/each}
             </select>
           {:else}
             <input

@@ -19,11 +19,32 @@ export function permissionLines(p: PluginPermissions): string[] {
   return out;
 }
 
+/** Categories the Plugins page filters by; anything else counts as "other". */
+export const PLUGIN_CATEGORIES: [string, string][] = [
+  ["", "All"],
+  ["cache", "Cache"],
+  ["database", "Databases"],
+  ["mail", "Mail"],
+  ["search", "Search"],
+  ["storage", "Storage"],
+  ["queue", "Queues"],
+  ["web-server", "Web servers"],
+  ["web-app", "Web apps"],
+  ["language", "Languages"],
+  ["tool", "Tools"],
+  ["other", "Other"],
+];
+
+function categoryOf(p: AvailablePlugin): string {
+  const c = p.category ?? "other";
+  return PLUGIN_CATEGORIES.some(([id]) => id === c && id !== "") ? c : "other";
+}
+
 /** Plugins matching a search text and category ("" = all), official first. */
 export function filterAvailable(list: AvailablePlugin[], query: string, category: string): AvailablePlugin[] {
   const q = query.trim().toLowerCase();
   return list
-    .filter((p) => !category || (p.category ?? "other") === category)
+    .filter((p) => !category || categoryOf(p) === category)
     .filter(
       (p) =>
         !q ||
@@ -54,6 +75,7 @@ export function parseSetting(s: SettingInfo, raw: string | boolean): { value: Se
       const text = String(raw).trim();
       if (!/^-?\d+$/.test(text)) return { error: "Enter a whole number" };
       const n = Number(text);
+      if (!Number.isSafeInteger(n)) return { error: "Too large" };
       const min = s.kind === "port" ? Math.max(s.min ?? 1024, 1024) : s.min;
       const max = s.kind === "port" ? Math.min(s.max ?? 65535, 65535) : s.max;
       if (min !== null && n < min) return { error: `At least ${min}` };
@@ -64,8 +86,9 @@ export function parseSetting(s: SettingInfo, raw: string | boolean): { value: Se
       return s.choices.includes(String(raw)) ? { value: String(raw) } : { error: "Pick one of the choices" };
     default: {
       const text = String(raw);
-      if (text.length > 256) return { error: "At most 256 characters" };
-      if (/[{}\u0000-\u001f]/.test(text)) return { error: "No braces or control characters" };
+      // Same rules as the daemon: UTF-8 bytes, and Unicode control characters.
+      if (new TextEncoder().encode(text).length > 256) return { error: "Too long (at most 256 bytes)" };
+      if (/[{}\u0000-\u001f\u007f-\u009f]/.test(text)) return { error: "No braces or control characters" };
       return { value: text };
     }
   }

@@ -1086,6 +1086,12 @@ async fn plugin_cmd(
                     method::PLUGINS_INSTALL_LOCAL,
                     serde_json::to_value(PluginInstallLocalParams {
                         path: path.display().to_string(),
+                        // What was just checked here is what gets installed.
+                        expected: Some(javal_env_core::rpc::PluginExpected {
+                            id: m.id.clone(),
+                            version: m.version.clone(),
+                            permissions: javal_env_core::plugin::permissions(&m),
+                        }),
                     })?,
                 )
                 .await?;

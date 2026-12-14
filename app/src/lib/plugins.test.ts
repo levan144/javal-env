@@ -58,6 +58,7 @@ describe("plugins", () => {
     expect(filterAvailable(list, "zed", "").map((p) => p.name)).toEqual(["Zed"]);
     expect(filterAvailable(list, "", "storage").map((p) => p.name)).toEqual(["Store"]);
     expect(filterAvailable([avail("d.x.q", "Q", true, null)], "", "other")).toHaveLength(1);
+    expect(filterAvailable([avail("d.x.m", "M", true, "monitoring")], "", "other")).toHaveLength(1);
   });
 
   it("labels sources", () => {
@@ -75,6 +76,9 @@ describe("plugins", () => {
     expect("error" in parseSetting(setting("choice", { choices: ["a"] }), "c")).toBe(true);
     expect("error" in parseSetting(setting("string"), "{x}")).toBe(true);
     expect(parseSetting(setting("string"), "hi")).toEqual({ value: "hi" });
+    expect("error" in parseSetting(setting("string"), "ა".repeat(100))).toBe(true);
+    expect("error" in parseSetting(setting("string"), "a\u0085")).toBe(true);
+    expect("error" in parseSetting(setting("int"), "99999999999999999999")).toBe(true);
   });
 
   it("sends only changed settings", () => {

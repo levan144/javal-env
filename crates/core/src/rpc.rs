@@ -400,6 +400,18 @@ pub struct PluginsResult {
 pub struct PluginInstallLocalParams {
     /// Absolute path of the plugin folder.
     pub path: String,
+    /// What the user reviewed (from `plugins.inspect_local`); the install is
+    /// refused when the folder no longer matches it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<PluginExpected>,
+}
+
+/// The id, version and permissions a user approved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginExpected {
+    pub id: String,
+    pub version: Option<String>,
+    pub permissions: PluginPermissions,
 }
 
 /// A plugin a registry offers (its newest version that runs here).

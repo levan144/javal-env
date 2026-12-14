@@ -573,7 +573,7 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
                 .and_then(|plugins| to_value(PluginsResult { plugins }))
         }
         method::PLUGINS_INSTALL_LOCAL => match params::<PluginInstallLocalParams>(req.params) {
-            Ok(p) => install_plugin(state, PluginFrom::Local(PathBuf::from(p.path)))
+            Ok(p) => install_plugin(state, PluginFrom::Local(PathBuf::from(p.path), p.expected))
                 .await
                 .and_then(to_value),
             Err(e) => Err(e),
@@ -759,8 +759,9 @@ async fn running_of(state: &State, names: &[String]) -> Vec<String> {
 
 /// Where a plugin is installed from.
 enum PluginFrom {
-    /// A folder on this computer (unsigned, for plugin authors).
-    Local(PathBuf),
+    /// A folder on this computer (unsigned, for plugin authors), with what
+    /// the user reviewed.
+    Local(PathBuf, Option<javal_env_core::rpc::PluginExpected>),
     /// A downloaded and verified registry package.
     Registry(plugin_registry::Package),
 }
@@ -775,7 +776,7 @@ async fn install_plugin(
     let paths = state.paths.clone();
     let (old, m, from) = blocking(move || {
         let (m, _) = match &from {
-            PluginFrom::Local(src) => plugins::check_local(&paths, src)?,
+            PluginFrom::Local(src, _) => plugins::check_local(&paths, src)?,
             PluginFrom::Registry(pkg) => plugins::check_dir(&paths, &pkg.dir, &pkg.meta)?,
         };
         let old = match plugins::service_names(&paths, &m.id) {
@@ -793,7 +794,9 @@ async fn install_plugin(
     let paths = state.paths.clone();
     let shim = state.shim_exe.clone();
     let result = blocking(move || match from {
-        PluginFrom::Local(src) => plugins::install_local(&paths, shim.as_deref(), &src),
+        PluginFrom::Local(src, expected) => {
+            plugins::install_local(&paths, shim.as_deref(), &src, expected.as_ref())
+        }
         PluginFrom::Registry(pkg) => {
             let mut meta = pkg.meta.clone();
             meta.installed_at = plugins::now_secs();

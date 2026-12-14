@@ -15,7 +15,7 @@
   } from "@lucide/svelte";
   import PluginSettings from "../lib/components/PluginSettings.svelte";
   import { daemon } from "../lib/daemon";
-  import { filterAvailable, permissionLines, sourceLabel } from "../lib/plugins";
+  import { PLUGIN_CATEGORIES, filterAvailable, permissionLines, sourceLabel } from "../lib/plugins";
   import { errorText, refreshServices, toast } from "../lib/state.svelte";
   import type {
     AvailablePlugin,
@@ -24,19 +24,6 @@
     PluginSourceInfo,
     PluginsAvailableResult,
   } from "../lib/types";
-
-  const CATEGORIES: [string, string][] = [
-    ["", "All"],
-    ["cache", "Cache"],
-    ["database", "Databases"],
-    ["mail", "Mail"],
-    ["search", "Search"],
-    ["storage", "Storage"],
-    ["queue", "Queues"],
-    ["web-server", "Web servers"],
-    ["tool", "Tools"],
-    ["other", "Other"],
-  ];
 
   type Tab = "browse" | "installed" | "sources";
   let tab = $state<Tab>("browse");
@@ -55,6 +42,8 @@
   let local = $state<{ path: string; info: PluginInfo } | null>(null);
   /** Plugin whose settings are open. */
   let settingsOf = $state<string | null>(null);
+  /** Plugin whose remove choices are shown. */
+  let removing = $state<string | null>(null);
   /** Work in progress per plugin id (or "source"). */
   let busy = $state<Record<string, string>>({});
 
@@ -121,28 +110,33 @@
     return `${p.name} ${p.version ?? ""} ${verb}`;
   }
 
-  function install(p: AvailablePlugin) {
+  /**
+   * Install or update to exactly the version shown (and reviewed), from the
+   * source shown; the daemon refuses a package that differs from its entry.
+   */
+  function install(p: AvailablePlugin, verb: "Installing" | "Updating") {
     review = null;
-    void run(p.id, "Installing", async () => {
+    void run(p.id, verb, async () => {
       const d = await daemon();
-      const r = await d.call<PluginInfo>("plugins.install", { id: p.id, source: p.source_url });
-      return done(r, "installed");
+      const r = await d.call<PluginInfo>("plugins.install", {
+        id: p.id,
+        version: p.version,
+        source: p.source_url,
+      });
+      return done(r, verb === "Installing" ? "installed" : "updated");
     });
   }
 
-  function update(id: string) {
-    void run(id, "Updating", async () => {
-      const d = await daemon();
-      const r = await d.call<PluginInfo>("plugins.update", { id });
-      return done(r, (r.warnings ?? []).some((w) => w.includes("newest")) ? "is up to date" : "updated");
-    });
+  /** Updates are reviewed like installs: show the new version's permissions. */
+  function reviewUpdate(offer: AvailablePlugin) {
+    tab = "browse";
+    query = offer.id;
+    category = "";
+    review = `${offer.source_url}|${offer.id}`;
   }
 
-  function remove(p: PluginInfo) {
-    const purge = confirm(
-      `Remove ${p.name}?\n\nOK also deletes its data and settings. Cancel keeps them (you can reinstall later).`,
-    );
-    if (!purge && !confirm(`Remove ${p.name} and keep its data?`)) return;
+  function remove(p: PluginInfo, purge: boolean) {
+    removing = null;
     void run(p.id, "Removing", async () => {
       const d = await daemon();
       await d.call("plugins.remove", { id: p.id, purge });
@@ -167,7 +161,11 @@
     local = null;
     void run(l.info.id, "Installing", async () => {
       const d = await daemon();
-      const r = await d.call<PluginInfo>("plugins.install_local", { path: l.path });
+      const r = await d.call<PluginInfo>("plugins.install_local", {
+        path: l.path,
+        // Refused if the folder changed after this review.
+        expected: { id: l.info.id, version: l.info.version, permissions: l.info.permissions },
+      });
       return done(r, "installed from the folder");
     });
   }
@@ -276,7 +274,7 @@
     <div class="flex items-start gap-2 rounded-md border border-line bg-panel px-3 py-2 text-[13px] text-warn">
       <TriangleAlert class="mt-0.5 size-4 shrink-0" />
       <ul class="selectable flex flex-col gap-0.5">
-        {#each problems as p (p)}<li>{p}</li>{/each}
+        {#each problems as p, i (i)}<li>{p}</li>{/each}
       </ul>
     </div>
   {/if}
@@ -288,7 +286,7 @@
         <input class="field pl-8" placeholder="Search plugins" bind:value={query} aria-label="Search plugins" />
       </div>
       <select class="field w-40" bind:value={category} aria-label="Category">
-        {#each CATEGORIES as [id, label] (id)}<option value={id}>{label}</option>{/each}
+        {#each PLUGIN_CATEGORIES as [id, label] (id)}<option value={id}>{label}</option>{/each}
       </select>
     </div>
 
@@ -300,7 +298,7 @@
       </p>
     {:else}
       <ul class="card divide-y divide-line">
-        {#each shown as p (`${p.source_url}|${p.id}`)}
+        {#each shown as p, i (`${i}|${p.source_url}|${p.id}`)}
           {@const key = `${p.source_url}|${p.id}`}
           <li class="flex flex-col gap-3 px-4 py-3">
             <div class="flex flex-col gap-3 md:flex-row md:items-center">
@@ -331,7 +329,12 @@
               </div>
               <div class="flex shrink-0 items-center gap-2">
                 {#if p.installed_version && p.update}
-                  <button class="btn btn-primary" disabled={!!busy[p.id]} onclick={() => update(p.id)}>
+                  <button
+                    class="btn btn-primary"
+                    disabled={!!busy[p.id]}
+                    aria-expanded={review === key}
+                    onclick={() => (review = review === key ? null : key)}
+                  >
                     <RefreshCw class="size-4" /> Update to {p.version}
                   </button>
                 {:else if p.installed_version}
@@ -354,7 +357,9 @@
                 {@render permissions(p.permissions)}
                 <div class="flex justify-end gap-2">
                   <button class="btn" onclick={() => (review = null)}>Cancel</button>
-                  <button class="btn btn-primary" onclick={() => install(p)}>Install {p.version}</button>
+                  <button class="btn btn-primary" onclick={() => install(p, p.installed_version ? "Updating" : "Installing")}>
+                    {p.installed_version ? "Update to" : "Install"} {p.version}
+                  </button>
                 </div>
               </div>
             {/if}
@@ -395,7 +400,8 @@
               </div>
               <div class="flex shrink-0 items-center gap-2">
                 {#if offer}
-                  <button class="btn btn-primary" disabled={!!busy[p.id]} onclick={() => update(p.id)}>
+                  <button class="btn btn-primary" disabled={!!busy[p.id]} onclick={() => reviewUpdate(offer)}
+                    title="Review what the new version does first">
                     <RefreshCw class="size-4" /> Update to {offer.version}
                   </button>
                 {/if}
@@ -408,11 +414,26 @@
                     <Settings2 class="size-4" /> Settings
                   </button>
                 {/if}
-                <button class="btn-icon" disabled={!!busy[p.id]} title="Remove" aria-label="Remove {p.name}" onclick={() => remove(p)}>
+                <button
+                  class="btn-icon"
+                  disabled={!!busy[p.id]}
+                  title="Remove"
+                  aria-label="Remove {p.name}"
+                  aria-expanded={removing === p.id}
+                  onclick={() => (removing = removing === p.id ? null : p.id)}
+                >
                   <Trash2 class="size-4" />
                 </button>
               </div>
             </div>
+            {#if removing === p.id}
+              <div class="flex flex-wrap items-center justify-end gap-2 rounded-md bg-panel-2 px-3 py-2">
+                <span class="mr-auto text-xs">Remove {p.name}? Its services stop.</span>
+                <button class="btn" onclick={() => (removing = null)}>Cancel</button>
+                <button class="btn btn-primary" onclick={() => remove(p, false)}>Remove, keep data</button>
+                <button class="btn text-err" onclick={() => remove(p, true)}>Remove and delete data</button>
+              </div>
+            {/if}
             {#if settingsOf === p.id}
               <div class="rounded-md bg-panel-2 px-3 py-3">
                 <PluginSettings module={p.id} name={p.name} />
@@ -425,7 +446,7 @@
     {/if}
   {:else}
     <ul class="card divide-y divide-line">
-      {#each sources as s (s.url)}
+      {#each sources as s, i (i)}
         <li class="flex items-center gap-3 px-4 py-3">
           <div class="min-w-0 flex-1">
             <div class="flex items-center gap-2 text-[13px]">

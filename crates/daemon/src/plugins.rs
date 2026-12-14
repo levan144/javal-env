@@ -16,7 +16,9 @@ use javal_env_core::config::Config;
 use javal_env_core::module::{Catalog, Manifest};
 use javal_env_core::paths::Paths;
 use javal_env_core::plugin::{self, InstallMeta, META_FILE, SettingKind, SettingValue, read_meta};
-use javal_env_core::rpc::{ModuleSettings, PluginInfo, PluginPermissions, SettingInfo};
+use javal_env_core::rpc::{
+    ModuleSettings, PluginExpected, PluginInfo, PluginPermissions, SettingInfo,
+};
 use serde_json::Value;
 use tracing::{info, warn};
 
@@ -156,11 +158,30 @@ pub fn check_dir(paths: &Paths, src: &Path, meta: &Meta) -> Result<(Manifest, bo
 
 /// Copy the plugin in `src` into place (the caller stopped the services of
 /// an older copy). New plugins are switched on.
-pub fn install_local(paths: &Paths, shim_exe: Option<&Path>, src: &Path) -> Result<PluginInfo> {
-    check_local(paths, src)?;
+pub fn install_local(
+    paths: &Paths,
+    shim_exe: Option<&Path>,
+    src: &Path,
+    expected: Option<&PluginExpected>,
+) -> Result<PluginInfo> {
+    let (m, _) = check_local(paths, src)?;
+    if let Some(e) = expected {
+        check_expected(&m, e)?;
+    }
     let mut meta = local_meta(src);
     meta.installed_at = now_secs();
     install_dir(paths, shim_exe, src, meta)
+}
+
+/// Refuse a plugin that differs from what was shown for review.
+pub fn check_expected(m: &Manifest, e: &PluginExpected) -> Result<()> {
+    if m.id != e.id || m.version != e.version || permissions(m) != e.permissions {
+        return Err(InstallError::Invalid(format!(
+            "{} changed since it was reviewed; check it again before installing",
+            m.id
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn now_secs() -> u64 {
@@ -215,9 +236,26 @@ pub fn install_dir(
         .map_err(|e| InstallError::Failed(format!("encoding plugin metadata: {e}")))?;
     fs::write(staging.path().join(META_FILE), meta_bytes)
         .map_err(|e| InstallError::Failed(format!("writing plugin metadata: {e}")))?;
-    // The staged copy must load exactly like the source did.
+    // The staged copy must load exactly like the source did: a folder
+    // changed while it was copied is refused.
     plugin::lint(staging.path(), meta.is_official())
         .map_err(|e| InstallError::Failed(format!("the copied plugin does not load: {e}")))?;
+    // Compared with the user's saved settings applied, like `m`.
+    let chosen = load_config(paths)?
+        .module_settings
+        .get(&m.id)
+        .cloned()
+        .unwrap_or_default();
+    let staged = plugin::load_dir(staging.path(), &chosen, meta.is_official())
+        .map_err(|e| InstallError::Failed(format!("the copied plugin does not load: {e}")))?;
+    check_expected(
+        &staged,
+        &PluginExpected {
+            id: m.id.clone(),
+            version: m.version.clone(),
+            permissions: permissions(&m),
+        },
+    )?;
 
     let target = plugin::plugin_dir(paths, &m.id);
     fs::create_dir_all(paths.plugins_dir()).map_err(|e| {

@@ -258,7 +258,12 @@ as a button). Installed lists `plugins.list` with update, remove (with or withou
 and a settings form built from `modules.settings` (port, int, bool, string, choice;
 checked in the page, again by the daemon; only changed values are sent). Sources lists and
 adds or removes user sources (https URL plus a 64-hex key). "Install from folder" runs
-`plugins.inspect_local` and asks before `plugins.install_local`. Turning plugins on or
+`plugins.inspect_local` and asks before `plugins.install_local`, passing what was reviewed
+as `expected` (id, version, permissions) so a folder that changed in between is refused;
+every install also checks that the staged copy matches the checked source. Install and
+update send the exact version and source shown, and updates show the new version's
+permissions first. Remove offers "keep data" and "delete data" as separate buttons. A
+plugin's homepage opens only if it is a plain `https://` page. Turning plugins on or
 off and installing their program versions stays on the Modules page.
 
 ## Services
