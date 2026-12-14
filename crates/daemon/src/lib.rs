@@ -926,6 +926,9 @@ async fn service_action(
                 // Free or take ports 80/443 before the config is written, so
                 // it sees which ports are really free.
                 if serves_sites {
+                    // A server that cannot start must not take ports 80/443.
+                    let (paths, owned) = (state.paths.clone(), name.to_owned());
+                    blocking(move || services::check_startable(&paths, &owned)).await?;
                     ports_for_site_server(state, name).await?;
                 }
                 let (spec, mut problems) =

@@ -365,6 +365,32 @@ pub fn prepare(paths: &Paths, name: &str) -> Result<ServiceSpec> {
 
 /// [`prepare`], plus problems that do not stop the service (Nginx without
 /// HTTPS because port 443 is taken, for example).
+/// Fail fast, without touching anything, when `name` cannot start: unknown,
+/// module off, or the installed version lacks its program. Lets callers
+/// check before they take shared resources such as ports 80/443.
+pub fn check_startable(paths: &Paths, name: &str) -> Result<()> {
+    let catalog = catalog(paths)?;
+    let (m, t) = lookup(&catalog, name)?;
+    if !enabled(paths)?.contains(&m.id) {
+        return Err(InstallError::Disabled(format!(
+            "module {} is off; turn it on with `jve enable {}`",
+            m.name,
+            m.short_name()
+        )));
+    }
+    let version = service_version(paths, m, t)?;
+    let version_dir = paths.versions_dir().join(&m.tool).join(&version);
+    if find_program(&version_dir, &t.binary, t.launcher).is_none() {
+        return Err(InstallError::NotFound(format!(
+            "{} {version} has no `{}` {}",
+            m.name,
+            t.binary,
+            launcher_noun(t.launcher)
+        )));
+    }
+    Ok(())
+}
+
 pub fn prepare_with_notes(paths: &Paths, name: &str) -> Result<(ServiceSpec, Vec<String>)> {
     let catalog = catalog(paths)?;
     let (m, t) = lookup(&catalog, name)?;
