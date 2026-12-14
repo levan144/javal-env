@@ -145,15 +145,20 @@ Each site is a file in `%APPDATA%\Javal\Env\sites\`. While its web server runs, 
 apply at once: the daemon rewrites the site config, starts or stops PHP and reloads the
 server.
 
-Sites use Nginx unless you pick Apache. Apache listens on 8080 and 8443, so both can run at
-once:
+Sites use Nginx unless you pick Apache. Both can run at once: a small front proxy in the
+daemon owns ports 80 and 443 and passes each site to its server, so every site has a plain
+URL:
 
 ```sh
 jve enable apache
 jve install apache
-jve site add legacy C:\www\legacy --php 7.4 --server apache   # http://legacy.test:8080/
+jve site add legacy C:\www\legacy --php 7.4 --server apache   # http://legacy.test/
 jve start apache
+jve proxy                                 # which server each name goes to
 ```
+
+To let each server use its own ports instead (Nginx 80/443, Apache 8080/8443), run
+`jve settings --front-proxy off`.
 
 Apache sites read `.htaccess` files, so WordPress and Laravel rewrite rules work as they
 are.

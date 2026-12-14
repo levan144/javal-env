@@ -22,9 +22,9 @@ use javal_env_core::rpc::{
     ModuleActions, ModuleInfo, ModuleParams, ModuleSettings, ModuleSettingsPatch, ModulesResult,
     PluginIdParams, PluginInfo, PluginInstallLocalParams, PluginInstallParams, PluginRemoveParams,
     PluginSourceAddParams, PluginSourceRemoveParams, PluginSourcesResult, PluginsAvailableResult,
-    PluginsResult, RemoveParams, RunActionParams, ServiceInfo, ServiceParams, ServicesResult,
-    Settings, SettingsPatch, SiteAddParams, SiteInfo, SiteParams, SiteRemoved, SitesResult,
-    StatusResult, TlsStatus, ToolFilter, TopicsParams, method, topic,
+    PluginsResult, ProxyStatus, RemoveParams, RunActionParams, ServiceInfo, ServiceParams,
+    ServicesResult, Settings, SettingsPatch, SiteAddParams, SiteInfo, SiteParams, SiteRemoved,
+    SitesResult, StatusResult, TlsStatus, ToolFilter, TopicsParams, method, topic,
 };
 use serde_json::Value;
 
@@ -140,7 +140,15 @@ enum Cmd {
         /// (`on`), or stop every service on exit (`off`, the default).
         #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
         keep_databases_running: Option<bool>,
+        /// Put the front proxy on ports 80/443 in front of Nginx and Apache
+        /// (`on`, the default), or let each server use its own public ports
+        /// (`off`). Running web servers restart.
+        #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
+        front_proxy: Option<bool>,
     },
+    /// Front proxy on ports 80/443: whether it runs and where each site
+    /// name goes.
+    Proxy,
     /// List sites.
     Sites,
     /// Add or remove a site.
@@ -349,7 +357,8 @@ enum SiteCmd {
         /// Host name ending in .test or .localhost; `<name>.test` if omitted.
         #[arg(long)]
         domain: Option<String>,
-        /// Web server: nginx (default, port 80) or apache (port 8080).
+        /// Web server: nginx (default) or apache. Both serve on ports 80/443
+        /// through the front proxy (Apache on 8080/8443 when it is off).
         #[arg(long, value_parser = ["nginx", "apache"])]
         server: Option<String>,
     },
@@ -880,11 +889,13 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         } => action_cmd(&endpoint, cli.json, module, action, inputs, yes).await,
         Cmd::Settings {
             keep_databases_running,
+            front_proxy,
         } => {
             let mut c = client(&endpoint).await?;
-            let st: Settings = if keep_databases_running.is_some() {
+            let st: Settings = if keep_databases_running.is_some() || front_proxy.is_some() {
                 let patch = SettingsPatch {
                     keep_databases_running,
+                    front_proxy,
                 };
                 c.call_as(method::SETTINGS_SET, serde_json::to_value(patch)?)
                     .await?
@@ -899,10 +910,53 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     "keep-databases-running  {}",
                     on_off(st.keep_databases_running)
                 );
+                println!("front-proxy             {}", on_off(st.front_proxy));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Proxy => {
+            let mut c = client(&endpoint).await?;
+            let st: ProxyStatus = c.call_as(method::PROXY_STATUS, Value::Null).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&st)?);
+            } else {
+                print!("{}", proxy_text(&st));
             }
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+/// `jve proxy` as text.
+fn proxy_text(st: &ProxyStatus) -> String {
+    let mut out = String::new();
+    if !st.enabled {
+        out.push_str(
+            "front proxy is off: Nginx serves 80/443, Apache 8080/8443 \
+             (turn on with `jve settings --front-proxy on`)\n",
+        );
+    } else if !st.running {
+        out.push_str("front proxy is on; it listens while Nginx or Apache runs\n");
+    } else {
+        let port = |p: Option<u16>| p.map_or_else(|| "off".to_owned(), |p| p.to_string());
+        out.push_str(&format!(
+            "front proxy running  http {}  https {}\n",
+            port(st.http_port),
+            port(st.https_port)
+        ));
+        let width = st.routes.iter().map(|r| r.domain.len()).max().unwrap_or(0);
+        for r in &st.routes {
+            let target = match r.port {
+                Some(p) => format!("{} (127.0.0.1:{p})", r.server),
+                None => format!("{} (not running)", r.server),
+            };
+            out.push_str(&format!("  {:width$}  -> {target}\n", r.domain));
+        }
+    }
+    for w in &st.warnings {
+        out.push_str(&format!("warning: {w}\n"));
+    }
+    out
 }
 
 async fn plugin_cmd(
@@ -1824,20 +1878,68 @@ mod tests {
     }
 
     #[test]
+    fn proxy_text_lists_routes() {
+        let mut st = ProxyStatus {
+            enabled: true,
+            ..ProxyStatus::default()
+        };
+        assert!(proxy_text(&st).contains("listens while Nginx or Apache runs"));
+        st.running = true;
+        st.http_port = Some(80);
+        st.routes = vec![
+            javal_env_core::rpc::ProxyRoute {
+                domain: "shop.test".into(),
+                server: "nginx".into(),
+                port: Some(18080),
+            },
+            javal_env_core::rpc::ProxyRoute {
+                domain: "legacy.test".into(),
+                server: "apache".into(),
+                port: None,
+            },
+        ];
+        let text = proxy_text(&st);
+        assert!(text.contains("http 80  https off"), "{text}");
+        assert!(
+            text.contains("shop.test    -> nginx (127.0.0.1:18080)"),
+            "{text}"
+        );
+        assert!(text.contains("apache (not running)"));
+        st.enabled = false;
+        assert!(proxy_text(&st).contains("front proxy is off"));
+    }
+
+    #[test]
     fn settings_command_parses() {
         let c = Cli::try_parse_from(["jve", "settings"]).expect("show");
         assert!(matches!(
             c.command,
             Cmd::Settings {
-                keep_databases_running: None
+                keep_databases_running: None,
+                front_proxy: None
             }
+        ));
+        let c = Cli::try_parse_from(["jve", "settings", "--front-proxy", "off"]).expect("proxy");
+        assert!(matches!(
+            c.command,
+            Cmd::Settings {
+                front_proxy: Some(false),
+                ..
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["jve", "proxy"])
+                .expect("proxy")
+                .command,
+            Cmd::Proxy
         ));
         let c =
             Cli::try_parse_from(["jve", "settings", "--keep-databases-running", "on"]).expect("on");
         assert!(matches!(
             c.command,
             Cmd::Settings {
-                keep_databases_running: Some(true)
+                keep_databases_running: Some(true),
+                front_proxy: None
             }
         ));
         assert!(

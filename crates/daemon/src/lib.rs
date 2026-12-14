@@ -16,6 +16,7 @@ pub mod phpmyadmin;
 pub mod plugin_registry;
 pub mod plugins;
 pub mod process;
+pub mod proxy;
 pub mod services;
 pub mod settings;
 pub mod sites;
@@ -32,11 +33,12 @@ use javal_env_core::rpc::{
     LogsResult, METRICS_INTERVAL_MS, MetricsHistoryParams, MetricsHistoryResult, ModuleParams,
     ModuleSettingsPatch, ModulesResult, Notification, PingResult, PluginIdParams,
     PluginInstallLocalParams, PluginInstallParams, PluginRemoveParams, PluginSourceAddParams,
-    PluginSourceRemoveParams, PluginSourcesResult, PluginsResult, RemoveParams, Request, Response,
-    RpcError, RunActionParams, ServiceParams, ServicesResult, SettingsPatch, SiteAddParams,
-    SiteParams, SiteRemoved, SitesResult, StatusResult, ToolFilter, TopicsParams, TopicsResult,
-    code, method,
+    PluginSourceRemoveParams, PluginSourcesResult, PluginsResult, ProxyStatus, RemoveParams,
+    Request, Response, RpcError, RunActionParams, ServiceParams, ServicesResult, SettingsPatch,
+    SiteAddParams, SiteParams, SiteRemoved, SitesResult, StatusResult, ToolFilter, TopicsParams,
+    TopicsResult, code, method,
 };
+use javal_env_core::site;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -64,6 +66,8 @@ pub struct State {
     metrics: Arc<metrics::Metrics>,
     /// Where the hosts helper listens (tests turn it off).
     helper: std::sync::Mutex<hosts::Helper>,
+    /// Front proxy on 80/443; listens only while a site server runs behind it.
+    proxy: proxy::FrontProxy,
 }
 
 impl State {
@@ -79,6 +83,7 @@ impl State {
             supervisor: Arc::new(Supervisor::default()),
             metrics: Arc::new(metrics::Metrics::default()),
             helper: std::sync::Mutex::new(hosts::Helper::system()),
+            proxy: proxy::FrontProxy::default(),
         })
     }
 
@@ -162,6 +167,7 @@ pub async fn serve(mut listener: Listener, state: Arc<State>) -> Result<(), IpcE
     }
     let keep = settings::keep_databases_running(&state.paths);
     state.supervisor.stop_all(keep).await;
+    state.proxy.stop().await;
     Ok(())
 }
 
@@ -559,15 +565,10 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
                 .and_then(to_value)
         }
         method::SETTINGS_SET => match params::<SettingsPatch>(req.params) {
-            Ok(p) => {
-                let _guard = state.changes.lock().await;
-                let paths = state.paths.clone();
-                blocking(move || settings::set(&paths, &p))
-                    .await
-                    .and_then(to_value)
-            }
+            Ok(p) => set_settings(state, p).await.and_then(to_value),
             Err(e) => Err(e),
         },
+        method::PROXY_STATUS => proxy_status(state).await.and_then(to_value),
         method::PLUGINS_LIST => {
             let paths = state.paths.clone();
             blocking(move || plugins::list(&paths))
@@ -899,10 +900,13 @@ async fn service_action(
         let serves_sites = SITE_SERVERS.contains(&name);
         if action != method::SERVICES_START {
             state.supervisor.stop(name).await;
-            // A restart lines the pools up when it starts again.
+            // A restart lines the pools and the proxy up when it starts again.
             if serves_sites && action == method::SERVICES_STOP {
                 for p in sync_pools(state, None).await {
                     warn!(problem = %p, "PHP pools after stopping {name}");
+                }
+                for p in sync_proxy(state).await {
+                    warn!(problem = %p, "front proxy after stopping {name}");
                 }
             }
         }
@@ -920,6 +924,16 @@ async fn service_action(
                 if serves_sites {
                     problems.extend(sync_pools(state, Some(name)).await);
                 }
+                // Behind the front proxy: take ports 80/443 before the server
+                // starts, so a taken port 80 fails the start cleanly.
+                if serves_sites {
+                    if spec.ports.contains(&site::backend_port(name)) {
+                        start_proxy(state).await?;
+                    } else if proxied_servers(state).await.is_empty() {
+                        // Serving 80 itself: the proxy must let go of it.
+                        state.proxy.stop().await;
+                    }
+                }
                 let targets: Vec<(String, u16)> = spec
                     .ports
                     .iter()
@@ -934,14 +948,18 @@ async fn service_action(
                 Ok::<_, RpcError>((targets, problems))
             }
             .await;
-            let (targets, problems) = match started {
+            let (targets, mut problems) = match started {
                 Ok(v) => v,
                 Err(e) => {
                     // The server is down (a restart stopped it, or it never
-                    // started): pools that only it needed go too.
+                    // started): pools that only it needed go too, and so does
+                    // the proxy if nothing else runs behind it.
                     if serves_sites {
                         for p in sync_pools(state, None).await {
                             warn!(problem = %p, "PHP pools after {name} did not start");
+                        }
+                        for p in sync_proxy(state).await {
+                            warn!(problem = %p, "front proxy after {name} did not start");
                         }
                     }
                     return Err(e);
@@ -950,6 +968,9 @@ async fn service_action(
             // Report back once it accepts connections (databases take a
             // moment), so a script can use it right after `jve start`.
             wait_listening(state, &targets, Duration::from_secs(15)).await;
+            if serves_sites {
+                problems.extend(sync_proxy(state).await);
+            }
             let mut info = services::get(&state.paths, &state.supervisor, name)
                 .await
                 .map_err(rpc_err)?;
@@ -1108,14 +1129,18 @@ async fn apply_sites(state: &State) -> Vec<String> {
         };
         let paths = state.paths.clone();
         let server_state = services::state_dir(&paths, server);
-        // Keep what the running server listens on: HTTPS only if it has
-        // its HTTPS port.
-        let https = spec
-            .ports
-            .contains(&javal_env_core::site::server_ports(server).1);
+        // Keep what the running server listens on: behind the proxy if it
+        // has its internal port, HTTPS only if it has its HTTPS port. A
+        // changed setting applies on the next start.
+        let layout = if spec.ports.contains(&site::backend_port(server)) {
+            site::Layout::Proxied
+        } else {
+            site::Layout::Direct
+        };
+        let https = spec.ports.contains(&site::server_ports(server).1);
         let owned = (*server).to_owned();
         match blocking(move || {
-            sites::render_sites(&paths, &owned, &server_state, &version_dir, https)
+            sites::render_sites(&paths, &owned, &server_state, &version_dir, layout, https)
         })
         .await
         {
@@ -1132,6 +1157,7 @@ async fn apply_sites(state: &State) -> Vec<String> {
     if !reload.is_empty() {
         problems.extend(sync_pools(state, None).await);
     }
+    let any = !reload.is_empty();
     for spec in reload {
         let pid = match state.supervisor.status(&spec.name).await {
             Status::Running { pid, .. } => Some(pid),
@@ -1141,7 +1167,151 @@ async fn apply_sites(state: &State) -> Vec<String> {
             problems.push(e.to_string());
         }
     }
+    // New names and certificates for the proxy.
+    if any {
+        problems.extend(sync_proxy(state).await);
+    }
     problems
+}
+
+/// Site servers that run behind the front proxy now, with their internal
+/// ports.
+async fn proxied_servers(state: &State) -> Vec<(String, (u16, u16))> {
+    let mut out = Vec::new();
+    for server in SITE_SERVERS {
+        let ports = site::backend_ports(server);
+        if let Some(spec) = state.supervisor.active_spec(server).await
+            && spec.ports.contains(&ports.0)
+        {
+            out.push(((*server).to_owned(), ports));
+        }
+    }
+    out
+}
+
+fn proxy_addrs() -> (std::net::SocketAddr, std::net::SocketAddr) {
+    let local = std::net::Ipv4Addr::LOCALHOST;
+    (
+        (local, site::PROXY_HTTP_PORT).into(),
+        (local, site::PROXY_HTTPS_PORT).into(),
+    )
+}
+
+/// Listen on 80/443 (no-op when already listening).
+async fn start_proxy(state: &State) -> Result<proxy::Listening, RpcError> {
+    let (http, https) = proxy_addrs();
+    state.proxy.start(http, https).await.map_err(|e| {
+        let code = match e {
+            proxy::ProxyError::PortInUse { .. } => javal_env_core::rpc::code::PORT_IN_USE,
+            _ => javal_env_core::rpc::code::INSTALL_FAILED,
+        };
+        RpcError::new(code, e.to_string())
+    })
+}
+
+/// Make the front proxy match the site servers behind it: stopped when
+/// none runs, otherwise listening with current routes and certificates.
+/// Returns problems (HTTPS off, a site file that does not load).
+async fn sync_proxy(state: &State) -> Vec<String> {
+    let running = proxied_servers(state).await;
+    if running.is_empty() {
+        state.proxy.stop().await;
+        return Vec::new();
+    }
+    let paths = state.paths.clone();
+    let mut problems = match blocking(move || proxy::plan(&paths, &running)).await {
+        Ok(plan) => {
+            state.proxy.set_routes(plan.routes);
+            state.proxy.set_tls(plan.tls);
+            plan.warnings
+        }
+        Err(e) => vec![format!("front proxy routes not updated: {}", e.message)],
+    };
+    match start_proxy(state).await {
+        Ok(l) if l.https.is_none() => problems.push(format!(
+            "port {} is in use by another program, so sites are served over HTTP only",
+            site::PROXY_HTTPS_PORT
+        )),
+        Ok(_) => {}
+        Err(e) => problems.push(e.message),
+    }
+    problems
+}
+
+async fn proxy_status(state: &State) -> Result<ProxyStatus, RpcError> {
+    let paths = state.paths.clone();
+    let enabled = blocking(move || services::site_layout(&paths))
+        .await
+        .map(|l| l == site::Layout::Proxied)?;
+    let listening = state.proxy.listening().await;
+    let mut warnings = Vec::new();
+    if let Some(l) = &listening {
+        if l.https.is_none() {
+            warnings.push(format!(
+                "port {} is in use by another program, so sites are served over HTTP only",
+                site::PROXY_HTTPS_PORT
+            ));
+        } else if !state.proxy.has_tls() {
+            warnings.push("HTTPS certificates did not load; see the daemon log".to_owned());
+        }
+    }
+    Ok(ProxyStatus {
+        enabled,
+        running: listening.is_some(),
+        http_port: listening.map(|l| l.http.port()),
+        https_port: listening.and_then(|l| l.https).map(|a| a.port()),
+        routes: if listening.is_some() {
+            state.proxy.routes().list()
+        } else {
+            Vec::new()
+        },
+        warnings,
+    })
+}
+
+/// `settings.set`. Turning the front proxy on or off restarts the site
+/// servers that run, so they move to their new ports at once.
+async fn set_settings(
+    state: &State,
+    p: SettingsPatch,
+) -> Result<javal_env_core::rpc::Settings, RpcError> {
+    let before = {
+        let _guard = state.changes.lock().await;
+        let paths = state.paths.clone();
+        let before = blocking({
+            let paths = paths.clone();
+            move || settings::get(&paths)
+        })
+        .await?;
+        blocking(move || settings::set(&paths, &p)).await?;
+        before
+    };
+    let paths = state.paths.clone();
+    let after = blocking(move || settings::get(&paths)).await?;
+    if after.front_proxy != before.front_proxy {
+        // Stop all of them first: one still running on the old ports would
+        // hold 80/443 against the other.
+        let mut running = Vec::new();
+        for server in SITE_SERVERS {
+            if state.supervisor.active_spec(server).await.is_some() {
+                running.push(*server);
+                let _ = service_action(state, method::SERVICES_STOP, server).await;
+            }
+        }
+        let mut problems = Vec::new();
+        for server in running {
+            if let Err(e) = service_action(state, method::SERVICES_START, server).await {
+                problems.push(format!("{server} did not start again: {}", e.message));
+            }
+        }
+        if !problems.is_empty() {
+            return Err(RpcError::new(
+                javal_env_core::rpc::code::INSTALL_FAILED,
+                format!("setting saved, but {}", problems.join("; ")),
+            ));
+        }
+    }
+    Ok(after)
 }
 
 /// Decode params; missing params count as `{}`.

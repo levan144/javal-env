@@ -2,7 +2,7 @@ id = "ge.javal.env.apache"
 name = "Apache HTTP Server"
 tool = "apache"
 category = "web-server"
-description = "Apache httpd. Default ports 8080 and 8443 so it can run next to Nginx."
+description = "Apache httpd. Served on ports 80 and 443 through the front proxy (8080 and 8443 when the proxy is off)."
 homepage = "https://httpd.apache.org/"
 binaries = ["httpd", "ab"]
 
@@ -19,6 +19,7 @@ reload_args = ["-d", "{version}", "-f", "{state}/conf/httpd.conf", "-k", "gracef
 reload_event = "ap{pid}_restart"
 # The event does not test the config first; a bad file would stop Apache.
 check_args = ["-d", "{version}", "-f", "{state}/conf/httpd.conf", "-t"]
-# 8080/8443 so it runs next to Nginx; keep them equal to site::server_ports.
+# Without the front proxy: 8080/8443 so it runs next to Nginx; keep them equal
+# to site::server_ports. Behind the proxy the daemon swaps in site::backend_ports.
 ports = [8080, 8443]
 config = "apache"

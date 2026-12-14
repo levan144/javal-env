@@ -117,6 +117,9 @@ pub mod method {
     /// Run one action. Params: [`super::RunActionParams`]. Result:
     /// [`super::ActionResult`] (also when the command exits with an error).
     pub const MODULES_RUN_ACTION: &str = "modules.run_action";
+    /// Whether the front proxy runs, on which ports, and where each site
+    /// name goes. Result: [`super::ProxyStatus`].
+    pub const PROXY_STATUS: &str = "proxy.status";
     /// Local CA path, fingerprint and trust state. Creates nothing.
     pub const TLS_STATUS: &str = "tls.status";
     /// Create the local CA if needed and add it to the user's trust store.
@@ -877,6 +880,14 @@ pub struct Settings {
     /// Leave MariaDB and PostgreSQL running when the daemon exits (the next
     /// daemon takes them over). Off: exiting stops every service.
     pub keep_databases_running: bool,
+    /// The front proxy owns ports 80/443 and forwards to Nginx and Apache
+    /// on internal ports. Off: Nginx serves 80/443, Apache 8080/8443.
+    #[serde(default = "default_true")]
+    pub front_proxy: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Params of `settings.set`.
@@ -885,6 +896,40 @@ pub struct Settings {
 pub struct SettingsPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_databases_running: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub front_proxy: Option<bool>,
+}
+
+/// Result of `proxy.status`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyStatus {
+    /// The `front_proxy` setting.
+    pub enabled: bool,
+    /// Whether the proxy listens now (it runs while Nginx or Apache runs
+    /// behind it).
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_port: Option<u16>,
+    /// `None` while running when port 443 was taken or certificates failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub https_port: Option<u16>,
+    /// Where each site name goes, sorted by name.
+    #[serde(default)]
+    pub routes: Vec<ProxyRoute>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// One name the front proxy forwards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyRoute {
+    pub domain: String,
+    /// `nginx` or `apache`.
+    pub server: String,
+    /// Internal port of the server; `None` when that server is not running
+    /// (the proxy then answers 503 with a hint).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
 }
 
 /// Result of `tls.status`, `tls.trust` and `tls.untrust`.

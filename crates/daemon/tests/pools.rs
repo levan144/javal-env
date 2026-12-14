@@ -286,7 +286,8 @@ async fn pools_follow_each_server() {
     let info: javal_env_core::rpc::SiteInfo =
         serde_json::from_value(r.result.expect("added")).expect("info");
     assert_eq!(info.server, "apache");
-    assert_eq!(info.url, "http://shop.test:8080/");
+    // The front proxy is on by default, so the URL has no port.
+    assert_eq!(info.url, "http://shop.test/");
     assert!(
         info.warnings
             .iter()

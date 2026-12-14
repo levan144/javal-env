@@ -133,6 +133,25 @@ export interface TlsStatus {
 /** Global settings (`settings.get` / `settings.set`). */
 export interface Settings {
   keep_databases_running: boolean;
+  /** Front proxy on 80/443 in front of Nginx and Apache. */
+  front_proxy: boolean;
+}
+
+/** One name the front proxy forwards (`proxy.status`). */
+export interface ProxyRoute {
+  domain: string;
+  server: string;
+  /** Internal port; absent while that server is not running. */
+  port?: number;
+}
+
+export interface ProxyStatus {
+  enabled: boolean;
+  running: boolean;
+  http_port?: number;
+  https_port?: number;
+  routes: ProxyRoute[];
+  warnings?: string[];
 }
 
 export interface HostsStatus {
