@@ -22,6 +22,8 @@ pub fn get(paths: &Paths) -> Result<Settings> {
     let c = load(paths)?;
     Ok(Settings {
         keep_databases_running: c.keep_databases_running(),
+        front_proxy: c.front_proxy(),
+        warnings: Vec::new(),
     })
 }
 
@@ -35,6 +37,15 @@ pub fn set(paths: &Paths, patch: &SettingsPatch) -> Result<Settings> {
             toml_edit::value(keep),
         )?;
         info!(keep, "keep databases running after exit");
+    }
+    if let Some(on) = patch.front_proxy {
+        write_value(
+            &paths.config_file(),
+            "services",
+            "front_proxy",
+            toml_edit::value(on),
+        )?;
+        info!(on, "front proxy");
     }
     get(paths)
 }
@@ -107,10 +118,25 @@ mod tests {
             &paths,
             &SettingsPatch {
                 keep_databases_running: Some(true),
+                ..SettingsPatch::default()
             },
         )
         .expect("set");
         assert!(s.keep_databases_running);
+        assert!(s.front_proxy, "front proxy on by default");
+        let s = set(
+            &paths,
+            &SettingsPatch {
+                front_proxy: Some(false),
+                ..SettingsPatch::default()
+            },
+        )
+        .expect("set");
+        assert!(!s.front_proxy && s.keep_databases_running);
+        assert_eq!(
+            crate::services::site_layout(&paths).expect("layout"),
+            javal_env_core::site::Layout::Direct
+        );
         assert!(keep_databases_running(&paths));
         let text = fs::read_to_string(&file).expect("read");
         assert!(

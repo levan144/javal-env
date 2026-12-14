@@ -1,17 +1,18 @@
 <script lang="ts">
-  import { Database, Globe, Info, Lock, Palette, ShieldCheck, TriangleAlert } from "@lucide/svelte";
+  import { Database, Globe, Info, Lock, Network, Palette, ShieldCheck, TriangleAlert } from "@lucide/svelte";
   import Secret from "../lib/components/Secret.svelte";
   import { daemon } from "../lib/daemon";
   import { duration } from "../lib/format";
   import { errorText, toast } from "../lib/state.svelte";
   import { savedTheme, setTheme, type Theme } from "../lib/theme";
-  import type { HostsStatus, Settings, StatusResult, TlsStatus } from "../lib/types";
+  import type { HostsStatus, ProxyStatus, Settings, StatusResult, TlsStatus } from "../lib/types";
 
   let theme = $state<Theme>(savedTheme());
   let status = $state<StatusResult | null>(null);
   let tls = $state<TlsStatus | null>(null);
   let hosts = $state<HostsStatus | null>(null);
   let settings = $state<Settings | null>(null);
+  let proxy = $state<ProxyStatus | null>(null);
   let errors = $state<Record<string, string | null>>({});
   let busy = $state<string | null>(null);
 
@@ -32,7 +33,25 @@
     void get<TlsStatus>("tls", "tls.status").then((r) => (tls = r));
     void get<HostsStatus>("hosts", "hosts.status").then((r) => (hosts = r));
     void get<Settings>("settings", "settings.get").then((r) => (settings = r));
+    void get<ProxyStatus>("proxy", "proxy.status").then((r) => (proxy = r));
   });
+
+  async function setFrontProxy(on: boolean) {
+    busy = "settings.set";
+    try {
+      const d = await daemon();
+      settings = await d.call<Settings>("settings.set", { front_proxy: on });
+      toast("ok", on ? "Front proxy on: sites use ports 80 and 443" : "Front proxy off: each web server uses its own ports");
+      for (const w of settings.warnings ?? []) toast("error", w);
+    } catch (e) {
+      toast("error", `Saving the setting: ${errorText(e)}`);
+      // Show what was saved, whatever went wrong after.
+      settings = (await get<Settings>("settings", "settings.get")) ?? settings;
+    } finally {
+      busy = null;
+      proxy = await get<ProxyStatus>("proxy", "proxy.status");
+    }
+  }
 
   async function setKeepDatabases(on: boolean) {
     busy = "settings.set";
@@ -160,6 +179,53 @@
       {/if}
       {#each hosts.warnings ?? [] as w (w)}
         <p class="mt-2 flex items-center gap-1 text-xs text-warn"><TriangleAlert class="size-3.5" /> {w}</p>
+      {/each}
+    {/if}
+  </section>
+
+  <section class="card px-4 py-3" aria-labelledby="s-proxy">
+    <h2 id="s-proxy" class="flex items-center gap-2 text-[13px] font-semibold"><Network class="size-4 text-muted" /> Front proxy</h2>
+    {#if settings}
+      <label class="mt-3 flex cursor-pointer items-center justify-between gap-4 text-[13px]">
+        <span>
+          Serve every site on ports 80 and 443
+          <span class="block text-xs text-muted">
+            A small proxy takes ports 80 and 443 and passes each site to Nginx or Apache, so Apache sites need no
+            :8080. Turning it off gives Nginx 80/443 and Apache 8080/8443. Running web servers restart.
+          </span>
+        </span>
+        <input
+          type="checkbox"
+          role="switch"
+          class="peer sr-only"
+          checked={settings.front_proxy}
+          disabled={busy !== null}
+          onchange={(e) => {
+            const on = e.currentTarget.checked;
+            e.currentTarget.checked = settings!.front_proxy;
+            void setFrontProxy(on);
+          }}
+        />
+        <span
+          class="relative h-5 w-9 shrink-0 rounded-full bg-line transition-colors peer-checked:bg-accent
+            peer-focus-visible:ring-2 peer-focus-visible:ring-accent peer-disabled:opacity-50
+            after:absolute after:top-0.5 after:left-0.5 after:size-4 after:rounded-full after:bg-white
+            after:shadow after:transition-transform peer-checked:after:translate-x-4"
+        ></span>
+      </label>
+    {/if}
+    {#if errors.proxy}<p class="selectable mt-2 text-xs text-err">{errors.proxy}</p>{/if}
+    {#if proxy?.enabled}
+      <p class="mt-2 text-xs text-muted">
+        {#if proxy.running}
+          Running on port {proxy.http_port}{#if proxy.https_port}&nbsp;and {proxy.https_port}{/if}, for
+          {proxy.routes.length} site{proxy.routes.length === 1 ? "" : "s"}.
+        {:else}
+          Starts with Nginx or Apache.
+        {/if}
+      </p>
+      {#each proxy.warnings ?? [] as w (w)}
+        <p class="mt-1 flex items-center gap-1 text-xs text-warn"><TriangleAlert class="size-3.5" /> {w}</p>
       {/each}
     {/if}
   </section>

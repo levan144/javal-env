@@ -75,7 +75,7 @@ impl std::str::FromStr for Level {
 
 /// Level each tool needs. A tool missing here needs [`Level::Full`], so a
 /// new tool is never offered at a lower level by mistake.
-const NEEDS: [(&str, Level); 39] = [
+const NEEDS: [(&str, Level); 40] = [
     ("status", Level::Read),
     ("list_services", Level::Read),
     ("service_logs", Level::Read),
@@ -86,6 +86,7 @@ const NEEDS: [(&str, Level); 39] = [
     ("database_info", Level::Read),
     ("https_status", Level::Read),
     ("hosts_status", Level::Read),
+    ("proxy_status", Level::Read),
     ("list_plugins", Level::Read),
     ("module_settings", Level::Read),
     ("list_available_plugins", Level::Read),
@@ -169,7 +170,8 @@ pub struct AddSiteArg {
     pub domain: Option<String>,
     /// PHP version such as `8.3`; leave out for static files.
     pub php: Option<String>,
-    /// `nginx` (default, ports 80/443) or `apache` (ports 8080/8443).
+    /// `nginx` (default) or `apache`. Both serve on ports 80/443 through the
+    /// front proxy (with the proxy off, Apache uses 8080/8443).
     pub server: Option<String>,
 }
 
@@ -1242,6 +1244,15 @@ impl JavalEnvMcp {
     )]
     async fn hosts_status(&self) -> Result<CallToolResult, McpError> {
         self.simple("hosts_status", method::HOSTS_STATUS, Value::Null)
+            .await
+    }
+
+    #[tool(
+        description = "Front proxy on ports 80/443: whether it is on and running, its ports, and which web server (and internal port) each site name goes to.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn proxy_status(&self) -> Result<CallToolResult, McpError> {
+        self.simple("proxy_status", method::PROXY_STATUS, Value::Null)
             .await
     }
 

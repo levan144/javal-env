@@ -15,8 +15,8 @@ use javal_env_core::paths::Paths;
 use javal_env_core::resolve::find_executable;
 use javal_env_core::rpc::{SiteAddParams, SiteInfo};
 use javal_env_core::site::{
-    self, Site, SiteError, TlsFiles, apache_balancer, apache_vhost, nginx_server, nginx_upstream,
-    pool_name, pool_port, slashes,
+    self, Layout, Listen, Site, SiteError, TlsFiles, apache_balancer, apache_vhost, nginx_server,
+    nginx_upstream, pool_name, pool_port, slashes,
 };
 use javal_env_core::version::{Version, VersionRequest, best_match, installed_versions};
 
@@ -211,7 +211,7 @@ pub fn pool_by_name(paths: &Paths, name: &str) -> Result<Pool> {
     })
 }
 
-fn info(site: &Site, installed: &[String], paths: &Paths, n: u16) -> SiteInfo {
+fn info(site: &Site, installed: &[String], paths: &Paths, n: u16, layout: Layout) -> SiteInfo {
     let mut warnings = Vec::new();
     if !site.root.is_dir() {
         warnings.push(format!("folder {} does not exist", site.root.display()));
@@ -232,8 +232,8 @@ fn info(site: &Site, installed: &[String], paths: &Paths, n: u16) -> SiteInfo {
     SiteInfo {
         name: site.name.clone(),
         server: site.server().to_owned(),
-        url: site.url(),
-        https_url: site.https_url(),
+        url: site.url(layout),
+        https_url: site.https_url(layout),
         domain: site.domain(),
         root: site.root.display().to_string(),
         php: site.php.clone(),
@@ -269,9 +269,10 @@ fn server_missing(paths: &Paths, server: &str) -> Option<String> {
 pub fn list(paths: &Paths) -> Result<Vec<SiteInfo>> {
     let installed = installed_php(paths)?;
     let n = workers(paths)?;
+    let layout = crate::services::site_layout(paths)?;
     Ok(load_sites(paths)?
         .iter()
-        .map(|s| info(s, &installed, paths, n))
+        .map(|s| info(s, &installed, paths, n, layout))
         .collect())
 }
 
@@ -330,7 +331,8 @@ pub fn add(paths: &Paths, p: SiteAddParams) -> Result<SiteInfo> {
         }
     }
     save(&site::sites_dir(paths), &site)?;
-    Ok(info(&site, &installed, paths, n))
+    let layout = crate::services::site_layout(paths)?;
+    Ok(info(&site, &installed, paths, n, layout))
 }
 
 /// Write `site` (validated) atomically.
@@ -384,16 +386,20 @@ pub struct Rendered {
 
 /// Write the config of every site that `server` (`nginx` or `apache`)
 /// serves into `<server state>/sites/`, replacing the files written before.
-/// With `https`, sites also listen on the HTTPS port with certificates from
-/// the local CA. A TLS failure never takes HTTP down: the sites are written
+/// Behind the front proxy (`Layout::Proxied`) sites listen on the server's
+/// internal port and `https` is ignored: the proxy ends TLS. Otherwise, with
+/// `https`, sites also listen on the HTTPS port with certificates from the
+/// local CA. A TLS failure never takes HTTP down: the sites are written
 /// HTTP-only and the problem is returned.
 pub fn render_sites(
     paths: &Paths,
     server: &str,
     server_state: &Path,
     server_version: &Path,
+    layout: Layout,
     https: bool,
 ) -> Result<Rendered> {
+    let https = https && layout == Layout::Direct;
     let dir = server_state.join("sites");
     let io = |what: &Path| {
         let what = what.display().to_string();
@@ -459,9 +465,13 @@ pub fn render_sites(
             warnings.push(format!("phpMyAdmin config not written: {}", e));
         }
         let pool = pool.as_ref().map(|p| p.name.as_str());
+        let listen = match layout {
+            Layout::Direct => Listen::Direct(cert.as_ref()),
+            Layout::Proxied => Listen::Proxied,
+        };
         let mut text = match server {
-            "apache" => apache_vhost(s, pool, cert.as_ref()),
-            _ => nginx_server(s, pool, &fastcgi_params, cert.as_ref()),
+            "apache" => apache_vhost(s, pool, listen),
+            _ => nginx_server(s, pool, &fastcgi_params, listen),
         };
         if phpmyadmin::is_builtin(paths, s) {
             text = text.replacen(
@@ -641,7 +651,7 @@ mod tests {
 
         // Written like any site, with phpMyAdmin's config beside it.
         let state = dir.path().join("nginx-state");
-        render_sites(&paths, "nginx", &state, dir.path(), false).expect("render");
+        render_sites(&paths, "nginx", &state, dir.path(), Layout::Direct, false).expect("render");
         let conf = fs::read_to_string(state.join("sites/site-phpmyadmin.conf")).expect("conf");
         assert!(conf.contains("phpmyadmin.test"));
         assert!(pma.join("config.inc.php").is_file());
@@ -649,7 +659,8 @@ mod tests {
         // A phpMyAdmin problem is a warning, and does not cost HTTPS.
         fs::remove_file(pma.join("config.inc.php")).expect("rm");
         fs::create_dir(pma.join("config.inc.php")).expect("dir in the way");
-        let r = render_sites(&paths, "nginx", &state, dir.path(), true).expect("render");
+        let r = render_sites(&paths, "nginx", &state, dir.path(), Layout::Direct, true)
+            .expect("render");
         assert!(r.https);
         assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
         assert!(r.warnings[0].contains("phpMyAdmin config"));
@@ -748,7 +759,15 @@ mod tests {
         let state = tmp.path().join("nginx-state");
         fs::create_dir_all(state.join("sites")).expect("mkdir");
         fs::write(state.join("sites/mine.conf"), "# mine").expect("user file");
-        render_sites(&paths, "nginx", &state, Path::new("/opt/nginx"), true).expect("render");
+        render_sites(
+            &paths,
+            "nginx",
+            &state,
+            Path::new("/opt/nginx"),
+            Layout::Direct,
+            true,
+        )
+        .expect("render");
         let shop = fs::read_to_string(state.join("sites/site-shop.conf")).expect("shop");
         assert!(shop.contains("fastcgi_pass javal_env_php_8_3;"));
         assert!(shop.contains("listen       127.0.0.1:443 ssl;"));
@@ -763,20 +782,66 @@ mod tests {
         a.server = Some("apache".into());
         let info = add(&paths, a).expect("apache site");
         assert_eq!(info.server, "apache");
-        assert_eq!(info.url, "http://legacy.test:8080/");
+        // The front proxy is on by default: every site gets a plain URL.
+        assert_eq!(info.url, "http://legacy.test/");
+        assert_eq!(info.https_url, "https://legacy.test/");
         let mut bad = params("odd", &root, None);
         bad.server = Some("iis".into());
         assert!(matches!(add(&paths, bad), Err(InstallError::Invalid(_))));
-        render_sites(&paths, "nginx", &state, Path::new("/opt/nginx"), true).expect("render");
+        render_sites(
+            &paths,
+            "nginx",
+            &state,
+            Path::new("/opt/nginx"),
+            Layout::Direct,
+            true,
+        )
+        .expect("render");
         assert!(!state.join("sites/site-legacy.conf").exists());
         let astate = tmp.path().join("apache-state");
-        render_sites(&paths, "apache", &astate, Path::new("/opt/apache"), false).expect("apache");
+        render_sites(
+            &paths,
+            "apache",
+            &astate,
+            Path::new("/opt/apache"),
+            Layout::Direct,
+            false,
+        )
+        .expect("apache");
         let legacy = fs::read_to_string(astate.join("sites/site-legacy.conf")).expect("legacy");
         assert!(legacy.contains("<VirtualHost 127.0.0.1:8080>"));
         assert!(!legacy.contains("8443"), "HTTPS off");
         assert!(!astate.join("sites/site-shop.conf").exists());
         let up = fs::read_to_string(astate.join("sites").join(UPSTREAMS_FILE)).expect("up");
         assert!(up.contains("BalancerMember \"fcgi://127.0.0.1:20830\""));
+        // Behind the front proxy: internal port, no TLS, HTTPS from the header.
+        let r = render_sites(
+            &paths,
+            "apache",
+            &astate,
+            Path::new("/opt/apache"),
+            Layout::Proxied,
+            true,
+        )
+        .expect("proxied");
+        assert!(!r.https, "the proxy ends TLS");
+        let legacy = fs::read_to_string(astate.join("sites/site-legacy.conf")).expect("legacy");
+        assert!(legacy.contains("<VirtualHost 127.0.0.1:18081>"), "{legacy}");
+        assert!(!legacy.contains("SSLEngine"));
+        assert!(legacy.contains("<VirtualHost 127.0.0.1:18444>"), "{legacy}");
+        render_sites(
+            &paths,
+            "nginx",
+            &state,
+            Path::new("/opt/nginx"),
+            Layout::Proxied,
+            true,
+        )
+        .expect("proxied nginx");
+        let shop = fs::read_to_string(state.join("sites/site-shop.conf")).expect("shop");
+        assert!(shop.contains("listen       127.0.0.1:18080;"), "{shop}");
+        assert!(shop.contains("listen       127.0.0.1:18443;"), "{shop}");
+        assert!(!shop.contains(":443") && !shop.contains("ssl"));
         // Pools follow the servers that run.
         assert_eq!(
             needed_pools(&paths, &["apache".into()])
@@ -796,7 +861,15 @@ mod tests {
             remove(&paths, "shop"),
             Err(InstallError::NotFound(_))
         ));
-        render_sites(&paths, "nginx", &state, Path::new("/opt/nginx"), true).expect("render");
+        render_sites(
+            &paths,
+            "nginx",
+            &state,
+            Path::new("/opt/nginx"),
+            Layout::Direct,
+            true,
+        )
+        .expect("render");
         assert!(!state.join("sites/site-shop.conf").exists());
         assert!(!crt.exists(), "certificate of a removed site is deleted");
         assert!(state.join("sites/site-docs.conf").exists());

@@ -1,0 +1,831 @@
+//! Front proxy: owns `127.0.0.1:80` and `:443`, ends TLS, and forwards
+//! each request by its host name to the web server that serves the site
+//! (Nginx or Apache on their internal ports).
+//!
+//! It runs only while a site server runs behind it, so ports 80/443 stay
+//! free otherwise. Routes and certificates are swapped in place when sites
+//! change; connections in flight keep the old ones.
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::{Arc, RwLock};
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full, combinators::BoxBody};
+use hyper::body::Incoming;
+use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
+use hyper::{Request, Response, StatusCode, Uri, Version};
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use javal_env_core::rpc::ProxyRoute;
+use rustls::ServerConfig;
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex, watch};
+use tokio::task::JoinSet;
+use tracing::{debug, info, warn};
+
+type Body = BoxBody<Bytes, hyper::Error>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProxyError {
+    #[error(
+        "port {port} is in use by another program, so the front proxy cannot start; \
+         stop that program, or turn the front proxy off with \
+         `jve settings --front-proxy off`"
+    )]
+    PortInUse { port: u16 },
+    #[error("front proxy cannot listen on {addr}: {source}")]
+    Bind {
+        addr: SocketAddr,
+        source: std::io::Error,
+    },
+    #[error("loading certificate {path}: {message}")]
+    Cert { path: String, message: String },
+}
+
+/// Where requests for one host name go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Backend {
+    /// `nginx` or `apache`, for messages.
+    pub server: String,
+    /// Internal ports for requests that came over HTTP and over HTTPS
+    /// (`site::backend_ports`); `None` while that server is not running.
+    pub ports: Option<(u16, u16)>,
+}
+
+/// Host name (lowercase, no port) to backend, plus where other names go.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Routes {
+    pub hosts: BTreeMap<String, Backend>,
+    /// Names without a site (`localhost`, a typo): the default server's
+    /// welcome page.
+    pub fallback: Option<Backend>,
+}
+
+impl Routes {
+    fn lookup(&self, host: &str) -> Option<&Backend> {
+        self.hosts.get(host).or(self.fallback.as_ref())
+    }
+
+    pub fn list(&self) -> Vec<ProxyRoute> {
+        self.hosts
+            .iter()
+            .map(|(domain, b)| ProxyRoute {
+                domain: domain.clone(),
+                server: b.server.clone(),
+                port: b.ports.map(|p| p.0),
+            })
+            .collect()
+    }
+}
+
+/// What the proxy should serve, worked out from the site files.
+#[derive(Debug)]
+pub struct Plan {
+    pub routes: Routes,
+    /// `None` when certificates failed; the reason is in `warnings`.
+    pub tls: Option<Arc<ServerConfig>>,
+    pub warnings: Vec<String>,
+}
+
+/// Routes for every site (to its server's internal ports when that server
+/// is in `running`), and certificates from the local CA, created or renewed
+/// as needed. A certificate problem turns HTTPS off, never HTTP.
+pub fn plan(
+    paths: &javal_env_core::paths::Paths,
+    running: &[(String, (u16, u16))],
+) -> Result<Plan, crate::installer::InstallError> {
+    let sites = crate::sites::load_sites(paths)?;
+    let port_of = |server: &str| running.iter().find(|(s, _)| s == server).map(|(_, p)| *p);
+    let mut routes = Routes {
+        // Names without a site get the first server's welcome page.
+        fallback: running.first().map(|(server, ports)| Backend {
+            server: server.clone(),
+            ports: Some(*ports),
+        }),
+        ..Routes::default()
+    };
+    for s in &sites {
+        routes.hosts.insert(
+            s.domain(),
+            Backend {
+                server: s.server().to_owned(),
+                ports: port_of(s.server()),
+            },
+        );
+    }
+    let mut warnings = Vec::new();
+    let names: Vec<(String, String)> = sites.iter().map(|s| (s.name.clone(), s.domain())).collect();
+    let tls = crate::tls::ensure(paths, &names)
+        .map_err(|e| e.to_string())
+        .and_then(|notes| {
+            warnings.extend(notes);
+            let files: Vec<_> = sites
+                .iter()
+                .map(|s| {
+                    let (crt, key) = crate::tls::cert_files(paths, &s.name);
+                    (s.domain(), crt, key)
+                })
+                .collect();
+            let refs: Vec<(String, &Path, &Path)> = files
+                .iter()
+                .map(|(d, c, k)| (d.clone(), c.as_path(), k.as_path()))
+                .collect();
+            let (crt, key) = crate::tls::default_cert_files(paths);
+            tls_config((&crt, &key), &refs).map_err(|e| e.to_string())
+        });
+    let tls = match tls {
+        Ok(t) => Some(t),
+        Err(e) => {
+            warnings.push(format!("HTTPS is off: {e}"));
+            None
+        }
+    };
+    Ok(Plan {
+        routes,
+        tls,
+        warnings,
+    })
+}
+
+/// Picks a site's certificate by the name the browser asks for (SNI); the
+/// `localhost` certificate for anything else.
+#[derive(Debug, Default)]
+struct SniCerts {
+    by_name: BTreeMap<String, Arc<CertifiedKey>>,
+    default: Option<Arc<CertifiedKey>>,
+}
+
+impl ResolvesServerCert for SniCerts {
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        hello
+            .server_name()
+            .and_then(|n| self.by_name.get(&n.to_ascii_lowercase()))
+            .or(self.default.as_ref())
+            .cloned()
+    }
+}
+
+fn load_key(cert: &Path, key: &Path) -> Result<Arc<CertifiedKey>, ProxyError> {
+    let bad = |path: &Path, message: String| ProxyError::Cert {
+        path: path.display().to_string(),
+        message,
+    };
+    let chain = CertificateDer::pem_file_iter(cert)
+        .and_then(|it| it.collect::<Result<Vec<_>, _>>())
+        .map_err(|e| bad(cert, e.to_string()))?;
+    if chain.is_empty() {
+        return Err(bad(cert, "no certificate in the file".into()));
+    }
+    let der = PrivateKeyDer::from_pem_file(key).map_err(|e| bad(key, e.to_string()))?;
+    let signer = rustls::crypto::ring::sign::any_supported_type(&der)
+        .map_err(|e| bad(key, e.to_string()))?;
+    Ok(Arc::new(CertifiedKey::new(chain, signer)))
+}
+
+/// TLS settings from certificate files: `default` for unknown names, and
+/// one `(domain, cert, key)` per site.
+pub fn tls_config(
+    default: (&Path, &Path),
+    sites: &[(String, &Path, &Path)],
+) -> Result<Arc<ServerConfig>, ProxyError> {
+    let mut certs = SniCerts {
+        default: Some(load_key(default.0, default.1)?),
+        ..SniCerts::default()
+    };
+    for (domain, cert, key) in sites {
+        certs
+            .by_name
+            .insert(domain.to_ascii_lowercase(), load_key(cert, key)?);
+    }
+    // ring is deprecated in rustls for lacking post-quantum key exchange,
+    // which does not matter on loopback; aws-lc-rs would need CMake and NASM
+    // to build on Windows.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| ProxyError::Cert {
+            path: "(TLS settings)".into(),
+            message: e.to_string(),
+        })?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(certs));
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(Arc::new(config))
+}
+
+/// What the proxy shares with its connections.
+#[derive(Debug)]
+struct Shared {
+    routes: RwLock<Arc<Routes>>,
+    tls: RwLock<Option<Arc<ServerConfig>>>,
+    client: Client<HttpConnector, Incoming>,
+}
+
+fn read<T: Clone>(lock: &RwLock<T>) -> T {
+    lock.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn write<T>(lock: &RwLock<T>, value: T) {
+    *lock.write().unwrap_or_else(|e| e.into_inner()) = value;
+}
+
+/// Listening sockets of a running proxy. Dropping it closes them and every
+/// open connection except upgraded ones; [`FrontProxy::stop`] ends those
+/// too.
+#[derive(Debug)]
+struct Running {
+    http: SocketAddr,
+    https: Option<SocketAddr>,
+    tasks: JoinSet<()>,
+    /// Set on stop; upgraded connections (WebSocket), which outlive their
+    /// request, watch it.
+    closing: watch::Sender<bool>,
+}
+
+/// Addresses a started proxy listens on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Listening {
+    pub http: SocketAddr,
+    /// `None` when the HTTPS port was taken.
+    pub https: Option<SocketAddr>,
+}
+
+#[derive(Debug)]
+pub struct FrontProxy {
+    shared: Arc<Shared>,
+    running: Mutex<Option<Running>>,
+}
+
+impl Default for FrontProxy {
+    fn default() -> Self {
+        let mut connector = HttpConnector::new();
+        connector.set_nodelay(true);
+        let client = Client::builder(TokioExecutor::new())
+            .pool_idle_timeout(std::time::Duration::from_secs(30))
+            .build(connector);
+        Self {
+            shared: Arc::new(Shared {
+                routes: RwLock::new(Arc::new(Routes::default())),
+                tls: RwLock::new(None),
+                client,
+            }),
+            running: Mutex::new(None),
+        }
+    }
+}
+
+impl FrontProxy {
+    /// Listen on `http`, and on `https` when that port is free. When
+    /// already running, only tries HTTPS again if its port was taken. A
+    /// taken HTTP port is an error; a taken HTTPS port only leaves HTTPS off.
+    pub async fn start(
+        &self,
+        http: SocketAddr,
+        https: SocketAddr,
+    ) -> Result<Listening, ProxyError> {
+        let mut running = self.running.lock().await;
+        if let Some(r) = running.as_mut() {
+            if r.https.is_none()
+                && let Ok(l) = TcpListener::bind(https).await
+            {
+                r.https = l.local_addr().ok();
+                info!(https = ?r.https, "front proxy HTTPS port free again");
+                r.tasks.spawn(accept_loop(
+                    l,
+                    self.shared.clone(),
+                    true,
+                    r.closing.subscribe(),
+                ));
+            }
+            return Ok(Listening {
+                http: r.http,
+                https: r.https,
+            });
+        }
+        let bind_err = |addr: SocketAddr, source: std::io::Error| {
+            if source.kind() == std::io::ErrorKind::AddrInUse {
+                ProxyError::PortInUse { port: addr.port() }
+            } else {
+                ProxyError::Bind { addr, source }
+            }
+        };
+        let plain = TcpListener::bind(http)
+            .await
+            .map_err(|e| bind_err(http, e))?;
+        let secure = match TcpListener::bind(https).await {
+            Ok(l) => Some(l),
+            Err(e) => {
+                warn!(error = %bind_err(https, e), "front proxy without HTTPS");
+                None
+            }
+        };
+        let http = plain.local_addr().map_err(|e| bind_err(http, e))?;
+        let https = secure.as_ref().and_then(|l| l.local_addr().ok());
+        let (closing, _) = watch::channel(false);
+        let mut tasks = JoinSet::new();
+        tasks.spawn(accept_loop(
+            plain,
+            self.shared.clone(),
+            false,
+            closing.subscribe(),
+        ));
+        if let Some(l) = secure {
+            tasks.spawn(accept_loop(
+                l,
+                self.shared.clone(),
+                true,
+                closing.subscribe(),
+            ));
+        }
+        info!(%http, https = ?https, "front proxy listening");
+        *running = Some(Running {
+            http,
+            https,
+            tasks,
+            closing,
+        });
+        Ok(Listening { http, https })
+    }
+
+    /// Close the ports and every open connection; returns once the ports
+    /// are free.
+    pub async fn stop(&self) {
+        let taken = self.running.lock().await.take();
+        if let Some(mut r) = taken {
+            let _ = r.closing.send(true);
+            r.tasks.shutdown().await;
+            info!("front proxy stopped");
+        }
+    }
+
+    pub async fn listening(&self) -> Option<Listening> {
+        self.running.lock().await.as_ref().map(|r| Listening {
+            http: r.http,
+            https: r.https,
+        })
+    }
+
+    pub fn set_routes(&self, routes: Routes) {
+        write(&self.shared.routes, Arc::new(routes));
+    }
+
+    pub fn routes(&self) -> Arc<Routes> {
+        read(&self.shared.routes)
+    }
+
+    /// New certificates; `None` refuses TLS handshakes until set again.
+    pub fn set_tls(&self, config: Option<Arc<ServerConfig>>) {
+        write(&self.shared.tls, config);
+    }
+
+    pub fn has_tls(&self) -> bool {
+        read(&self.shared.tls).is_some()
+    }
+}
+
+/// Accept connections until the task is dropped; each connection runs in a
+/// task of its own, owned by this one so they end together.
+async fn accept_loop(
+    listener: TcpListener,
+    shared: Arc<Shared>,
+    secure: bool,
+    closing: watch::Receiver<bool>,
+) {
+    let mut connections = JoinSet::new();
+    loop {
+        let (stream, peer) = match listener.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                // Out of sockets or similar; do not spin.
+                warn!(error = %e, "front proxy accept failed");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let shared = shared.clone();
+        let closing = closing.clone();
+        connections.spawn(async move {
+            if let Err(e) = serve_connection(stream, peer, shared, secure, closing).await {
+                debug!(%peer, error = %e, "front proxy connection ended");
+            }
+        });
+        while connections.try_join_next().is_some() {}
+    }
+}
+
+async fn serve_connection(
+    stream: TcpStream,
+    peer: SocketAddr,
+    shared: Arc<Shared>,
+    secure: bool,
+    closing: watch::Receiver<bool>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let _ = stream.set_nodelay(true);
+    let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+    let service_shared = shared.clone();
+    let service = hyper::service::service_fn(move |req| {
+        let shared = service_shared.clone();
+        let closing = closing.clone();
+        async move { Ok::<_, Infallible>(handle(&shared, req, peer, secure, closing).await) }
+    });
+    if secure {
+        let Some(config) = read(&shared.tls) else {
+            return Err("no certificates loaded".into());
+        };
+        let tls = tokio_rustls::TlsAcceptor::from(config)
+            .accept(stream)
+            .await?;
+        builder
+            .serve_connection_with_upgrades(TokioIo::new(tls), service)
+            .await
+    } else {
+        builder
+            .serve_connection_with_upgrades(TokioIo::new(stream), service)
+            .await
+    }
+}
+
+/// Lowercase host name without port, from the URI (HTTP/2) or `Host`.
+fn request_host<B>(req: &Request<B>) -> Option<String> {
+    let raw = match req.uri().authority() {
+        Some(a) => a.host().to_owned(),
+        None => {
+            let value = req.headers().get(header::HOST)?.to_str().ok()?;
+            let authority: hyper::http::uri::Authority = value.parse().ok()?;
+            authority.host().to_owned()
+        }
+    };
+    let host = raw.trim_end_matches('.').to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
+/// The `Host` header to send on: what the browser asked for, port included.
+fn host_header<B>(req: &Request<B>) -> Option<HeaderValue> {
+    match req.uri().authority() {
+        Some(a) => HeaderValue::from_str(a.as_str()).ok(),
+        None => req.headers().get(header::HOST).cloned(),
+    }
+}
+
+/// Headers that belong to one connection, never forwarded (RFC 9110 7.6.1).
+const HOP_BY_HOP: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+fn is_upgrade<B>(req: &Request<B>) -> bool {
+    req.version() == Version::HTTP_11
+        && req.headers().contains_key(header::UPGRADE)
+        && req
+            .headers()
+            .get_all(header::CONNECTION)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+}
+
+/// Remove hop-by-hop headers, including those `Connection` names. With
+/// `keep_upgrade`, `Connection: upgrade` and `Upgrade` stay (WebSocket).
+fn strip_hop_by_hop(headers: &mut HeaderMap, keep_upgrade: bool) {
+    let named: Vec<HeaderName> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|t| HeaderName::from_bytes(t.trim().as_bytes()).ok())
+        .collect();
+    let upgrade = headers.get(header::UPGRADE).cloned();
+    for name in named {
+        headers.remove(name);
+    }
+    for name in HOP_BY_HOP {
+        headers.remove(*name);
+    }
+    if keep_upgrade && let Some(u) = upgrade {
+        headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+        headers.insert(header::UPGRADE, u);
+    }
+}
+
+/// HTTP/2 browsers may split `Cookie` into several fields; HTTP/1.1
+/// backends need one, joined with `; ` (RFC 9113 8.2.3). PHP behind Apache
+/// would otherwise get them joined with `, ` and lose the session.
+fn join_cookies(headers: &mut HeaderMap) {
+    let values: Vec<&[u8]> = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .map(HeaderValue::as_bytes)
+        .collect();
+    if values.len() < 2 {
+        return;
+    }
+    let joined = values.join(&b"; "[..]);
+    if let Ok(v) = HeaderValue::from_bytes(&joined) {
+        headers.insert(header::COOKIE, v);
+    }
+}
+
+/// Set the forwarded headers. Values from the browser are replaced, never
+/// appended: this proxy is the first hop, so anything already there is
+/// made up.
+fn set_forwarded(headers: &mut HeaderMap, peer: SocketAddr, secure: bool, host: &HeaderValue) {
+    for name in [
+        "forwarded",
+        "x-forwarded-for",
+        "x-forwarded-proto",
+        "x-forwarded-host",
+    ] {
+        headers.remove(name);
+    }
+    headers.remove("x-forwarded-port");
+    headers.remove("x-real-ip");
+    let ip = HeaderValue::from_str(&peer.ip().to_string()).unwrap_or(HeaderValue::from_static(""));
+    headers.insert("x-forwarded-for", ip.clone());
+    headers.insert("x-real-ip", ip);
+    let (proto, port) = if secure {
+        ("https", "443")
+    } else {
+        ("http", "80")
+    };
+    headers.insert("x-forwarded-proto", HeaderValue::from_static(proto));
+    headers.insert("x-forwarded-port", HeaderValue::from_static(port));
+    headers.insert("x-forwarded-host", host.clone());
+}
+
+fn page(status: StatusCode, title: &str, text: &str) -> Response<Body> {
+    let escape = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    };
+    let html = format!(
+        "<!doctype html><meta charset=\"utf-8\"><title>{t}</title>\
+         <style>body{{font:16px system-ui,sans-serif;margin:3rem auto;max-width:40rem;\
+         padding:0 1rem;color:#222}}code{{background:#f2f2f2;padding:0 .25em}}</style>\
+         <h1>{t}</h1><p>{x}</p><p><small>Javal Env front proxy</small></p>\n",
+        t = escape(title),
+        x = escape(text),
+    );
+    let mut resp = Response::new(
+        Full::new(Bytes::from(html))
+            .map_err(|never| match never {})
+            .boxed(),
+    );
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+async fn handle(
+    shared: &Shared,
+    mut req: Request<Incoming>,
+    peer: SocketAddr,
+    secure: bool,
+    closing: watch::Receiver<bool>,
+) -> Response<Body> {
+    let (Some(host), Some(host_value)) = (request_host(&req), host_header(&req)) else {
+        return page(
+            StatusCode::BAD_REQUEST,
+            "No host name",
+            "The request did not say which site it is for.",
+        );
+    };
+    let routes = read(&shared.routes);
+    let Some(backend) = routes.lookup(&host).cloned() else {
+        return page(
+            StatusCode::NOT_FOUND,
+            "No such site",
+            &format!("No site uses {host}. Add one with `jve site add`."),
+        );
+    };
+    let Some((http_port, https_port)) = backend.ports else {
+        return page(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Web server not running",
+            &format!(
+                "{host} is served by {server}, which is not running. Start it with \
+                 `jve start {server}`.",
+                server = backend.server
+            ),
+        );
+    };
+    let port = if secure { https_port } else { http_port };
+    let upgrade = is_upgrade(&req);
+    let path = req
+        .uri()
+        .path_and_query()
+        .map_or("/", |p| p.as_str())
+        .to_owned();
+    let Ok(uri) = format!("http://127.0.0.1:{port}{path}").parse::<Uri>() else {
+        return page(
+            StatusCode::BAD_REQUEST,
+            "Bad address",
+            "The request path is not valid.",
+        );
+    };
+    let client_upgrade = upgrade.then(|| hyper::upgrade::on(&mut req));
+    let (mut parts, body) = req.into_parts();
+    strip_hop_by_hop(&mut parts.headers, upgrade);
+    join_cookies(&mut parts.headers);
+    parts.headers.insert(header::HOST, host_value.clone());
+    set_forwarded(&mut parts.headers, peer, secure, &host_value);
+    parts.uri = uri;
+    // Backends speak HTTP/1.1 whatever the browser used.
+    parts.version = Version::HTTP_11;
+    let resp = match shared
+        .client
+        .request(Request::from_parts(parts, body))
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            debug!(%host, port, error = %e, "front proxy backend failed");
+            return page(
+                StatusCode::BAD_GATEWAY,
+                "Web server did not answer",
+                &format!(
+                    "{host} is served by {server} on port {port}, which did not answer. See \
+                     `jve logs {server}`.",
+                    server = backend.server
+                ),
+            );
+        }
+    };
+    if resp.status() == StatusCode::SWITCHING_PROTOCOLS
+        && let Some(client_upgrade) = client_upgrade
+    {
+        return switch_protocols(resp, client_upgrade, closing);
+    }
+    let (mut parts, body) = resp.into_parts();
+    strip_hop_by_hop(&mut parts.headers, false);
+    Response::from_parts(parts, body.boxed())
+}
+
+/// Hand the browser the backend's `101`, then join the two upgraded
+/// connections (WebSocket) until either side closes.
+fn switch_protocols(
+    mut resp: Response<Incoming>,
+    client: hyper::upgrade::OnUpgrade,
+    mut closing: watch::Receiver<bool>,
+) -> Response<Body> {
+    let backend = hyper::upgrade::on(&mut resp);
+    tokio::spawn(async move {
+        let relay = async {
+            match tokio::try_join!(client, backend) {
+                Ok((c, b)) => {
+                    let (mut c, mut b) = (TokioIo::new(c), TokioIo::new(b));
+                    if let Err(e) = tokio::io::copy_bidirectional(&mut c, &mut b).await {
+                        debug!(error = %e, "upgraded connection ended");
+                    }
+                }
+                Err(e) => debug!(error = %e, "upgrade failed"),
+            }
+        };
+        // Stopping the proxy ends these too.
+        tokio::select! {
+            () = relay => {}
+            _ = closing.wait_for(|c| *c) => {}
+        }
+    });
+    let (parts, _) = resp.into_parts();
+    Response::from_parts(
+        parts,
+        http_body_util::Empty::new()
+            .map_err(|never| match never {})
+            .boxed(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(uri: &str, host: Option<&str>) -> Request<()> {
+        let mut b = Request::builder().uri(uri);
+        if let Some(h) = host {
+            b = b.header(header::HOST, h);
+        }
+        b.body(()).expect("request")
+    }
+
+    #[test]
+    fn host_from_header_or_authority() {
+        assert_eq!(
+            request_host(&req("/", Some("Shop.Test:8080"))).as_deref(),
+            Some("shop.test")
+        );
+        assert_eq!(
+            request_host(&req("https://api.shop.test/x", None)).as_deref(),
+            Some("api.shop.test")
+        );
+        assert_eq!(
+            request_host(&req("/", Some("shop.test."))).as_deref(),
+            Some("shop.test")
+        );
+        assert_eq!(request_host(&req("/", None)), None);
+        assert_eq!(request_host(&req("/", Some("bad host"))), None);
+    }
+
+    #[test]
+    fn routes_fall_back_for_unknown_names() {
+        let nginx = Backend {
+            server: "nginx".into(),
+            ports: Some((18080, 18443)),
+        };
+        let mut r = Routes::default();
+        r.hosts.insert(
+            "shop.test".into(),
+            Backend {
+                server: "apache".into(),
+                ports: None,
+            },
+        );
+        assert_eq!(r.lookup("other.test"), None);
+        r.fallback = Some(nginx.clone());
+        assert_eq!(r.lookup("other.test"), Some(&nginx));
+        assert_eq!(r.lookup("shop.test").map(|b| b.ports), Some(None));
+        assert_eq!(r.list().len(), 1);
+    }
+
+    #[test]
+    fn hop_by_hop_headers_go_and_upgrade_can_stay() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("keep-alive, X-Secret, Upgrade"),
+        );
+        h.insert("x-secret", HeaderValue::from_static("1"));
+        h.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        h.insert(header::TE, HeaderValue::from_static("trailers"));
+        h.insert(header::ACCEPT, HeaderValue::from_static("*/*"));
+        let mut plain = h.clone();
+        strip_hop_by_hop(&mut plain, false);
+        assert_eq!(plain.len(), 1, "{plain:?}");
+        assert!(plain.contains_key(header::ACCEPT));
+        strip_hop_by_hop(&mut h, true);
+        assert_eq!(h.get(header::CONNECTION).expect("conn"), "upgrade");
+        assert_eq!(h.get(header::UPGRADE).expect("upgrade"), "websocket");
+        assert!(!h.contains_key("x-secret") && !h.contains_key(header::TE));
+    }
+
+    #[test]
+    fn split_cookies_are_joined() {
+        let mut h = HeaderMap::new();
+        h.append(header::COOKIE, HeaderValue::from_static("PHPSESSID=abc"));
+        h.append(header::COOKIE, HeaderValue::from_static("XSRF=1"));
+        join_cookies(&mut h);
+        assert_eq!(h.get_all(header::COOKIE).iter().count(), 1);
+        assert_eq!(
+            h.get(header::COOKIE).expect("cookie"),
+            "PHPSESSID=abc; XSRF=1"
+        );
+        let mut one = HeaderMap::new();
+        one.insert(header::COOKIE, HeaderValue::from_static("a=1"));
+        join_cookies(&mut one);
+        assert_eq!(one.get(header::COOKIE).expect("cookie"), "a=1");
+    }
+
+    #[test]
+    fn forwarded_headers_are_replaced_not_trusted() {
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-for", HeaderValue::from_static("6.6.6.6"));
+        h.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        h.insert("forwarded", HeaderValue::from_static("for=6.6.6.6"));
+        let peer: SocketAddr = "127.0.0.1:5000".parse().expect("addr");
+        set_forwarded(&mut h, peer, false, &HeaderValue::from_static("shop.test"));
+        assert_eq!(h.get("x-forwarded-for").expect("for"), "127.0.0.1");
+        assert_eq!(h.get("x-forwarded-proto").expect("proto"), "http");
+        assert_eq!(h.get("x-forwarded-port").expect("port"), "80");
+        assert_eq!(h.get("x-forwarded-host").expect("host"), "shop.test");
+        assert!(!h.contains_key("forwarded"));
+    }
+
+    #[test]
+    fn pages_escape_names() {
+        let p = page(StatusCode::NOT_FOUND, "No such site", "<script>");
+        assert_eq!(p.status(), StatusCode::NOT_FOUND);
+    }
+}

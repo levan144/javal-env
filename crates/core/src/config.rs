@@ -82,6 +82,9 @@ pub struct ServicesConfig {
     /// Leave databases running when the daemon exits, for the next daemon
     /// to take over. Default off: exiting stops every service.
     pub keep_databases_running: Option<bool>,
+    /// Put the front proxy on ports 80/443 in front of Nginx and Apache.
+    /// Default on; off gives each server its own public ports.
+    pub front_proxy: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,6 +134,20 @@ impl Config {
     /// See [`ServicesConfig::keep_databases_running`].
     pub fn keep_databases_running(&self) -> bool {
         self.services.keep_databases_running.unwrap_or(false)
+    }
+
+    /// See [`ServicesConfig::front_proxy`].
+    pub fn front_proxy(&self) -> bool {
+        self.services.front_proxy.unwrap_or(true)
+    }
+
+    /// How browsers reach the site servers.
+    pub fn site_layout(&self) -> crate::site::Layout {
+        if self.front_proxy() {
+            crate::site::Layout::Proxied
+        } else {
+            crate::site::Layout::Direct
+        }
     }
 
     /// php-cgi workers per PHP version, clamped to 1..=8.
@@ -206,6 +223,17 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn front_proxy_defaults_to_on() {
+        assert!(Config::default().front_proxy());
+        assert_eq!(
+            Config::default().site_layout(),
+            crate::site::Layout::Proxied
+        );
+        let c: Config = toml::from_str("[services]\nfront_proxy = false\n").expect("parse");
+        assert_eq!(c.site_layout(), crate::site::Layout::Direct);
+    }
 
     #[test]
     fn keep_databases_running_defaults_to_off() {

@@ -119,7 +119,7 @@
         <label class="label" for="server">Web server</label>
         <select id="server" class="field" bind:value={form.server}>
           <option value="nginx">Nginx (ports 80/443)</option>
-          <option value="apache">Apache (ports 8080/8443)</option>
+          <option value="apache">Apache</option>
         </select>
       </div>
       {#if formError}

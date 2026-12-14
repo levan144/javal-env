@@ -11,6 +11,7 @@ use javal_env_core::module::{
 use javal_env_core::paths::Paths;
 use javal_env_core::resolve::{find_executable, find_program};
 use javal_env_core::rpc::ServiceInfo;
+use javal_env_core::site::{self, Layout};
 use javal_env_core::version::{Version, installed_versions};
 
 use crate::installer::InstallError;
@@ -364,6 +365,32 @@ pub fn prepare(paths: &Paths, name: &str) -> Result<ServiceSpec> {
 
 /// [`prepare`], plus problems that do not stop the service (Nginx without
 /// HTTPS because port 443 is taken, for example).
+/// Fail fast, without touching anything, when `name` cannot start: unknown,
+/// module off, or the installed version lacks its program. Lets callers
+/// check before they take shared resources such as ports 80/443.
+pub fn check_startable(paths: &Paths, name: &str) -> Result<()> {
+    let catalog = catalog(paths)?;
+    let (m, t) = lookup(&catalog, name)?;
+    if !enabled(paths)?.contains(&m.id) {
+        return Err(InstallError::Disabled(format!(
+            "module {} is off; turn it on with `jve enable {}`",
+            m.name,
+            m.short_name()
+        )));
+    }
+    let version = service_version(paths, m, t)?;
+    let version_dir = paths.versions_dir().join(&m.tool).join(&version);
+    if find_program(&version_dir, &t.binary, t.launcher).is_none() {
+        return Err(InstallError::NotFound(format!(
+            "{} {version} has no `{}` {}",
+            m.name,
+            t.binary,
+            launcher_noun(t.launcher)
+        )));
+    }
+    Ok(())
+}
+
 pub fn prepare_with_notes(paths: &Paths, name: &str) -> Result<(ServiceSpec, Vec<String>)> {
     let catalog = catalog(paths)?;
     let (m, t) = lookup(&catalog, name)?;
@@ -576,6 +603,51 @@ fn run_init_steps(
 /// Port Nginx serves HTTPS on; optional, unlike 80.
 pub const HTTPS_PORT: u16 = 443;
 
+/// Added to `nginx.conf` behind the front proxy. Requests that reached the
+/// proxy over HTTPS arrive on the second internal port; PHP learns HTTPS
+/// and the port from that, and redirects keep the browser's host.
+const NGINX_PROXIED: &str = "\
+    # Behind the Javal Env front proxy, which ends TLS on 80/443. Requests
+    # that came over HTTPS arrive on port {https_backend}.
+    absolute_redirect off;
+    map $server_port $javal_env_https {
+        {https_backend}  on;
+        default  \"\";
+    }
+    map $server_port $javal_env_port {
+        {https_backend}  443;
+        default  80;
+    }
+    map $server_port $javal_env_scheme {
+        {https_backend}  https;
+        default  http;
+    }
+    server {
+        listen       127.0.0.1:{https_backend} default_server;
+        server_name  localhost;
+        root         \"{state}/html\";
+        index        index.html;
+    }
+";
+/// Added to `httpd.conf` behind the front proxy: the port for requests that
+/// came over HTTPS, and its default host.
+const APACHE_PROXIED: &str = "\
+Listen 127.0.0.1:{https_backend}
+# Requests that reached the Javal Env front proxy over HTTPS.
+<VirtualHost 127.0.0.1:{https_backend}>
+    ServerName https://localhost:443
+    DocumentRoot \"{state}/html\"
+    SetEnv HTTPS on
+</VirtualHost>
+";
+
+/// How sites are served now (the `front_proxy` setting).
+pub fn site_layout(paths: &Paths) -> Result<Layout> {
+    Config::load(&paths.config_file())
+        .map(|c| c.site_layout())
+        .map_err(|e| InstallError::Invalid(e.to_string()))
+}
+
 /// False only when another program holds the port; other bind errors
 /// (no permission for low ports on Unix) are left to the supervisor's check.
 fn port_free(port: u16) -> bool {
@@ -611,6 +683,16 @@ fn render_config(
                 fs::create_dir_all(&d)
                     .map_err(|e| InstallError::Failed(format!("creating {}: {e}", d.display())))?;
             }
+            let layout = site_layout(paths)?;
+            let http_port = match layout {
+                Layout::Direct => site::server_ports("nginx").0,
+                // Behind the front proxy: plain HTTP on the internal port.
+                Layout::Proxied => {
+                    let (http, https) = site::backend_ports("nginx");
+                    *ports = vec![http, https];
+                    http
+                }
+            };
             // Something else on 443 (IIS, another stack) costs HTTPS only.
             let mut notes = Vec::new();
             let mut https = ports.contains(&HTTPS_PORT);
@@ -622,7 +704,7 @@ fn render_config(
                 https = false;
             }
             // render_sites turns HTTPS off when certificates fail.
-            let rendered = sites::render_sites(paths, "nginx", state, version_dir, https)?;
+            let rendered = sites::render_sites(paths, "nginx", state, version_dir, layout, https)?;
             https = rendered.https;
             notes.extend(rendered.warnings);
             if !https {
@@ -638,12 +720,23 @@ fn render_config(
             } else {
                 String::new()
             };
+            let proxied = if layout == Layout::Proxied {
+                NGINX_PROXIED.replace(
+                    "{https_backend}",
+                    &site::backend_ports("nginx").1.to_string(),
+                )
+            } else {
+                String::new()
+            };
             let text = expand_arg(
-                &NGINX_TEMPLATE.replace("{https_default}", &default_https),
+                &NGINX_TEMPLATE
+                    .replace("{https_default}", &default_https)
+                    .replace("{proxied}", &proxied),
                 version_dir,
                 state,
                 logs,
-            );
+            )
+            .replace("{http_port}", &http_port.to_string());
             write(state.join("conf").join("nginx.conf"), text)?;
             let index = state.join("html").join("index.html");
             if !index.exists() {
@@ -652,7 +745,16 @@ fn render_config(
             Ok(notes)
         }
         "apache" => {
-            let (http_port, https_port) = javal_env_core::site::server_ports("apache");
+            let layout = site_layout(paths)?;
+            let (direct_http, https_port) = site::server_ports("apache");
+            let http_port = match layout {
+                Layout::Direct => direct_http,
+                Layout::Proxied => {
+                    let (http, https) = site::backend_ports("apache");
+                    *ports = vec![http, https];
+                    http
+                }
+            };
             let mut notes = Vec::new();
             let mut https = ports.contains(&https_port);
             if https && !port_free(https_port) {
@@ -662,7 +764,7 @@ fn render_config(
                 ));
                 https = false;
             }
-            let rendered = sites::render_sites(paths, "apache", state, version_dir, https)?;
+            let rendered = sites::render_sites(paths, "apache", state, version_dir, layout, https)?;
             https = rendered.https;
             notes.extend(rendered.warnings);
             if !https {
@@ -677,6 +779,11 @@ fn render_config(
                 APACHE_HTTPS
                     .replace("{cert}", &slash(&crt))
                     .replace("{key}", &slash(&key))
+            } else if layout == Layout::Proxied {
+                APACHE_PROXIED.replace(
+                    "{https_backend}",
+                    &site::backend_ports("apache").1.to_string(),
+                )
             } else {
                 String::new()
             };
@@ -1331,6 +1438,21 @@ mod tests {
             b"",
         )
         .expect("exe");
+        // Behind the front proxy (the default): plain HTTP on the internal port.
+        let spec = prepare(&paths, "apache").expect("spec");
+        assert_eq!(spec.ports, vec![18081, 18444]);
+        let state = state_dir(&paths, "apache");
+        let conf = fs::read_to_string(state.join("conf/httpd.conf")).expect("conf");
+        assert!(conf.contains("Listen 127.0.0.1:18081\n"), "{conf}");
+        assert!(conf.contains("Listen 127.0.0.1:18444\n"), "{conf}");
+        assert!(conf.contains("ServerName https://localhost:443"), "{conf}");
+        assert!(!conf.contains("SSLEngine") && !conf.contains('{'), "{conf}");
+        // Without it, Apache's own public ports.
+        fs::write(
+            paths.config_file(),
+            "[modules]\nenabled = [\"ge.javal.env.apache\"]\n[services]\nfront_proxy = false\n",
+        )
+        .expect("config");
         let spec = prepare(&paths, "apache").expect("spec");
         // Sites print URLs from `server_ports`; they must match the manifest.
         let (http, https) = javal_env_core::site::server_ports("apache");
@@ -1378,6 +1500,28 @@ mod tests {
             b"",
         )
         .expect("exe");
+        // Behind the front proxy (the default): internal port, no TLS, and
+        // the maps that turn the proxy's header into HTTPS for PHP.
+        let spec = prepare(&paths, "nginx").expect("spec");
+        assert_eq!(spec.ports, vec![18080, 18443]);
+        let conf =
+            fs::read_to_string(state_dir(&paths, "nginx").join("conf/nginx.conf")).expect("conf");
+        assert!(
+            conf.contains("listen       127.0.0.1:18080 default_server"),
+            "{conf}"
+        );
+        assert!(conf.contains("map $server_port $javal_env_https"), "{conf}");
+        assert!(conf.contains("listen       127.0.0.1:18443 default_server"));
+        assert!(!conf.contains("x_forwarded"), "no header is trusted");
+        assert!(conf.contains("absolute_redirect off;"));
+        assert!(!conf.contains(":443") && !conf.contains("ssl"), "{conf}");
+        assert!(
+            !conf.contains("{state}") && !conf.contains("{proxied}"),
+            "{conf}"
+        );
+        // Without it, Nginx owns 80 (and 443 when free).
+        fs::create_dir_all(paths.config_dir()).expect("config dir");
+        fs::write(paths.config_file(), "[services]\nfront_proxy = false\n").expect("config");
         let spec = prepare(&paths, "nginx").expect("spec");
         assert_eq!(spec.ports[0], 80);
         assert!(spec.args.contains(&"daemon off;".to_owned()));
@@ -1391,7 +1535,11 @@ mod tests {
         let conf =
             fs::read_to_string(state_dir(&paths, "nginx").join("conf/nginx.conf")).expect("conf");
         assert!(conf.contains("listen       127.0.0.1:80"), "{conf}");
-        assert!(!conf.contains("{https_default}"));
+        assert!(!conf.contains("{https_default}") && !conf.contains("{proxied}"));
+        assert!(
+            !conf.contains("javal_env_https"),
+            "direct: header not trusted"
+        );
         // 443 is optional: served when free, dropped when another program has it.
         let https = spec.ports.contains(&HTTPS_PORT);
         assert_eq!(

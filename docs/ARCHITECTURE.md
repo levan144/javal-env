@@ -43,7 +43,7 @@ are split out once their boundaries are stable.
   `versions.installed`, `versions.available`, `versions.install`, `versions.remove`,
   `modules.list`, `modules.enable`, `modules.disable`, `services.list`, `services.start`,
   `services.stop`, `services.restart`, `services.logs`, `db.credentials`, `db.set_password`, `db.create`, `sites.list`,
-  `sites.add`, `sites.remove`, `tls.status`, `tls.trust`, `tls.untrust`, `hosts.status`, `hosts.sync`,
+  `sites.add`, `sites.remove`, `proxy.status`, `tls.status`, `tls.trust`, `tls.untrust`, `hosts.status`, `hosts.sync`,
   `helper.install`, `helper.uninstall`, `events.subscribe`, `events.unsubscribe`,
   `metrics.history`, `plugins.list`, `plugins.inspect_local`, `plugins.install_local`, `plugins.remove`,
   `plugins.available`, `plugins.install`, `plugins.update`, `plugins.sources.list`,
@@ -400,8 +400,9 @@ starts it. So a daemon crash never kills a database mid-write.
   and takes the process over: same status, metrics through the reopened job, exit seen
   through a pidfd (Linux) or a registered wait (Windows), no polling. A crash after the
   takeover restarts it as usual; a stop removes the record. Stale records are deleted.
-- Settings: RPC `settings.get` / `settings.set {keep_databases_running}`, CLI
-  `jve settings [--keep-databases-running on|off]`, Settings page "On exit".
+- Settings: RPC `settings.get` / `settings.set {keep_databases_running, front_proxy}`, CLI
+  `jve settings [--keep-databases-running on|off] [--front-proxy on|off]`, Settings page
+  "On exit" and "Front proxy".
 - Only Windows and Linux can watch a process that is not their child without polling, so
   on other systems (macOS, later) databases are ordinary services that stop with the
   daemon.
@@ -441,8 +442,9 @@ connect right after `jve start mariadb`. It survives a daemon crash and, with
 ## Apache
 
 The `apache` service runs `httpd -d <version> -f services/apache/conf/httpd.conf
--DFOREGROUND` on `127.0.0.1:8080` and, when HTTPS works, `127.0.0.1:8443`, so it runs next
-to Nginx on 80/443 (no front proxy in v0.1). The daemon writes `httpd.conf` on every start:
+-DFOREGROUND`. Behind the [front proxy](#front-proxy) (the default) it listens on its
+internal ports `127.0.0.1:18081` and `18444`; with the proxy off, on `127.0.0.1:8080` and,
+when HTTPS works, `127.0.0.1:8443`, next to Nginx on 80/443. The daemon writes `httpd.conf` on every start:
 `ServerRoot` is the version folder (Apache Lounge layout on Windows: `bin/httpd.exe`,
 `modules/`, `conf/mime.types`), runtime files go to `services/apache/logs`, errors and
 access to `<logs>/apache-error.log` / `apache-access.log`, and it includes
@@ -565,8 +567,9 @@ initdb's or postgres's own message then shows in the error or in `jve logs postg
 A site is `<config>/sites/<name>.toml` with `name`, `root`, optional `domain` (default
 `<name>.test`, must end in `.test` or `.localhost`), optional `php` (a version request
 such as `8.3`) and optional `server` (`nginx`, the default, or `apache`). Each site has
-exactly one web server; its URLs carry the port when it is not 80/443
-(`http://shop.test:8080/`), and `sites.list` reports `server`. A site whose server module is
+exactly one web server. Behind the front proxy every site's URL is plain
+(`http://shop.test/`); with the proxy off, URLs carry the port when it is not 80/443
+(`http://shop.test:8080/`). `sites.list` reports `server`. A site whose server module is
 off or not installed gets a warning saying so. The files are the source of truth. Names, domains and roots are validated
 strictly because they end up inside web server config (no quotes, `$`, braces or `;`).
 
@@ -612,6 +615,50 @@ false, `VersionCheck` false (no call home), `TempDir` in `services/phpmyadmin/tm
 `include` of `services/phpmyadmin/config.user.inc.php` if present. The cookie secret
 (32 random bytes, hex in `services/phpmyadmin/blowfish`, owner-only) is made once, so
 sign-ins survive upgrades. The archive comes through the signed registry like every tool.
+
+## Front proxy
+
+The daemon itself listens on `127.0.0.1:80` and `:443` (`proxy.rs`, hyper 1 + rustls with
+ring) and forwards each request by host name to the server of that site. It replaces the
+v0.1 rule "Nginx owns 80/443, Apache gets 8080/8443"; the `front_proxy` setting (`[services]
+front_proxy` in `config.toml`, default on, `jve settings --front-proxy on|off`) switches
+between the two layouts, and changing it restarts running web servers.
+
+- **Internal ports.** Each server gets two plain-HTTP ports on loopback
+  (`site::backend_ports`): Nginx 18080/18443, Apache 18081/18444. The proxy sends requests
+  that came over HTTP to the first and those that came over HTTPS to the second, so a server
+  knows the scheme from the port and never trusts a header. Nginx maps `$server_port` to
+  `HTTPS` and `SERVER_PORT` for PHP and turns `absolute_redirect` off; Apache's second
+  vhost has `ServerName https://<domain>:443` and `SetEnv HTTPS on`, so its own redirects
+  keep `https://`.
+- **Headers.** `Host` is kept as the browser sent it. `X-Forwarded-For`, `-Proto`, `-Host`,
+  `-Port` and `X-Real-IP` are set, replacing anything the browser sent (the proxy is the
+  first hop). Hop-by-hop headers are removed, and cookies an HTTP/2 browser split into
+  several fields are joined into one `Cookie` header for the HTTP/1.1 backend.
+- **TLS.** An SNI resolver serves each site's certificate from the local CA
+  (`tls/sites/<site>.crt`) and the `localhost` certificate for other names. ALPN offers
+  HTTP/2 and HTTP/1.1; backends always get HTTP/1.1. WebSocket and other upgrades pass
+  through.
+- **Lifecycle.** The proxy listens only while at least one site server runs behind it
+  (a server is "behind it" when its running spec has its internal port), so 80/443 stay
+  free otherwise. Starting such a server binds 80 first: a taken port 80 fails the start
+  with `-32005` (port in use); a taken 443 only turns HTTPS off with a warning, and the
+  next start or site change tries 443 again. Starting a server whose layout differs from
+  the other running server's (the setting was edited by hand) is refused with `-32005`,
+  since both would want port 80. Turning a web server module off or stopping the last
+  server frees 80/443; stopping the proxy also ends upgraded (WebSocket) connections.
+  Routes and certificates are set as soon as a server starts and rebuilt after every site
+  change, swapped in place. `settings.set` saves `front_proxy` and restarts running web
+  servers; a server that does not come back is reported in `Settings.warnings`, not as an
+  error, since the setting itself was saved.
+- **Answers of its own.** Unknown names go to the first running server's welcome page. A
+  site whose server is stopped gets a 503 page naming `jve start <server>`; a server that
+  does not answer, a 502 naming `jve logs <server>`.
+- **API.** `proxy.status` (`ProxyStatus`: enabled, running, ports, routes, warnings); CLI
+  `jve proxy`; MCP `proxy_status` (read); app Settings, "Front proxy".
+
+Not in this step (later Phase 6 PRs): plugin web UIs (`[[web]]`), app proxy sites to any
+local port, per-site path rules, and starting a stopped server on the first request.
 
 ## HTTPS (local CA)
 
@@ -831,8 +878,9 @@ origin check (and an audit log).
   them over by PID and process start time.
 - **PHP on Windows:** no PHP-FPM exists, so the daemon runs `php-cgi.exe` worker pools,
   one FastCGI port per version (`90<major><minor>`, e.g. 9083), 4 workers by default.
-- **Ports:** Nginx on 80/443 and Apache on 8080/8443 by default; each site picks its
-  server.
+- **Ports:** the daemon's front proxy owns 80/443 and forwards to Nginx (18080/18443) and
+  Apache (18081/18444) by host name; each site picks its server. With `front_proxy` off,
+  Nginx uses 80/443 and Apache 8080/8443.
 - **Local domains:** `.test` only.
 - **MCP over stdio:** no listener; three allow levels (default `change`), redaction of
   database passwords, audit log.
