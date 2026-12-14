@@ -681,6 +681,7 @@ async fn graceful_stop(spec: &ServiceSpec, current: &mut Spawned, timeout: Durat
     if let (false, Some((program, args))) = (asked, &spec.stop) {
         let mut cmd = Command::new(program);
         cmd.args(args)
+            .envs(spec.env.iter().map(|(k, v)| (k, v)))
             .current_dir(&spec.cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

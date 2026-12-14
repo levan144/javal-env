@@ -244,4 +244,41 @@ mod tests {
             ));
         }
     }
+
+    #[test]
+    fn find_program_order() {
+        use crate::module::Launcher;
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path();
+        fs::create_dir_all(root.join("bin")).expect("mkdir");
+        assert_eq!(find_program(root, "es", Launcher::Script), None);
+        let (first, second) = if cfg!(windows) {
+            ("es.cmd", "es.bat")
+        } else {
+            ("es.sh", "es")
+        };
+        fs::write(root.join("bin").join(first), "").expect("write");
+        assert_eq!(
+            find_program(root, "es", Launcher::Script),
+            Some(root.join("bin").join(first))
+        );
+        fs::write(root.join(second), "").expect("write");
+        assert_eq!(
+            find_program(root, "es", Launcher::Script),
+            Some(root.join(second)),
+            "the version folder comes before bin"
+        );
+        fs::write(root.join(first), "").expect("write");
+        assert_eq!(
+            find_program(root, "es", Launcher::Script),
+            Some(root.join(first))
+        );
+        let exe = format!("tool{}", std::env::consts::EXE_SUFFIX);
+        fs::write(root.join("bin").join(&exe), "").expect("write");
+        assert_eq!(
+            find_program(root, "tool", Launcher::Exe),
+            find_executable(root, "tool")
+        );
+        assert!(find_program(root, "tool", Launcher::Exe).is_some());
+    }
 }

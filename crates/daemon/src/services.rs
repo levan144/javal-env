@@ -5,7 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use javal_env_core::config::Config;
-use javal_env_core::module::{Catalog, Manifest, Origin, ServiceTemplate, expand_arg};
+use javal_env_core::module::{
+    Catalog, Launcher, Manifest, Origin, ServiceTemplate, expand_arg, is_script_safe_arg,
+};
 use javal_env_core::paths::Paths;
 use javal_env_core::resolve::{find_executable, find_program};
 use javal_env_core::rpc::ServiceInfo;
@@ -372,10 +374,7 @@ pub fn prepare_with_notes(paths: &Paths, name: &str) -> Result<(ServiceSpec, Vec
             "{} {version} has no `{}` {}",
             m.name,
             t.binary,
-            match t.launcher {
-                javal_env_core::module::Launcher::Exe => "executable",
-                javal_env_core::module::Launcher::Script => "script",
-            }
+            launcher_noun(t.launcher)
         ))
     })?;
     // Resolved before any first-start setup, so a broken install fails fast.
@@ -403,18 +402,22 @@ pub fn prepare_with_notes(paths: &Paths, name: &str) -> Result<(ServiceSpec, Vec
             .map(|a| expand_arg(a, &version_dir, &state, &logs))
             .collect()
     };
+    let args = expand(&t.args);
+    check_script_args(&t.name, t.launcher, &args)?;
+    let stop = t.stop_args.as_ref().map(|a| (stop_program, expand(a)));
+    if t.stop_binary.is_none()
+        && let Some((_, a)) = &stop
+    {
+        check_script_args(&t.name, t.launcher, a)?;
+    }
     let spec = ServiceSpec {
         name: t.name.clone(),
-        args: expand(&t.args),
-        stop: t.stop_args.as_ref().map(|a| (stop_program, expand(a))),
+        args,
+        stop,
         program,
         env,
         cwd: state,
-        idle_ports: ports
-            .iter()
-            .copied()
-            .filter(|p| t.port_ranges.iter().any(|[lo, hi]| (lo..=hi).contains(&p)))
-            .collect(),
+        idle_ports: t.range_ports.clone(),
         ports,
         log: log_path(paths, &t.name),
         version_dir: Some(version_dir),
@@ -473,8 +476,13 @@ fn state_path(state: &Path, p: &str) -> PathBuf {
         .fold(state.to_path_buf(), |acc, part| acc.join(part))
 }
 
-/// Run the setup steps (`[[services.init]]`) whose `creates` path is still
-/// missing. Each step's output goes to `<state>/logs/init.log`.
+fn launcher_noun(l: Launcher) -> &'static str {
+    match l {
+        Launcher::Exe => "executable",
+        Launcher::Script => "script",
+    }
+}
+
 /// The manifest's `env`, with path placeholders filled in.
 fn service_env(
     t: &ServiceTemplate,
@@ -488,6 +496,24 @@ fn service_env(
         .collect()
 }
 
+/// Refuse arguments that a script launcher cannot pass on safely once paths
+/// are filled in (a data folder under a user name with `&` in it, say).
+fn check_script_args(name: &str, launcher: Launcher, args: &[String]) -> Result<()> {
+    if launcher != Launcher::Script {
+        return Ok(());
+    }
+    match args.iter().find(|a| !is_script_safe_arg(a)) {
+        Some(a) => Err(InstallError::Failed(format!(
+            "{name}: argument `{a}` holds characters that cannot be passed to a script \
+             safely (% ! \" ^ & | < > ( ) or control characters); move the data folder \
+             to a plainer path"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Run the setup steps (`[[services.init]]`) whose `creates` path is still
+/// missing. Each step's output goes to `<state>/logs/init.log`.
 fn run_init_steps(
     m: &Manifest,
     t: &ServiceTemplate,
@@ -503,9 +529,10 @@ fn run_init_steps(
         }
         let program = find_program(version_dir, &step.binary, step.launcher).ok_or_else(|| {
             InstallError::NotFound(format!(
-                "{} has no `{}` executable for its setup",
+                "{} has no `{}` {} for its setup",
                 version_dir.display(),
-                step.binary
+                step.binary,
+                launcher_noun(step.launcher)
             ))
         })?;
         let args: Vec<String> = step
@@ -513,6 +540,7 @@ fn run_init_steps(
             .iter()
             .map(|a| expand_arg(a, version_dir, state, logs))
             .collect();
+        check_script_args(&t.name, step.launcher, &args)?;
         let secs = step
             .timeout_secs
             .unwrap_or(javal_env_core::module::INIT_DEFAULT_TIMEOUT_SECS);
@@ -1056,7 +1084,7 @@ pub async fn reload(spec: &ServiceSpec, paths: &Paths, pid: Option<u32>) -> Resu
     let catalog = catalog(paths)?;
     let (_, t) = lookup(&catalog, &spec.name)?;
     if let Some(check) = &t.check_args {
-        run_tool(spec, paths, check, "config check").await?;
+        run_tool(spec, paths, t.launcher, check, "config check").await?;
     }
     if cfg!(windows)
         && let Some(event) = &t.reload_event
@@ -1073,14 +1101,20 @@ pub async fn reload(spec: &ServiceSpec, paths: &Paths, pid: Option<u32>) -> Resu
         });
     }
     match &t.reload_args {
-        Some(args) => run_tool(spec, paths, args, "reload").await,
+        Some(args) => run_tool(spec, paths, t.launcher, args, "reload").await,
         None => Ok(()),
     }
 }
 
 /// Run the service's binary with manifest `args` and wait (15 s at most);
 /// a non-zero exit is an error carrying its stderr.
-async fn run_tool(spec: &ServiceSpec, paths: &Paths, args: &[String], what: &str) -> Result<()> {
+async fn run_tool(
+    spec: &ServiceSpec,
+    paths: &Paths,
+    launcher: Launcher,
+    args: &[String],
+    what: &str,
+) -> Result<()> {
     let Some(version_dir) = &spec.version_dir else {
         return Ok(());
     };
@@ -1089,8 +1123,10 @@ async fn run_tool(spec: &ServiceSpec, paths: &Paths, args: &[String], what: &str
         .iter()
         .map(|a| expand_arg(a, version_dir, &state, &paths.logs_dir()))
         .collect();
+    check_script_args(&spec.name, launcher, &args)?;
     let mut cmd = tokio::process::Command::new(&spec.program);
     cmd.args(&args)
+        .envs(spec.env.iter().map(|(k, v)| (k, v)))
         .current_dir(&spec.cwd)
         .stdin(std::process::Stdio::null());
     crate::process::prepare(&mut cmd);

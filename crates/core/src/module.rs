@@ -263,6 +263,9 @@ pub struct ServiceTemplate {
     /// Merged into `ports` when the manifest is loaded.
     #[serde(default)]
     pub port_ranges: Vec<[u16; 2]>,
+    /// Ports that only `port_ranges` brought in, filled when loaded.
+    #[serde(skip)]
+    pub range_ports: Vec<u16>,
 }
 
 /// How a service's program is started.
@@ -448,6 +451,7 @@ impl Manifest {
         m.origin = origin;
         m.values = values;
         for s in &mut m.services {
+            let explicit = s.ports.clone();
             for [lo, hi] in &s.port_ranges {
                 if lo > hi || usize::from(hi - lo) >= MAX_RANGE_PORTS {
                     return Err(bad(format!(
@@ -457,7 +461,11 @@ impl Manifest {
                     )));
                 }
                 s.ports.extend(*lo..=*hi);
+                s.range_ports
+                    .extend((*lo..=*hi).filter(|p| !explicit.contains(p)));
             }
+            s.range_ports.sort_unstable();
+            s.range_ports.dedup();
             let mut seen = std::collections::BTreeSet::new();
             s.ports.retain(|p| seen.insert(*p));
             if s.ports.len() > MAX_SERVICE_PORTS {
@@ -948,6 +956,7 @@ creates = "{state}/data"
         assert_eq!(s.launcher, Launcher::Script);
         assert_eq!(s.init[0].launcher, Launcher::Script);
         assert_eq!(s.ports, vec![9200, 9300, 9301, 9302, 9303, 9304, 9305]);
+        assert_eq!(s.range_ports, vec![9300, 9301, 9302, 9303, 9304, 9305]);
         assert_eq!(s.env["SEARCH_HOME"], "{version}");
         let exe = Manifest::parse("e.toml", &text.replace("launcher = \"script\"\n", ""))
             .expect("exe default");
@@ -1003,6 +1012,11 @@ port_ranges = [["{settings.low}", "{settings.high}"]]
 "#;
         let m = Manifest::parse("ftp.toml", text).expect("valid");
         assert_eq!(m.services[0].ports, vec![2121, 21100, 21101, 21102]);
+        // A listed port inside a range is still waited on at start.
+        let inside = text.replace("ports = [2121]", "ports = [21101]");
+        let m2 = Manifest::parse("ftp.toml", &inside).expect("inside");
+        assert_eq!(m2.services[0].ports, vec![21101, 21100, 21102]);
+        assert_eq!(m2.services[0].range_ports, vec![21100, 21102]);
         let chosen = BTreeMap::from([("high".to_owned(), SettingValue::Int(21101))]);
         let m = Manifest::parse_as("ftp.toml", text, Origin::Builtin, &chosen).expect("chosen");
         assert_eq!(m.services[0].ports, vec![2121, 21100, 21101]);

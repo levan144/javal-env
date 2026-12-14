@@ -61,6 +61,16 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// The first of `n` consecutive free ports.
+fn free_run(n: u16) -> u16 {
+    for low in (30000..60000).step_by(37) {
+        if (low..low + n).all(|p| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok()) {
+            return low;
+        }
+    }
+    panic!("no {n} free ports in a row");
+}
+
 fn manifest(version: &str, port: u16) -> String {
     format!(
         r#"api = 1
@@ -723,6 +733,7 @@ async fn script_launcher_env_and_ranges() {
     let paths = Paths::under(tmp.path().join("home"));
     let src = tmp.path().join("src");
     let port = free_port();
+    let low = free_run(3);
     let text = format!(
         r#"api = 1
 id = "dev.example.scriptsvc"
@@ -741,7 +752,7 @@ binary = "scriptsvc"
 launcher = "script"
 args = ["--listen", "127.0.0.1:{port}"]
 ports = [{port}]
-port_ranges = [[40100, 40102]]
+port_ranges = [[{low}, {high}]]
 
 [services.env]
 FAKESVC_MARK = "from-env"
@@ -752,7 +763,8 @@ binary = "scriptsvc"
 launcher = "script"
 args = ["--init", "{{state}}/data"]
 creates = "{{state}}/data"
-"#
+"#,
+        high = low + 2
     );
     std::fs::create_dir_all(&src).expect("mkdir");
     std::fs::write(src.join("plugin.toml"), text).expect("manifest");
@@ -763,7 +775,7 @@ creates = "{{state}}/data"
         json!({ "path": src.display().to_string() }),
     )
     .await);
-    let mut want = vec![port, 40100, 40101, 40102];
+    let mut want = vec![port, low, low + 1, low + 2];
     want.sort_unstable();
     assert_eq!(p.permissions.ports, want);
 
