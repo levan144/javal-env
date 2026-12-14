@@ -63,7 +63,7 @@ fn catalog(paths: &Paths) -> Result<Catalog> {
     crate::modules::catalog(paths)
 }
 
-fn enabled(paths: &Paths) -> Result<Vec<String>> {
+pub(crate) fn enabled(paths: &Paths) -> Result<Vec<String>> {
     Config::load(&paths.config_file())
         .map(|c| c.enabled_modules())
         .map_err(|e| InstallError::Invalid(e.to_string()))
@@ -107,7 +107,7 @@ pub fn log_path(paths: &Paths, service: &str) -> PathBuf {
     paths.logs_dir().join(format!("{service}.log"))
 }
 
-fn highest_version(paths: &Paths, tool: &str) -> Result<Option<String>> {
+pub(crate) fn highest_version(paths: &Paths, tool: &str) -> Result<Option<String>> {
     let versions = installed_versions(&paths.versions_dir(), tool)
         .map_err(|e| InstallError::Failed(format!("reading versions of {tool}: {e}")))?;
     Ok(versions
@@ -330,24 +330,9 @@ pub async fn get(paths: &Paths, sup: &Supervisor, name: &str) -> Result<ServiceI
     info(paths, sup, m, t, &enabled(paths)?).await
 }
 
-/// Build the spec for `name`: checks the module is on, a version is
-/// installed and its binary exists, and writes the service's config.
-pub fn prepare(paths: &Paths, name: &str) -> Result<ServiceSpec> {
-    prepare_with_notes(paths, name).map(|(spec, _)| spec)
-}
-
-/// [`prepare`], plus problems that do not stop the service (Nginx without
-/// HTTPS because port 443 is taken, for example).
-pub fn prepare_with_notes(paths: &Paths, name: &str) -> Result<(ServiceSpec, Vec<String>)> {
-    let catalog = catalog(paths)?;
-    let (m, t) = lookup(&catalog, name)?;
-    if !enabled(paths)?.contains(&m.id) {
-        return Err(InstallError::Disabled(format!(
-            "module {} is off; turn it on with `jve enable {}`",
-            m.name,
-            m.short_name()
-        )));
-    }
+/// The version a service runs: the newest installed, or for a PostgreSQL
+/// data folder the major that made it.
+pub(crate) fn service_version(paths: &Paths, m: &Manifest, t: &ServiceTemplate) -> Result<String> {
     let state = state_dir(paths, &t.name);
     let version = match data_major(t, &state) {
         // A PostgreSQL data folder only works with the major that made it.
@@ -368,6 +353,29 @@ pub fn prepare_with_notes(paths: &Paths, name: &str) -> Result<(ServiceSpec, Vec
             ))
         })?,
     };
+    Ok(version)
+}
+
+/// Build the spec for `name`: checks the module is on, a version is
+/// installed and its binary exists, and writes the service's config.
+pub fn prepare(paths: &Paths, name: &str) -> Result<ServiceSpec> {
+    prepare_with_notes(paths, name).map(|(spec, _)| spec)
+}
+
+/// [`prepare`], plus problems that do not stop the service (Nginx without
+/// HTTPS because port 443 is taken, for example).
+pub fn prepare_with_notes(paths: &Paths, name: &str) -> Result<(ServiceSpec, Vec<String>)> {
+    let catalog = catalog(paths)?;
+    let (m, t) = lookup(&catalog, name)?;
+    if !enabled(paths)?.contains(&m.id) {
+        return Err(InstallError::Disabled(format!(
+            "module {} is off; turn it on with `jve enable {}`",
+            m.name,
+            m.short_name()
+        )));
+    }
+    let state = state_dir(paths, &t.name);
+    let version = service_version(paths, m, t)?;
     let version_dir = paths.versions_dir().join(&m.tool).join(&version);
     let program = find_program(&version_dir, &t.binary, t.launcher).ok_or_else(|| {
         InstallError::NotFound(format!(
@@ -481,7 +489,7 @@ fn launcher_noun(l: Launcher) -> &'static str {
 }
 
 /// The manifest's `env`, with path placeholders filled in.
-fn service_env(
+pub(crate) fn service_env(
     t: &ServiceTemplate,
     version_dir: &Path,
     state: &Path,
@@ -495,7 +503,7 @@ fn service_env(
 
 /// Refuse arguments that a script launcher cannot pass on safely once paths
 /// are filled in (a data folder under a user name with `&` in it, say).
-fn check_script_args(name: &str, launcher: Launcher, args: &[String]) -> Result<()> {
+pub(crate) fn check_script_args(name: &str, launcher: Launcher, args: &[String]) -> Result<()> {
     if launcher != Launcher::Script {
         return Ok(());
     }

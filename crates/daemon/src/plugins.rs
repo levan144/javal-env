@@ -397,6 +397,12 @@ pub fn remove(
                 warn!(path = %state.display(), error = %e, "could not delete service data");
             }
         }
+        let own = crate::actions::module_dir(paths, id);
+        if own.exists()
+            && let Err(e) = fs::remove_dir_all(&own)
+        {
+            warn!(path = %own.display(), error = %e, "could not delete module data");
+        }
         remove_settings(&paths.config_file(), id)?;
     }
     crate::modules::sync_shims_or_warn(paths, shim_exe);
@@ -411,7 +417,7 @@ fn to_json(v: &SettingValue) -> Value {
     javal_env_core::template::to_json(v)
 }
 
-fn from_json(key: &str, v: &Value) -> Result<SettingValue> {
+pub(crate) fn from_json(key: &str, v: &Value) -> Result<SettingValue> {
     match v {
         Value::Bool(b) => Ok(SettingValue::Bool(*b)),
         Value::Number(n) => n.as_i64().map(SettingValue::Int).ok_or_else(|| {

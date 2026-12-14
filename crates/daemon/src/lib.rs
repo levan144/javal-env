@@ -4,6 +4,7 @@
 // `unsafe` is denied except in `process`, which wraps OS process APIs.
 #![deny(unsafe_code)]
 
+pub mod actions;
 pub mod dbadmin;
 pub mod dbauth;
 pub mod events;
@@ -32,8 +33,9 @@ use javal_env_core::rpc::{
     ModuleSettingsPatch, ModulesResult, Notification, PingResult, PluginIdParams,
     PluginInstallLocalParams, PluginInstallParams, PluginRemoveParams, PluginSourceAddParams,
     PluginSourceRemoveParams, PluginSourcesResult, PluginsResult, RemoveParams, Request, Response,
-    RpcError, ServiceParams, ServicesResult, SettingsPatch, SiteAddParams, SiteParams, SiteRemoved,
-    SitesResult, StatusResult, ToolFilter, TopicsParams, TopicsResult, code, method,
+    RpcError, RunActionParams, ServiceParams, ServicesResult, SettingsPatch, SiteAddParams,
+    SiteParams, SiteRemoved, SitesResult, StatusResult, ToolFilter, TopicsParams, TopicsResult,
+    code, method,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -698,6 +700,22 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
         },
         method::MODULES_SET_SETTINGS => match params::<ModuleSettingsPatch>(req.params) {
             Ok(p) => set_module_settings(state, p).await.and_then(to_value),
+            Err(e) => Err(e),
+        },
+        method::MODULES_ACTIONS => match params::<ModuleParams>(req.params) {
+            Ok(p) => {
+                let paths = state.paths.clone();
+                blocking(move || actions::list(&paths, &p.module))
+                    .await
+                    .and_then(to_value)
+            }
+            Err(e) => Err(e),
+        },
+        method::MODULES_RUN_ACTION => match params::<RunActionParams>(req.params) {
+            Ok(p) => actions::run(&state.paths, &state.supervisor, p)
+                .await
+                .map_err(rpc_err)
+                .and_then(to_value),
             Err(e) => Err(e),
         },
         method::TLS_STATUS => {

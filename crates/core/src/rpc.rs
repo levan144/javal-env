@@ -111,6 +111,12 @@ pub mod method {
     /// Change module settings; running services of the module restart.
     /// Params: [`super::ModuleSettingsPatch`]. Result: [`super::ModuleSettings`].
     pub const MODULES_SET_SETTINGS: &str = "modules.set_settings";
+    /// A module's actions (`[[actions]]`). Params: [`super::ModuleParams`].
+    /// Result: [`super::ModuleActions`].
+    pub const MODULES_ACTIONS: &str = "modules.actions";
+    /// Run one action. Params: [`super::RunActionParams`]. Result:
+    /// [`super::ActionResult`] (also when the command exits with an error).
+    pub const MODULES_RUN_ACTION: &str = "modules.run_action";
     /// Local CA path, fingerprint and trust state. Creates nothing.
     pub const TLS_STATUS: &str = "tls.status";
     /// Create the local CA if needed and add it to the user's trust store.
@@ -366,6 +372,9 @@ pub struct PluginPermissions {
     pub keeps_running: bool,
     /// Number of one-time setup commands.
     pub setup_steps: usize,
+    /// Commands the user can run on demand (`[[actions]]`), by id.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -537,6 +546,56 @@ pub struct ModuleSettings {
     /// Services that did not restart, with the reason (the change is saved).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub problems: Vec<String>,
+}
+
+/// One action of a module, for clients to show as a button.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionInfo {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    /// Values to ask for, in order (their `value` is null).
+    pub inputs: Vec<SettingInfo>,
+    /// Question to ask before running; such actions need `confirmed`.
+    pub confirm: Option<String>,
+    /// The service it uses, if any.
+    pub service: Option<String>,
+    /// It only runs while that service runs.
+    pub requires_running: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleActions {
+    pub module: String,
+    pub actions: Vec<ActionInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunActionParams {
+    pub module: String,
+    pub action: String,
+    /// Input key to value; missing inputs take their defaults.
+    #[serde(default)]
+    pub inputs: std::collections::BTreeMap<String, Value>,
+    /// The user answered the action's `confirm` question.
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
+/// How an action ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionResult {
+    pub module: String,
+    pub action: String,
+    /// It exited with status 0.
+    pub ok: bool,
+    pub exit_code: Option<i32>,
+    /// Standard output, then standard error, cut to the last 64 KiB.
+    pub output: String,
+    /// Output was cut.
+    #[serde(default)]
+    pub truncated: bool,
+    pub millis: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -8,11 +8,13 @@
     Plus,
     RefreshCw,
     Search,
+    Play,
     Settings2,
     ShieldAlert,
     Trash2,
     TriangleAlert,
   } from "@lucide/svelte";
+  import ModuleActions from "../lib/components/ModuleActions.svelte";
   import PluginSettings from "../lib/components/PluginSettings.svelte";
   import { daemon } from "../lib/daemon";
   import { PLUGIN_CATEGORIES, filterAvailable, permissionLines, sourceLabel } from "../lib/plugins";
@@ -42,6 +44,8 @@
   let local = $state<{ path: string; info: PluginInfo } | null>(null);
   /** Plugin whose settings are open. */
   let settingsOf = $state<string | null>(null);
+  /** The plugin whose actions are shown. */
+  let actionsOf = $state<string | null>(null);
   /** Plugin whose remove choices are shown. */
   let removing = $state<string | null>(null);
   /** Work in progress per plugin id (or "source"). */
@@ -413,6 +417,15 @@
                   >
                     <Settings2 class="size-4" /> Settings
                   </button>
+                  {#if (p.permissions.actions ?? []).length > 0}
+                    <button
+                      class="btn"
+                      aria-expanded={actionsOf === p.id}
+                      onclick={() => (actionsOf = actionsOf === p.id ? null : p.id)}
+                    >
+                      <Play class="size-4" /> Actions
+                    </button>
+                  {/if}
                 {/if}
                 <button
                   class="btn-icon"
@@ -437,6 +450,11 @@
             {#if settingsOf === p.id}
               <div class="rounded-md bg-panel-2 px-3 py-3">
                 <PluginSettings module={p.id} name={p.name} />
+              </div>
+            {/if}
+            {#if actionsOf === p.id}
+              <div class="rounded-md bg-panel-2 px-3 py-3">
+                <ModuleActions module={p.id} name={p.name} />
               </div>
             {/if}
           </li>

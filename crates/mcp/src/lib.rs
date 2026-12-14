@@ -75,7 +75,7 @@ impl std::str::FromStr for Level {
 
 /// Level each tool needs. A tool missing here needs [`Level::Full`], so a
 /// new tool is never offered at a lower level by mistake.
-const NEEDS: [(&str, Level); 37] = [
+const NEEDS: [(&str, Level); 39] = [
     ("status", Level::Read),
     ("list_services", Level::Read),
     ("service_logs", Level::Read),
@@ -100,6 +100,8 @@ const NEEDS: [(&str, Level); 37] = [
     ("install_version", Level::Change),
     ("create_database", Level::Change),
     ("set_module_settings", Level::Change),
+    ("list_module_actions", Level::Read),
+    ("run_module_action", Level::Change),
     ("inspect_plugin_folder", Level::Change),
     ("set_database_password", Level::Full),
     ("remove_version", Level::Full),
@@ -236,6 +238,18 @@ pub struct ModuleSettingsArg {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RunActionArg {
+    /// Module or plugin id.
+    pub module: String,
+    /// Action id, from list_module_actions.
+    pub action: String,
+    /// Input key to value, such as {"key": "user:1"}; missing inputs take
+    /// their defaults.
+    #[serde(default)]
+    pub inputs: std::collections::BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ModuleArg {
     /// Module id (`ge.javal.env.php`) or short name (`php`).
     pub module: String,
@@ -365,6 +379,22 @@ impl JavalEnvMcp {
         F: FnOnce(DaemonClient) -> Fut + Send + 'static,
         Fut: Future<Output = Result<(Value, Vec<String>), IpcError>> + Send + 'static,
     {
+        self.run_hiding(tool, args, Vec::new(), job).await
+    }
+
+    /// [`Self::run`], also masking `hide` (secret setting values or secret
+    /// inputs) in the audit log, errors and the reply.
+    async fn run_hiding<F, Fut>(
+        &self,
+        tool: &str,
+        args: Value,
+        hide: Vec<String>,
+        job: F,
+    ) -> Result<CallToolResult, McpError>
+    where
+        F: FnOnce(DaemonClient) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(Value, Vec<String>), IpcError>> + Send + 'static,
+    {
         let started = Instant::now();
         let changes = needs(tool) > Level::Read;
         // Secrets are fetched first, so a failed job is still redacted;
@@ -376,6 +406,7 @@ impl JavalEnvMcp {
             }
             Err(e) => (Err(e), Vec::new()),
         };
+        secrets.extend(hide.into_iter().filter(|h| !h.is_empty()));
         let arg_secrets = redact::secrets_in(&args);
         let logged_args = Redactor::new(secrets.clone()).json(&args);
         let audit = self.audit.clone();
@@ -495,6 +526,47 @@ impl JavalEnvMcp {
 }
 
 const HIDDEN: &str = "[redacted]";
+
+/// Values the agent gave for an action's `secret` inputs.
+fn secret_inputs(
+    info: Option<&Value>,
+    given: &std::collections::BTreeMap<String, Value>,
+) -> Vec<String> {
+    info.and_then(|i| i["inputs"].as_array())
+        .into_iter()
+        .flatten()
+        .filter(|i| i["kind"] == "secret")
+        .filter_map(|i| given.get(i["key"].as_str()?)?.as_str().map(str::to_owned))
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
+/// Values of `secret` settings (and secret list fields) in a settings reply.
+fn secret_setting_values(settings: &Value) -> Vec<String> {
+    let (top, lists) = secret_shape(settings);
+    let mut out = Vec::new();
+    for s in settings["settings"].as_array().into_iter().flatten() {
+        let Some(key) = s["key"].as_str() else {
+            continue;
+        };
+        if top.iter().any(|t| t == key)
+            && let Some(v) = s["value"].as_str()
+        {
+            out.push(v.to_owned());
+        }
+        if let Some((_, fields, _)) = lists.iter().find(|(k, _, _)| k == key) {
+            for item in s["value"].as_array().into_iter().flatten() {
+                for f in fields {
+                    if let Some(v) = item[f].as_str() {
+                        out.push(v.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    out.retain(|v| !v.is_empty());
+    out
+}
 
 /// Secret settings and list fields in a settings reply: top-level secret
 /// keys, and per list key its secret fields and unique field.
@@ -809,14 +881,106 @@ impl JavalEnvMcp {
             None => Vec::new(),
         };
         let params = json!({ "module": a.module, "values": values });
-        let logged = redact::Redactor::new(secrets).json(&params);
         let reveal = self.opts.level >= Level::Full;
-        self.run("set_module_settings", logged, move |mut c| async move {
-            let mut v = c.call(method::MODULES_SET_SETTINGS, params).await?;
-            if !reveal {
-                mask_secret_settings(&mut v);
-            }
-            Ok((v, Vec::new()))
+        let args = params.clone();
+        self.run_hiding(
+            "set_module_settings",
+            args,
+            secrets,
+            move |mut c| async move {
+                let mut v = c.call(method::MODULES_SET_SETTINGS, params).await?;
+                if !reveal {
+                    mask_secret_settings(&mut v);
+                }
+                Ok((v, Vec::new()))
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Actions a module offers (such as flushing a cache), with the inputs each takes and whether it asks for confirmation.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn list_module_actions(
+        &self,
+        Parameters(a): Parameters<ModuleArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.simple(
+            "list_module_actions",
+            method::MODULES_ACTIONS,
+            json!({ "module": a.module }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Run one of a module's actions and return its output. Actions that ask for confirmation (they delete or overwrite something) need full access.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn run_module_action(
+        &self,
+        Parameters(a): Parameters<RunActionArg>,
+    ) -> Result<CallToolResult, McpError> {
+        let full = self.opts.level >= Level::Full;
+        // The action's definition: whether it asks first, and which inputs
+        // are secret (kept out of the audit log).
+        let info = match self.connect().await {
+            Ok(mut c) => c
+                .call(method::MODULES_ACTIONS, json!({ "module": a.module }))
+                .await
+                .ok()
+                .and_then(|v| {
+                    v["actions"]
+                        .as_array()?
+                        .iter()
+                        .find(|x| x["id"] == a.action.as_str())
+                        .cloned()
+                }),
+            Err(_) => None,
+        };
+        let asks = info.as_ref().is_some_and(|i| !i["confirm"].is_null());
+        if asks && !full {
+            return Err(McpError::invalid_params(
+                format!(
+                    "action `{}` asks for confirmation ({}); it needs full access, so ask the \
+                     user to run it in the app or with `jve action`",
+                    a.action,
+                    info.as_ref()
+                        .and_then(|i| i["confirm"].as_str())
+                        .unwrap_or_default()
+                ),
+                None,
+            ));
+        }
+        let mut hide = secret_inputs(info.as_ref(), &a.inputs);
+        // Below full access, secret settings stay hidden even when an
+        // action prints them.
+        if !full
+            && let Ok(mut c) = self.connect().await
+            && let Ok(v) = c
+                .call(method::MODULES_SETTINGS, json!({ "module": a.module }))
+                .await
+        {
+            hide.extend(secret_setting_values(&v));
+        }
+        let params = json!({
+            "module": a.module,
+            "action": a.action,
+            "inputs": a.inputs,
+            "confirmed": asks && full,
+        });
+        let args = params.clone();
+        self.run_hiding("run_module_action", args, hide, move |mut c| async move {
+            Ok((
+                c.call(method::MODULES_RUN_ACTION, params).await?,
+                Vec::new(),
+            ))
         })
         .await
     }
@@ -1500,5 +1664,23 @@ mod tests {
             json!([{"name": "zed", "password": "[redacted]"}]),
         )]);
         assert!(restore_masked_secrets(&mut unknown, &current).is_err());
+    }
+
+    #[test]
+    fn secret_values_and_inputs_are_found() {
+        let settings = json!({"settings": [
+            {"key": "token", "kind": "secret", "value": "tok"},
+            {"key": "name", "kind": "string", "value": "bob"},
+            {"key": "users", "kind": "list", "value": [{"name": "a", "pw": "p1"}, {"name": "b", "pw": ""}],
+             "fields": [{"key": "name", "kind": "string"}, {"key": "pw", "kind": "secret"}]}
+        ]});
+        assert_eq!(secret_setting_values(&settings), ["tok", "p1"]);
+        let info = json!({"inputs": [{"key": "pass", "kind": "secret"}, {"key": "user", "kind": "string"}]});
+        let given = std::collections::BTreeMap::from([
+            ("pass".to_owned(), json!("s3")),
+            ("user".to_owned(), json!("ann")),
+        ]);
+        assert_eq!(secret_inputs(Some(&info), &given), ["s3"]);
+        assert!(secret_inputs(None, &given).is_empty());
     }
 }

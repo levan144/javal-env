@@ -323,6 +323,31 @@ impl SettingDef {
     }
 }
 
+/// Check input definitions (an action's): the same rules as settings, but
+/// a `required` text input may default to empty (the user must fill it).
+pub fn check_input_defs<'a>(
+    defs: impl IntoIterator<Item = (&'a String, &'a SettingDef)>,
+) -> Result<(), String> {
+    for (key, def) in defs {
+        if !is_valid_setting_key(key) {
+            return Err(format!("invalid input name `{key}`"));
+        }
+        if def.kind == SettingKind::List {
+            return Err(format!("input `{key}` cannot be a list"));
+        }
+        def.check_def(key)
+            .map_err(|e| e.replace("setting", "input"))?;
+        let loose = SettingDef {
+            required: false,
+            ..def.clone()
+        };
+        loose
+            .check(&def.default)
+            .map_err(|e| format!("input `{key}` default: {e}"))?;
+    }
+    Ok(())
+}
+
 /// Setting keys: lowercase letters, digits and `_`, starting with a letter.
 pub fn is_valid_setting_key(k: &str) -> bool {
     k.len() <= 32
@@ -544,6 +569,27 @@ pub fn check_plugin_rules(m: &Manifest) -> Result<(), String> {
             }
         }
     }
+    for a in &m.actions {
+        // Input values reach the arguments, so their defaults and choices count too
+        // (the daemon checks the filled arguments again before running).
+        let offered = a
+            .inputs
+            .values()
+            .flat_map(|d| std::iter::once(d.default.to_string()).chain(d.choices.iter().cloned()));
+        if let Some(arg) = a
+            .args
+            .iter()
+            .cloned()
+            .chain(offered)
+            .find(|x| binds_everywhere(x))
+        {
+            return Err(format!(
+                "action `{}`: `{arg}` would listen on every network interface; services must \
+                 use 127.0.0.1",
+                a.id
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -756,6 +802,7 @@ pub fn permissions(m: &Manifest) -> crate::rpc::PluginPermissions {
         services: m.services.iter().map(|s| s.name.clone()).collect(),
         keeps_running: m.services.iter().any(|s| s.outlive),
         setup_steps: m.services.iter().map(|s| s.init.len()).sum(),
+        actions: m.actions.iter().map(|a| a.id.clone()).collect(),
     }
 }
 
@@ -1124,9 +1171,20 @@ choices = ["read", "write"]
                 "ports = [\"{settings.smtp_port}\", 8025]",
                 "ports = [\"{settings.smtp_port}\", 8025]\nport_ranges = [[80, 90]]",
             ),
+            format!(
+                "{MAILPIT}\n[[actions]]\nid = \"serve\"\nlabel = \"Serve\"\nbinary = \"mailpit\"\n\
+                 args = [\"--listen\", \"{{input.addr}}\"]\n\n[actions.inputs.addr]\n\
+                 type = \"string\"\ndefault = \"0.0.0.0:9\"\n"
+            ),
         ] {
             assert!(plugin(&bad).is_err(), "{bad}");
         }
+        let serve = format!(
+            "{MAILPIT}\n[[actions]]\nid = \"serve\"\nlabel = \"Serve\"\nbinary = \"mailpit\"\n\
+             args = [\"--listen\", \"{{input.addr}}\"]\n\n[actions.inputs.addr]\n\
+             type = \"string\"\ndefault = \"127.0.0.1:9\"\n"
+        );
+        assert!(plugin(&serve).is_ok(), "{:?}", plugin(&serve).err());
         // Env values are not arguments: a lone `*` is fine there.
         let star = MAILPIT.replace(
             "[[services.files]]",

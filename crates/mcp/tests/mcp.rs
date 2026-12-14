@@ -153,7 +153,8 @@ async fn levels_decide_which_tools_exist() {
     assert!(full.contains(&"set_database_password".to_string()));
     assert!(full.contains(&"uninstall_hosts_helper".to_string()));
     assert!(full.contains(&"install_plugin".to_string()));
-    assert_eq!(full.len(), 37, "{full:?}");
+    assert!(full.contains(&"run_module_action".to_string()));
+    assert_eq!(full.len(), 39, "{full:?}");
 
     // A hidden tool cannot be called by name either.
     let c = client(&s, Level::Read).await;
@@ -292,4 +293,98 @@ fn levels_parse() {
     assert_eq!(Level::default(), Level::Change);
     assert_eq!(javal_env_mcp::needs("status"), Level::Read);
     assert_eq!(javal_env_mcp::needs("remove_version"), Level::Full);
+}
+
+/// A tool call that must fail; its message.
+async fn failure(c: &RunningService<RoleClient, ()>, tool: &str, args: Value) -> String {
+    let mut p = CallToolRequestParams::new(tool.to_string());
+    if let Value::Object(o) = args {
+        p = p.with_arguments(o);
+    }
+    match c.call_tool(p).await {
+        Ok(r) if r.is_error == Some(true) => text(&r),
+        Ok(r) => panic!("{tool} succeeded: {}", text(&r)),
+        Err(e) => e.to_string(),
+    }
+}
+
+#[tokio::test]
+async fn actions_respect_levels_and_hide_secret_inputs() {
+    const TOKEN: &str = "Zr7wQe2Lm9Xk4Tb8Vn3Hs6Jd";
+    let s = daemon().await;
+    let src = s.dir.path().join("plugin-src");
+    std::fs::create_dir_all(&src).expect("plugin folder");
+    std::fs::write(
+        src.join("plugin.toml"),
+        r#"api = 1
+id = "dev.example.acts"
+name = "Acts"
+version = "0.1.0"
+tool = "acts"
+category = "other"
+binaries = ["acts"]
+
+[description]
+en = "Has actions."
+
+[[actions]]
+id = "wipe"
+binary = "acts"
+args = ["--wipe"]
+confirm = { en = "Wipe everything?" }
+
+[[actions]]
+id = "login"
+binary = "acts"
+args = ["--token", "{input.token}"]
+
+[actions.inputs.token]
+type = "secret"
+default = ""
+required = true
+"#,
+    )
+    .expect("manifest");
+
+    let full = client(&s, Level::Full).await;
+    let installed = call(
+        &full,
+        "install_plugin_folder",
+        json!({"path": src.to_string_lossy()}),
+    )
+    .await;
+    assert_ne!(installed.is_error, Some(true), "{}", text(&installed));
+
+    // Below full, an action that asks for confirmation is refused.
+    let change = client(&s, Level::Change).await;
+    let msg = failure(
+        &change,
+        "run_module_action",
+        json!({"module": "dev.example.acts", "action": "wipe"}),
+    )
+    .await;
+    assert!(msg.contains("full access"), "{msg}");
+
+    // At full the confirmation is given; it then fails for another reason
+    // (nothing installed to run).
+    let msg = failure(
+        &full,
+        "run_module_action",
+        json!({"module": "dev.example.acts", "action": "wipe"}),
+    )
+    .await;
+    assert!(!msg.contains("confirmation"), "{msg}");
+    assert!(!msg.contains("full access"), "{msg}");
+
+    // A secret input never reaches the audit log or the answer.
+    let msg = failure(
+        &change,
+        "run_module_action",
+        json!({"module": "dev.example.acts", "action": "login", "inputs": {"token": TOKEN}}),
+    )
+    .await;
+    assert!(!msg.contains(TOKEN), "{msg}");
+    let audit = std::fs::read_to_string(audit_path(&s)).expect("audit");
+    assert!(audit.contains("run_module_action"), "{audit}");
+    assert!(!audit.contains(TOKEN), "{audit}");
 }

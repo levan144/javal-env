@@ -19,6 +19,10 @@ export function permissionLines(p: PluginPermissions): string[] {
     out.push(`Runs ${p.setup_steps} setup step${p.setup_steps > 1 ? "s" : ""} before its first start`);
   }
   if (p.keeps_running) out.push("Keeps running after Javal Env exits");
+  const actions = p.actions ?? [];
+  if (actions.length > 0) {
+    out.push(`Offers action${actions.length > 1 ? "s" : ""} you run yourself: ${actions.join(", ")}`);
+  }
   if (out.length === 0) out.push("No services, commands or ports");
   return out;
 }

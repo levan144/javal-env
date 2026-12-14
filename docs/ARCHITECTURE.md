@@ -217,6 +217,32 @@ Plugin fields on top of the module format:
   checked free before start, listed in the install permissions, and follow the plugin
   port rules. Start does not wait for them to accept connections (the program opens them
   on demand, like FTP passive ports).
+- `[[actions]]` (any module, at most 32): commands the user runs on demand, such as
+  flushing a cache. `id` (letters, digits, `-`, `_`), `label`, `description`, `binary`
+  and `launcher` (from the module's tool, like a service), `args`, `[actions.inputs.<key>]`
+  (typed like settings, except `list`, kept in the listed order; `required` text may
+  default to empty), `confirm` (a question; the daemon refuses to run without
+  `confirmed`), `service` (default: the module's first service), `requires_running`,
+  `timeout_secs` (default 60, at most 600). Arguments may use `{version}`, `{state}`,
+  `{logs}`, `{settings.<key>}` (filled at load) and `{input.<key>}` (filled once at run
+  time, never expanded again; no shell; for script launchers input values are refused if
+  they hold characters a `.cmd` cannot take safely). Plugin actions may not listen on
+  every interface: argument, input defaults and choices are checked at install, the
+  filled arguments again before each run. An action runs in the service's state folder
+  with its `[services.env]` and the version the service runs or would run (a database's
+  data folder can pin a major); an action of a module without services runs in
+  `<data>/modules/<module id>` (deleted when the plugin is removed with its data) with
+  the newest installed version. It runs as a process tree that is killed on timeout;
+  output is read for at most 2 s after the program exits, so a background child holding
+  the pipes cannot hang it. Output (stdout then stderr) is kept to the last 64 KiB; a
+  non-zero exit is a result (`ok: false`), not an RPC error.
+  RPC: `modules.actions`, `modules.run_action {module, action, inputs, confirmed}`. CLI:
+  `jve action <module>` lists, `jve action <module> <id> key=value [--yes]` runs. MCP:
+  `list_module_actions` (read), `run_module_action` (change; actions with `confirm` need
+  `full`; secret inputs, and below `full` secret setting values, are masked in the output
+  and the audit log). The app shows an Actions panel with
+  an input form, an inline confirmation and the output. Install permissions list action
+  ids, so a registry entry must declare them too.
 
 Rules only plugins follow (built-in manifests are reviewed with the code): ids under
 `ge.javal.env.` are reserved; no built-in `config`; ports 1024 and up; no argument that
@@ -295,7 +321,8 @@ CLI: `jve plugin list|search|install|update|remove|lint|pack|settings|set` and
 App: a Plugins page with three tabs. Browse lists `plugins.available` with search and
 category filter, and shows a plugin's permissions for review before Install (updates show
 as a button). Installed lists `plugins.list` with update, remove (with or without data)
-and a settings form built from `modules.settings` (port, int, bool, string, choice;
+and a settings form built from `modules.settings` (port, int, bool, string, secret,
+choice, and lists as an editable table;
 checked in the page, again by the daemon; only changed values are sent). Sources lists and
 adds or removes user sources (https URL plus a 64-hex key). "Install from folder" runs
 `plugins.inspect_local` and asks before `plugins.install_local`, passing what was reviewed
