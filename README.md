@@ -6,8 +6,8 @@ project, manage local sites with HTTPS, and let AI agents work with your stack o
 
 Website: [env.javal.ge](https://env.javal.ge)
 
-> **Status: early development (Phase 0).** The daemon, CLI and version shims exist;
-> services, sites, the desktop app and MCP are next. Not ready for daily use yet.
+> **Status: early development.** Services, sites with HTTPS, the desktop app and MCP are
+> built (v0.1); plugins (v0.2) are being finished. Not released yet.
 
 ## Goals
 
@@ -20,6 +20,9 @@ Website: [env.javal.ge](https://env.javal.ge)
 - **Secure by default:** services bind to `127.0.0.1`, the local API is reachable only by
   your user, downloads are checksum- and signature-verified.
 - **AI-ready:** a built-in MCP server with per-tool permissions and an audit log.
+- **Plugins without code:** add services such as Mailpit, a Redis-compatible cache or
+  Elasticsearch from signed registries; write your own with
+  [docs/PLUGINS.md](docs/PLUGINS.md).
 
 ## Install
 

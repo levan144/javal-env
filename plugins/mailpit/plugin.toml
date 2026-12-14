@@ -1,0 +1,47 @@
+api = 1
+id = "ge.javal.env.mailpit"
+name = "Mailpit"
+version = "0.1.0"
+tool = "mailpit"
+category = "mail"
+author = "Javal Env"
+license = "Apache-2.0"
+homepage = "https://mailpit.axllent.org/"
+binaries = ["mailpit"]
+
+[description]
+en = "Catches every email your apps send and shows it in a web inbox, so nothing reaches real people."
+
+[settings.smtp_port]
+type = "port"
+label = "SMTP port"
+description = "Point your app's mail settings here (host 127.0.0.1, no TLS)."
+default = 1025
+
+[settings.http_port]
+type = "port"
+label = "Web inbox port"
+description = "Open http://127.0.0.1:<port> to read caught mail."
+default = 8025
+
+[settings.max_messages]
+type = "int"
+label = "Messages to keep"
+description = "Older messages are deleted past this number; 0 keeps all."
+default = 500
+min = 0
+max = 100000
+
+[[services]]
+name = "mailpit"
+binary = "mailpit"
+args = [
+    "--smtp", "127.0.0.1:{settings.smtp_port}",
+    "--listen", "127.0.0.1:{settings.http_port}",
+    "--database", "{state}/mailpit.db",
+    "--max", "{settings.max_messages}",
+    "--smtp-auth-accept-any",
+    "--smtp-auth-allow-insecure",
+    "--disable-version-check",
+]
+ports = ["{settings.smtp_port}", "{settings.http_port}"]
