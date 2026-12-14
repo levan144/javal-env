@@ -1,0 +1,57 @@
+api = 1
+id = "ge.javal.env.garnet"
+name = "Garnet (Redis-compatible)"
+version = "0.1.0"
+tool = "garnet"
+category = "cache"
+author = "Javal Env"
+license = "Apache-2.0"
+homepage = "https://microsoft.github.io/garnet/"
+binaries = ["GarnetServer"]
+
+[description]
+en = "Microsoft's Redis-compatible cache. Speaks the Redis protocol, so Redis clients and PHP extensions (phpredis, Predis) work unchanged."
+
+[settings.port]
+type = "port"
+label = "Port"
+default = 6379
+
+[settings.memory]
+type = "choice"
+label = "Memory"
+description = "Main log memory; data past it is dropped unless persistence keeps it."
+default = "512m"
+choices = ["256m", "512m", "1g", "2g", "4g"]
+
+[settings.persist]
+type = "bool"
+label = "Keep data across restarts"
+description = "Write an append-only log and recover from it on start."
+default = true
+
+[settings.auth]
+type = "choice"
+label = "Authentication"
+description = "Password asks clients for the password below (AUTH)."
+default = "NoAuth"
+choices = ["NoAuth", "Password"]
+
+[settings.password]
+type = "secret"
+label = "Password"
+default = ""
+
+[[services]]
+name = "garnet"
+binary = "GarnetServer"
+args = [
+    "--config-import-path", "{state}/garnet.conf",
+    "--checkpointdir", "{state}/checkpoints",
+    "--logdir", "{state}/data",
+]
+ports = ["{settings.port}"]
+
+[[services.files]]
+template = "templates/garnet.conf"
+dest = "{state}/garnet.conf"

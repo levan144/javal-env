@@ -562,6 +562,9 @@ pub struct ActionInfo {
     pub service: Option<String>,
     /// It only runs while that service runs.
     pub requires_running: bool,
+    /// It only runs while that service is stopped.
+    #[serde(default)]
+    pub requires_stopped: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

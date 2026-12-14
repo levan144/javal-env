@@ -1,0 +1,196 @@
+# Writing Javal Env plugins
+
+A plugin adds a service or tool to Javal Env without code: a `plugin.toml` manifest plus
+optional config templates. Javal Env downloads the program, writes its config, starts and
+stops it, shows its settings and actions in the app, and offers them to the CLI and MCP.
+
+The official plugins in [`plugins/`](../plugins) are working examples:
+
+| Plugin | Shows |
+| --- | --- |
+| [`mailpit`](../plugins/mailpit/plugin.toml) | One service, ports from settings, everything in arguments |
+| [`garnet`](../plugins/garnet/plugin.toml) | A config file rendered from a template, `bool`/`choice`/`secret` settings |
+| [`elasticsearch`](../plugins/elasticsearch/plugin.toml) | A `.bat` launcher, environment variables, actions with inputs and a confirmation |
+
+## Quick start
+
+```sh
+mkdir my-plugin && cd my-plugin    # write plugin.toml (below)
+jve plugin lint                    # check it, as the registry would
+jve plugin install --dev .         # install it unsigned, for testing
+jve plugin settings dev.example.mything
+jve start mything
+```
+
+Change the folder and run `jve plugin install --dev .` again to update it.
+
+## Folder layout
+
+```
+my-plugin/
+  plugin.toml        required
+  README.md          shown to users; say what it does and what it listens on
+  LICENSE            optional
+  icon.svg           optional
+  templates/         optional config templates (text, UTF-8)
+```
+
+Nothing else is allowed in a package, and no symbolic links. Programs are never inside the
+plugin: they come from the registry (see [Programs](#programs)).
+
+## `plugin.toml`
+
+```toml
+api = 1                          # plugin format; this build reads 1
+id = "dev.example.mything"       # reverse domain; ge.javal.env.* is reserved
+name = "My Thing"
+version = "0.1.0"                # the plugin's own version, semver
+tool = "mything"                 # registry tool whose versions it runs
+category = "cache"               # language, web-server, database, web-app, tool,
+                                 # cache, mail, storage, search, queue, other
+author = "You"
+license = "MIT"
+homepage = "https://example.com"
+binaries = ["mything"]           # commands added to the PATH shims (may be empty)
+platforms = []                   # empty = all; or ["windows", "linux-x86_64"]
+
+[description]
+en = "One sentence on what it does."
+```
+
+Text shown to people (`description`, `label`, `confirm`, ...) is a string, or a table of
+translations keyed by language (`en`, `ka`, ...).
+
+### Settings
+
+Each `[settings.<key>]` becomes a field in the app, a `jve plugin set` key and an MCP
+argument. Values are checked by the daemon before anything is written.
+
+| `type` | Value | Extra keys |
+| --- | --- | --- |
+| `port` | 1024-65535 | |
+| `int` | integer | `min`, `max` |
+| `bool` | `true`/`false` | |
+| `string` | text | `required` |
+| `choice` | one of `choices` | `choices` (required) |
+| `secret` | text, masked in MCP below full access and in logs | `required` |
+| `list` | rows of `fields` (each a setting definition) | `fields`, `unique`, `max_items` (≤ 100) |
+
+All take `label`, `description` and a `default`.
+
+### Services
+
+```toml
+[[services]]
+name = "mything"
+binary = "mything"               # from the installed version folder or its bin/
+launcher = "exe"                 # or "script": mything.cmd/.bat (Windows), .sh elsewhere
+args = ["--port", "{settings.port}", "--data", "{state}/data"]
+ports = ["{settings.port}", 8080]    # waited on at start; must be free
+port_ranges = [[50000, 50010]]       # e.g. FTP passive ports (not waited on)
+stop_args = ["shutdown"]             # optional clean stop; else the tree is ended
+stop_timeout_secs = 30
+outlive = false                      # true only for databases kept across exits
+
+[services.env]
+MYTHING_OPTS = "-Xmx{settings.heap_mb}m"
+
+[[services.files]]
+template = "templates/mything.conf"
+dest = "{state}/mything.conf"        # rendered before every start
+
+[[services.init]]                    # one-time setup, skipped once `creates` exists
+binary = "mything"
+args = ["init", "{state}/data"]
+creates = "{state}/data"
+```
+
+Placeholders in arguments, environment values and destinations:
+
+| Placeholder | Meaning |
+| --- | --- |
+| `{version}` | the version folder being run |
+| `{state}` | the service's own data folder; rendered files and setup outputs must be here |
+| `{logs}` | the Javal Env logs folder |
+| `{settings.<key>}` | a setting's current value |
+
+### Templates
+
+Templates are plain text with:
+
+- `{settings.key}`: the value as is.
+- `{settings.key|json}`: the value as a JSON literal (quoted and escaped). Use it in JSON,
+  YAML or any format where a password could break quoting.
+- `{#each settings.list}...{/each}` with `{item.field}` / `{item.field|json}` inside: one
+  copy per row, for things like FTP users.
+- `{state}`, `{version}` and `{logs}`: the same paths as in arguments, filled after the
+  settings.
+
+Any other text in braces is left alone, so `{` in your config format is fine.
+
+### Actions
+
+Actions are buttons (and `jve action`, and the `run_module_action` MCP tool) that run one
+of the tool's programs on demand.
+
+```toml
+[[actions]]
+id = "flush"
+label = "Flush all keys"
+binary = "mything-cli"
+args = ["-p", "{settings.port}", "flush", "{input.db}"]
+confirm = "Delete every key?"        # the user must confirm; MCP needs full access
+requires_running = true              # or requires_stopped, for actions that change
+                                     # files the running program holds open
+timeout_secs = 60                    # at most 600
+
+[actions.inputs.db]
+type = "int"                         # same kinds as settings, except list
+default = 0
+```
+
+`{input.<key>}` is filled once per run and never expanded again; there is no shell. Output
+(last 64 KiB) and the exit code are shown to the user.
+
+## Rules the lint enforces
+
+- Listen on `127.0.0.1` only. Arguments, environment values, rendered templates and action
+  inputs that would bind every interface (`0.0.0.0`, `[::]`, `*:`) are refused.
+- Rendered files (`dest`) and setup outputs (`creates`) must be inside `{state}`. Point the
+  program's data at `{state}` and its logs at `{logs}`.
+- Ports below 1024 are refused; only numbers and `{settings.*}` port values are allowed.
+- Script launchers: arguments and input values may not contain `% ! " ^ & | < > ( )`.
+- Environment names that change how programs load (`PATH`, `LD_PRELOAD`, ...) are refused.
+- `ge.javal.env.*` ids are only accepted from the official registry.
+- At most 32 actions; templates and settings must refer to settings that exist.
+
+Before install, users see what the plugin will do: ports, added commands, setup steps,
+actions, and whether it keeps running after exit. A registry entry must declare the same.
+
+## Programs
+
+A plugin names a `tool`; its versions come from the registry that offers the plugin, in the
+index's `tools` section (Ed25519-signed, SHA-256 per archive). A third-party source may only
+supply tools for its own plugins. Archives are zips of the program's folder; `binary` is
+looked up in the folder and its `bin/`.
+
+## Publishing
+
+1. `jve plugin lint` and test with `jve plugin install --dev .`.
+2. `jve plugin pack . --url plugins/<id>/<file>.zip` writes the zip and prints its index
+   entry.
+3. Once: `jve registry keygen --out <secret key file>` creates your signing key and prints
+   the public key users will trust. Keep the file private.
+4. Add the entry (and any tool versions) to your registry's `index.json`, raise `serial`,
+   then `jve registry sign index.json --key <secret key file>`.
+5. Host `index.json`, `index.json.sig` and the zips over HTTPS. Users add the source with
+   `jve plugin source add <url> --key <public key>`.
+
+Official plugins live in this repository under `plugins/` and are checked by
+`cargo test -p javal-env-core --test official_plugins`.
+
+## Not possible yet
+
+Plugins cannot run their own code. Anything that needs logic beyond templates and
+commands (for example managing FTP users in a custom format) waits for sandboxed WASM
+plugins in v0.3, or becomes a built-in module.

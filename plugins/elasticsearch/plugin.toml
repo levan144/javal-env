@@ -1,0 +1,112 @@
+api = 1
+id = "ge.javal.env.elasticsearch"
+name = "Elasticsearch"
+version = "0.1.0"
+tool = "elasticsearch"
+category = "search"
+author = "Javal Env"
+license = "Apache-2.0"
+homepage = "https://www.elastic.co/elasticsearch"
+binaries = []
+
+[description]
+en = "Search and analytics engine, single node for local development (security off, bound to 127.0.0.1)."
+
+[settings.http_port]
+type = "port"
+label = "HTTP port"
+default = 9200
+
+[settings.transport_port]
+type = "port"
+label = "Transport port"
+description = "Node-to-node port; nothing else needs it on a single node."
+default = 9300
+
+[settings.heap_mb]
+type = "int"
+label = "Java heap (MB)"
+description = "Used for both the minimum and maximum heap."
+default = 1024
+min = 256
+max = 16384
+
+[[services]]
+name = "elasticsearch"
+binary = "elasticsearch"
+launcher = "script"
+args = [
+    "-Ehttp.host=127.0.0.1",
+    "-Ehttp.port={settings.http_port}",
+    "-Etransport.host=127.0.0.1",
+    "-Etransport.port={settings.transport_port}",
+    "-Ediscovery.type=single-node",
+    "-Expack.security.enabled=false",
+    "-Expack.ml.enabled=false",
+    "-Ecluster.routing.allocation.disk.threshold_enabled=false",
+    "-Epath.data={state}/data",
+    "-Epath.logs={logs}/elasticsearch",
+]
+ports = ["{settings.http_port}", "{settings.transport_port}"]
+stop_timeout_secs = 30
+
+[services.env]
+ES_JAVA_OPTS = "-Xms{settings.heap_mb}m -Xmx{settings.heap_mb}m"
+
+[[actions]]
+id = "install-plugin"
+label = "Install an analysis plugin"
+description = "Adds one of Elastic's official plugins to the Elasticsearch version the service runs. Plugins belong to one version: install them again after an update."
+binary = "elasticsearch-plugin"
+launcher = "script"
+args = ["install", "--batch", "{input.plugin}"]
+requires_stopped = true
+timeout_secs = 300
+
+[actions.inputs.plugin]
+type = "choice"
+label = "Plugin"
+default = "analysis-icu"
+choices = [
+    "analysis-icu",
+    "analysis-kuromoji",
+    "analysis-nori",
+    "analysis-phonetic",
+    "analysis-smartcn",
+    "analysis-stempel",
+    "analysis-ukrainian",
+    "mapper-murmur3",
+    "mapper-size",
+]
+
+[[actions]]
+id = "remove-plugin"
+label = "Remove a plugin"
+binary = "elasticsearch-plugin"
+launcher = "script"
+args = ["remove", "{input.plugin}"]
+confirm = "Remove this plugin? Indices that use it stop working."
+requires_stopped = true
+
+[actions.inputs.plugin]
+type = "choice"
+label = "Plugin"
+default = "analysis-icu"
+choices = [
+    "analysis-icu",
+    "analysis-kuromoji",
+    "analysis-nori",
+    "analysis-phonetic",
+    "analysis-smartcn",
+    "analysis-stempel",
+    "analysis-ukrainian",
+    "mapper-murmur3",
+    "mapper-size",
+]
+
+[[actions]]
+id = "list-plugins"
+label = "List plugins"
+binary = "elasticsearch-plugin"
+launcher = "script"
+args = ["list"]

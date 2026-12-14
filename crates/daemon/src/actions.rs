@@ -59,6 +59,7 @@ fn info_of(m: &Manifest, a: &ActionDef) -> ActionInfo {
         confirm: text(&a.confirm),
         service: a.service_of(m).map(|s| s.name.clone()),
         requires_running: a.requires_running,
+        requires_stopped: a.requires_stopped,
     }
 }
 
@@ -287,6 +288,13 @@ pub async fn run(paths: &Paths, sup: &Supervisor, p: RunActionParams) -> Result<
     if a.requires_running && running.is_none() {
         return Err(InstallError::Invalid(format!(
             "action `{}` needs {} running; start it first",
+            a.id,
+            a.service_of(&m).map_or("its service", |s| s.name.as_str())
+        )));
+    }
+    if a.requires_stopped && running.is_some() {
+        return Err(InstallError::Invalid(format!(
+            "action `{}` needs {} stopped; stop it first",
             a.id,
             a.service_of(&m).map_or("its service", |s| s.name.as_str())
         )));

@@ -152,6 +152,13 @@ the module format, plus config templates. No plugin code runs inside Javal Env; 
 daemon reads the manifest, renders the templates and runs the program from the plugin's
 tool exactly as it does for built-in modules (code plugins are Phase 6, as WASM).
 
+The author guide is [PLUGINS.md](PLUGINS.md). Official plugins live in `plugins/<name>/`
+(id `ge.javal.env.<name>`) and are linted as the official registry would by
+`crates/core/tests/official_plugins.rs`: Mailpit (mail catcher), Garnet (Redis-compatible
+cache; Redis has no official Windows build) and Elasticsearch (single node, security off,
+`.bat` launcher, plugin install/list/remove actions). MinIO was dropped: upstream no
+longer publishes community binaries.
+
 Package layout: `plugin.toml`, optional `README.md`, `LICENSE`, `icon.svg`, and
 `templates/...`. Nothing else (hidden entries such as `.git` or `.DS_Store` are skipped),
 no links, at most 200 files, 1 MiB per file and 4 MiB in all, names of letters, digits,
@@ -222,7 +229,7 @@ Plugin fields on top of the module format:
   and `launcher` (from the module's tool, like a service), `args`, `[actions.inputs.<key>]`
   (typed like settings, except `list`, kept in the listed order; `required` text may
   default to empty), `confirm` (a question; the daemon refuses to run without
-  `confirmed`), `service` (default: the module's first service), `requires_running`,
+  `confirmed`), `service` (default: the module's first service), `requires_running` or `requires_stopped`,
   `timeout_secs` (default 60, at most 600). Arguments may use `{version}`, `{state}`,
   `{logs}`, `{settings.<key>}` (filled at load) and `{input.<key>}` (filled once at run
   time, never expanded again; no shell; for script launchers input values are refused if
@@ -797,7 +804,7 @@ origin check (and an audit log).
 | 2 | Sites: vhosts, PHP FastCGI pools, MariaDB, local CA + HTTPS, hosts via helper, more servers | |
 | 3 | Desktop app: dashboard with per-service CPU/RAM, tray, logs, marketplace page | |
 | 4 | MCP server with risk levels, redaction and audit log | v0.1 |
-| 5 | Third-party manifest plugins (5a format + local install, 5b signed sources, 5c app + MCP, 5d first plugins) | v0.2 |
+| 5 | Third-party manifest plugins (5a format + local install, 5b signed sources, 5c app + MCP, 5d launchers, list settings, actions and first official plugins) | v0.2 |
 | 6 | WASM plugins, front proxy, on-demand services | v0.3 |
 
 ## Key decisions

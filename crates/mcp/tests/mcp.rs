@@ -26,10 +26,14 @@ fn test_endpoint(dir: &Path) -> Endpoint {
     }
     #[cfg(windows)]
     {
+        // Tests run in parallel and the clock can read the same for two of
+        // them, so a counter keeps every pipe name in this process unique.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let _ = dir;
         Endpoint::new(format!(
-            r"\\.\pipe\javal-env-mcp-test-{}-{}",
+            r"\\.\pipe\javal-env-mcp-test-{}-{}-{}",
             std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())

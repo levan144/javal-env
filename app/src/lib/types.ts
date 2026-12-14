@@ -246,6 +246,7 @@ export interface ActionInfo {
   confirm: string | null;
   service: string | null;
   requires_running: boolean;
+  requires_stopped?: boolean;
 }
 
 export interface ModuleActions {

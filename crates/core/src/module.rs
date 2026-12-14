@@ -247,6 +247,10 @@ pub struct ActionDef {
     /// it, such as `redis-cli`).
     #[serde(default)]
     pub requires_running: bool,
+    /// Refuse to run while that service runs (it changes files the running
+    /// program holds open, such as Elasticsearch plugins).
+    #[serde(default)]
+    pub requires_stopped: bool,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
 }
@@ -508,10 +512,15 @@ fn check_actions(m: &Manifest) -> Result<(), String> {
             return Err(format!("action `{id}`: {} has no service `{name}`", m.name));
         }
         let uses_state = a.args.iter().any(|x| x.contains("{state}"));
-        if (a.requires_running || uses_state) && a.service_of(m).is_none() {
+        if a.requires_running && a.requires_stopped {
             return Err(format!(
-                "action `{id}` needs a service (for `requires_running` or `{{state}}`), \
-                 and {} has none",
+                "action `{id}` cannot have both `requires_running` and `requires_stopped`"
+            ));
+        }
+        if (a.requires_running || a.requires_stopped || uses_state) && a.service_of(m).is_none() {
+            return Err(format!(
+                "action `{id}` needs a service (for `requires_running`, `requires_stopped` or \
+                 `{{state}}`), and {} has none",
                 m.name
             ));
         }
@@ -1256,6 +1265,10 @@ args = ["--dir", "{state}", "info"]
                 "requires_running = true\nservice = \"other\"",
             ),
             text.replace("requires_running = true", "timeout_secs = 0"),
+            text.replace(
+                "requires_running = true",
+                "requires_running = true\nrequires_stopped = true",
+            ),
             text.replace(
                 "[[actions]]\nid = \"info\"",
                 "[[actions]]\nid = \"info\"\nlauncher = \"script\"",

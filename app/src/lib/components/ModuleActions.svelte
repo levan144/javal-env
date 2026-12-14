@@ -86,6 +86,7 @@
             <p class="text-sm font-medium">{a.label}</p>
             {#if a.description}<p class="text-xs text-muted">{a.description}</p>{/if}
             {#if a.requires_running}<p class="text-xs text-muted">Needs {a.service ?? "its service"} running.</p>{/if}
+            {#if a.requires_stopped}<p class="text-xs text-muted">Needs {a.service ?? "its service"} stopped.</p>{/if}
           </div>
           {#each fields as { i, r } (i.key)}
             {@const id = `action-${module}-${a.id}-${i.key}`}
