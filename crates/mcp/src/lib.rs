@@ -1342,7 +1342,7 @@ impl JavalEnvMcp {
     }
 
     #[tool(
-        description = "Serve a folder as a local site at <name>.test (HTTP and HTTPS), optionally with PHP, or give a dev server on a local port a .test name (proxy). Returns its URLs. A site with the same name is replaced, path rules included (check list_sites first).",
+        description = "Serve a folder as a local site at <name>.test (HTTP and HTTPS), optionally with PHP, or give a dev server on a local port a .test name (proxy). Returns its URLs. A site with the same name is replaced; its path rules are kept (check list_sites first).",
         annotations(
             read_only_hint = false,
             destructive_hint = true,

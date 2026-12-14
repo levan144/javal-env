@@ -45,6 +45,7 @@ export interface SiteAddParams {
   /** Empty for an app site (`proxy`). */
   root: string;
   proxy?: number;
+  /** Left out, a replaced site keeps its path rules. */
   routes?: PathRoute[];
   domain?: string;
   php?: string;

@@ -688,7 +688,7 @@ impl Manifest {
             plugin::fill_settings(actions, &values).map_err(bad)?;
         }
         if let Some(web) = table.get_mut("web") {
-            plugin::fill_settings(web, &values).map_err(bad)?;
+            plugin::fill_web_settings(web, &values).map_err(bad)?;
         }
         let mut m: Manifest = toml::Value::Table(table)
             .try_into()
@@ -1257,6 +1257,17 @@ port = "{settings.ui}"
 "#;
         let m = Manifest::parse("mail.toml", text).expect("valid");
         assert_eq!(m.web[0].port, 8025);
+        // Only a page's `port` becomes a number; an env value named `port`
+        // stays text.
+        let env = Manifest::parse(
+            "mail.toml",
+            &text.replace(
+                "[[web]]\n",
+                "[services.env]\nport = \"{settings.ui}\"\n[[web]]\n",
+            ),
+        )
+        .expect("env port");
+        assert_eq!(env.services[0].env["port"], "8025");
         assert_eq!(m.web[0].domain_of(&m), "mail.test");
         assert_eq!(
             m.web[0].service_of(&m).map(|s| s.name.as_str()),

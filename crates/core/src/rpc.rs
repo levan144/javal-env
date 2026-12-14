@@ -893,9 +893,10 @@ pub struct SiteAddParams {
     /// front proxy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<u16>,
-    /// Path rules (`/socket` to port 6001); need the front proxy.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub routes: Vec<crate::site::PathRoute>,
+    /// Path rules (`/socket` to port 6001); need the front proxy. Left out,
+    /// a site that is replaced keeps its rules; `[]` removes them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routes: Option<Vec<crate::site::PathRoute>>,
     /// Defaults to `<name>.test`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,

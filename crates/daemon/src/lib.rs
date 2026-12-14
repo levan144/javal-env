@@ -618,17 +618,19 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
                 let id = p.id.clone();
                 match blocking(move || plugins::service_names(&paths, &id)).await {
                     Ok(services) => {
+                        let pages_before = web_pages(state).await;
+                        let had_pages = pages_before.iter().any(|pg| pg.module == p.id);
                         for s in &services {
                             state.supervisor.stop(s).await;
                         }
                         let paths = state.paths.clone();
                         let shim = state.shim_exe.clone();
-                        let pages_before = web_pages(state).await;
                         let r = blocking(move || {
                             plugins::remove(&paths, shim.as_deref(), &p.id, p.purge, &services)
                         })
                         .await;
-                        if web_pages(state).await != pages_before {
+                        // Its services stopped even if the removal failed.
+                        if had_pages || web_pages(state).await != pages_before {
                             web_pages_changed(state).await;
                         }
                         r.and_then(to_value)
@@ -1171,9 +1173,6 @@ async fn sites_after_tool_change(state: &State, tool: &str) {
     }
 }
 
-/// After module web pages came or went (a module switched, a plugin
-/// installed, removed or given new settings): new names for the proxy and
-/// the hosts file. Problems are logged; the change already happened.
 /// The module web pages now; empty when they cannot be read.
 async fn web_pages(state: &State) -> Vec<web::Page> {
     let paths = state.paths.clone();
@@ -1182,6 +1181,10 @@ async fn web_pages(state: &State) -> Vec<web::Page> {
         .unwrap_or_default()
 }
 
+/// After module web pages came or went (a module switched, a plugin
+/// installed, removed or given new settings): new names for the proxy and
+/// the hosts file. Problems are logged; the change already happened. Call
+/// with the change lock held.
 async fn web_pages_changed(state: &State) {
     for p in sync_proxy(state).await {
         warn!(problem = %p, "front proxy after a web page change");
@@ -1324,20 +1327,24 @@ async fn start_proxy(state: &State) -> Result<proxy::Listening, RpcError> {
     })
 }
 
-/// Make the front proxy match the site servers behind it: stopped when
-/// none runs, otherwise listening with current routes and certificates.
+/// Make the front proxy match what needs it (site servers behind it,
+/// running services with a web page, app sites, path rules): stopped when
+/// nothing does, otherwise listening with current routes and certificates.
 /// Returns problems (HTTPS off, a site file that does not load).
 async fn sync_proxy(state: &State) -> Vec<String> {
     let running = proxied_servers(state).await;
     let paths = state.paths.clone();
     let mut problems = Vec::new();
-    // App sites and module web pages need the proxy too, but only while the
+    // App sites, path rules (which work while their site's server is
+    // stopped) and module web pages need the proxy too, but only while the
     // setting is on; site servers already behind it keep it either way.
     let others = blocking(move || {
         if services::site_layout(&paths)? != site::Layout::Proxied {
             return Ok((false, Vec::new()));
         }
-        let apps = sites::load_sites(&paths)?.iter().any(|s| s.is_app());
+        let apps = sites::load_sites(&paths)?
+            .iter()
+            .any(|s| s.is_app() || !s.routes.is_empty());
         let pages: Vec<String> = web::pages(&paths)?
             .into_iter()
             .filter(|p| p.problem.is_none())
@@ -1451,8 +1458,11 @@ async fn set_settings(
                 problems.push(format!("{server} did not start again: {}", e.message));
             }
         }
-        // App sites and web pages follow the setting even with no server.
+        // App sites and web pages follow the setting even with no server;
+        // web page names come and go with it.
         problems.extend(sync_proxy(state).await);
+        let _guard = state.changes.lock().await;
+        hosts::sync(&state.paths, &state.helper()).await;
         // The setting is saved either way; report what did not follow it.
         let mut after = after;
         after.warnings = problems;

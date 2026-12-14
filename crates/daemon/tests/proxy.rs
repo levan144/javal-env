@@ -471,10 +471,10 @@ fn plan_includes_app_sites_rules_and_web_pages() {
         javal_env_core::rpc::SiteAddParams {
             name: "shop".into(),
             root: tmp.path().display().to_string(),
-            routes: vec![PathRoute {
+            routes: Some(vec![PathRoute {
                 path: "/socket".into(),
                 port: 6001,
-            }],
+            }]),
             ..Default::default()
         },
     )

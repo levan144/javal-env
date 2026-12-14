@@ -654,9 +654,10 @@ between the two layouts, and changing it restarts running web servers.
   certificates are stored under the key `_web-<domain>`, which no site name can take.
 - **Lifecycle.** The proxy listens only while something needs it: a site server running
   behind it (its running spec has its internal port), a running service with a web page,
-  or an app site (which exists while its dev server may come and go), so 80/443 stay
-  free otherwise. With the setting off, app sites, web page names and path rules are not
-  served, and `sites.list` says so on each affected site. Starting such a server binds 80 first: a taken port 80 fails the start
+  or a site with a proxy port or path rules (their targets are the user's own programs,
+  which come and go on their own), so 80/443 stay free otherwise. With the setting off,
+  app sites, web page names and path rules are not served: `sites.list` says so on each
+  affected site, and web pages get `problem` and leave the hosts file. Starting such a server binds 80 first: a taken port 80 fails the start
   with `-32005` (port in use); a taken 443 only turns HTTPS off with a warning, and the
   next start or site change tries 443 again. Starting a server whose layout differs from
   the other running server's (the setting was edited by hand) is refused with `-32005`,
@@ -677,7 +678,8 @@ between the two layouts, and changing it restarts running web servers.
   setting); the last three also sync the hosts file.
 - **API.** `proxy.status` (`ProxyStatus`: enabled, running, ports, routes with `kind`
   site/app/web and `paths`, warnings); `sites.add` takes `proxy` and `routes`;
-  `sites.set_routes` replaces one site's rules; `modules.list` reports each module's
+  `sites.set_routes` replaces one site's rules (`sites.add` without `routes` keeps a
+  replaced site's rules, so every client behaves the same); `modules.list` reports each module's
   `web` pages. CLI `jve proxy`, `jve site add <name> --proxy <port>`,
   `jve site route add|remove|list`; MCP `proxy_status` (read), `add_site` with `proxy`,
   `set_site_routes` (change); app Sites (app sites, path rules) and Modules (page links).

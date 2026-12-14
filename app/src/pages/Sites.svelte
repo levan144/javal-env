@@ -57,13 +57,11 @@
     e.preventDefault();
     saving = true;
     formError = null;
-    // Adding again replaces a site; keep its path rules.
-    const routes = app.sites.find((s) => s.name === form.name && !s.module)?.routes;
+    // Adding again replaces a site; the daemon keeps its path rules.
     const params: SiteAddParams =
       form.kind === "app"
         ? { name: form.name, root: "", proxy: port(form.port) ?? undefined }
         : { name: form.name, root: form.root, server: form.server };
-    if (routes?.length) params.routes = routes;
     if (form.kind === "folder" && form.php) params.php = form.php;
     if (form.domain.trim()) params.domain = form.domain.trim();
     try {

@@ -837,18 +837,6 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 std::path::absolute(&folder)?.display().to_string()
             };
             let mut c = client(&endpoint).await?;
-            // Adding again replaces the site; keep its path rules.
-            let routes = c
-                .call_as::<SitesResult>(method::SITES_LIST, serde_json::Value::Null)
-                .await
-                .ok()
-                .and_then(|r| {
-                    r.sites
-                        .into_iter()
-                        .find(|s| s.name == name && s.module.is_none())
-                })
-                .map(|s| s.routes)
-                .unwrap_or_default();
             let s: SiteInfo = c
                 .call_as(
                     method::SITES_ADD,
@@ -859,7 +847,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         php,
                         server,
                         proxy,
-                        routes,
+                        // Adding again replaces the site; the daemon keeps
+                        // its path rules.
+                        routes: None,
                     })?,
                 )
                 .await?;
@@ -1049,7 +1039,7 @@ fn proxy_text(st: &ProxyStatus) -> String {
     } else if !st.running {
         out.push_str(
             "front proxy is on; it listens while Nginx, Apache or a service with a web page \
-             runs, or an app site exists\n",
+             runs, or a site has a proxy port or path rules\n",
         );
     } else {
         let port = |p: Option<u16>| p.map_or_else(|| "off".to_owned(), |p| p.to_string());

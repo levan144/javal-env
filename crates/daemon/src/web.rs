@@ -79,7 +79,8 @@ pub fn pages_of(m: &Manifest) -> Vec<Page> {
 }
 
 /// Pages of every enabled module, with `problem` set on those whose name a
-/// site or an earlier page already uses.
+/// site or an earlier page already uses, and on all of them while the
+/// front proxy is off (nothing serves the names then).
 pub fn pages(paths: &Paths) -> Result<Vec<Page>> {
     let config =
         Config::load(&paths.config_file()).map_err(|e| InstallError::Invalid(e.to_string()))?;
@@ -92,11 +93,17 @@ pub fn pages(paths: &Paths) -> Result<Vec<Page>> {
         .collect();
     modules.sort_by_key(|m| rank(m));
     let sites = crate::sites::load_sites(paths)?;
+    let proxy_off = !config.front_proxy();
     let mut taken: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::new();
     for m in modules {
         for mut p in pages_of(m) {
-            if let Some(s) = sites.iter().find(|s| s.domain() == p.domain) {
+            if proxy_off {
+                p.problem = Some(
+                    "the front proxy is off; turn it on with `jve settings --front-proxy on`"
+                        .to_owned(),
+                );
+            } else if let Some(s) = sites.iter().find(|s| s.domain() == p.domain) {
                 p.problem = Some(format!("site `{}` uses {}", s.name, p.domain));
             } else if !taken.insert(p.domain.clone()) {
                 p.problem = Some(format!("another module's page uses {}", p.domain));
@@ -200,5 +207,25 @@ mod tests {
         assert!(found[0].problem.as_deref().unwrap_or("").contains("mine"));
         let names = local_names(&paths).expect("names");
         assert_eq!(names, vec![("mine".to_owned(), "inbox.test".to_owned())]);
+    }
+
+    #[test]
+    fn pages_have_no_name_while_the_proxy_is_off() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let paths = Paths::under(tmp.path());
+        plugin(&paths, "com.example.inbox", "inbox", None);
+        enable(&paths, &["com.example.inbox"]);
+        let mut config = fs::read_to_string(paths.config_file()).expect("config");
+        config.push_str("[services]\nfront_proxy = false\n");
+        fs::write(paths.config_file(), config).expect("config");
+        let found = pages(&paths).expect("pages");
+        assert!(
+            found[0]
+                .problem
+                .as_deref()
+                .unwrap_or("")
+                .contains("front proxy is off")
+        );
+        assert!(local_names(&paths).expect("names").is_empty());
     }
 }

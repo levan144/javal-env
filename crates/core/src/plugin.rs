@@ -424,6 +424,23 @@ pub fn fill_settings(
     fill(value, values, false)
 }
 
+/// Fill `{settings.<key>}` in `[[web]]` tables, where `port` takes a port
+/// setting as a number.
+pub fn fill_web_settings(
+    value: &mut toml::Value,
+    values: &BTreeMap<String, SettingValue>,
+) -> Result<(), String> {
+    match value {
+        toml::Value::Array(items) => items.iter_mut().try_for_each(|item| match item {
+            toml::Value::Table(t) => t
+                .iter_mut()
+                .try_for_each(|(k, v)| fill(v, values, k == "port")),
+            other => fill(other, values, false),
+        }),
+        other => fill(other, values, false),
+    }
+}
+
 fn fill(
     value: &mut toml::Value,
     values: &BTreeMap<String, SettingValue>,
@@ -461,13 +478,9 @@ fn fill(
             Ok(())
         }
         toml::Value::Array(items) => items.iter_mut().try_for_each(|v| fill(v, values, in_ports)),
-        toml::Value::Table(t) => t.iter_mut().try_for_each(|(k, v)| {
-            fill(
-                v,
-                values,
-                matches!(k.as_str(), "ports" | "port_ranges" | "port"),
-            )
-        }),
+        toml::Value::Table(t) => t
+            .iter_mut()
+            .try_for_each(|(k, v)| fill(v, values, k == "ports" || k == "port_ranges")),
         _ => Ok(()),
     }
 }

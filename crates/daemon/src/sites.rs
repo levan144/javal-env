@@ -297,11 +297,22 @@ pub fn list(paths: &Paths) -> Result<Vec<SiteInfo>> {
         .collect())
 }
 
-/// Validate and save a site (adding or replacing it).
+/// Validate and save a site (adding or replacing it). A replaced site keeps
+/// its path rules unless `p.routes` is given.
 pub fn add(paths: &Paths, p: SiteAddParams) -> Result<SiteInfo> {
     let php = p.php.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let name = p.name.trim().to_owned();
+    let existing = user_sites(paths)?;
+    let routes = match p.routes {
+        Some(r) => r,
+        None => existing
+            .iter()
+            .find(|s| s.name == name)
+            .map(|s| s.routes.clone())
+            .unwrap_or_default(),
+    };
     let site = Site {
-        name: p.name.trim().to_owned(),
+        name,
         domain: p
             .domain
             .map(|d| d.trim().to_ascii_lowercase())
@@ -315,7 +326,7 @@ pub fn add(paths: &Paths, p: SiteAddParams) -> Result<SiteInfo> {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty() && s != site::SERVERS[0]),
         proxy: p.proxy,
-        routes: p.routes,
+        routes,
     };
     site.validate().map_err(site_err)?;
     if let Some(root) = &site.root {
@@ -336,7 +347,6 @@ pub fn add(paths: &Paths, p: SiteAddParams) -> Result<SiteInfo> {
         }
     }
     // Built-in sites give way to the user's, so only theirs can clash.
-    let existing = user_sites(paths)?;
     let domain = site.domain();
     if let Some(other) = existing
         .iter()
@@ -669,6 +679,38 @@ mod tests {
             server: None,
             ..SiteAddParams::default()
         }
+    }
+
+    #[test]
+    fn set_routes_saves_checked_rules() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let paths = Paths::under(dir.path());
+        let www = dir.path().join("www");
+        fs::create_dir_all(&www).expect("www");
+        add(&paths, params("shop", &www, None)).expect("site");
+        let rule = |path: &str, port| site::PathRoute {
+            path: path.into(),
+            port,
+        };
+        let info = set_routes(&paths, "shop", vec![rule("/socket", 6001)]).expect("set");
+        assert_eq!(info.routes, vec![rule("/socket", 6001)]);
+        let saved =
+            fs::read_to_string(site::site_file(&site::sites_dir(&paths), "shop")).expect("file");
+        assert!(
+            saved.contains("[[routes]]") && saved.contains("6001"),
+            "{saved}"
+        );
+        assert!(set_routes(&paths, "shop", vec![rule("/a b", 1)]).is_err());
+        assert!(matches!(
+            set_routes(&paths, "nope", Vec::new()),
+            Err(InstallError::NotFound(_))
+        ));
+        // Re-adding keeps the rules; an explicit list replaces them.
+        let again = add(&paths, params("shop", &www, None)).expect("again");
+        assert_eq!(again.routes.len(), 1);
+        let mut p = params("shop", &www, None);
+        p.routes = Some(Vec::new());
+        assert!(add(&paths, p).expect("clear").routes.is_empty());
     }
 
     #[test]
