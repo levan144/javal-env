@@ -509,6 +509,7 @@ pub fn pool_specs(paths: &Paths, pool: &Pool) -> Result<Vec<ServiceSpec>> {
         .iter()
         .enumerate()
         .map(|(i, port)| ServiceSpec {
+            idle_ports: Vec::new(),
             name: pool.worker(i),
             program: program.clone(),
             args: vec![

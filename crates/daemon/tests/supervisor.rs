@@ -42,6 +42,7 @@ fn spec(dir: &Path, name: &str, mode: &str, ports: Vec<u16>) -> ServiceSpec {
         cwd: dir.to_path_buf(),
         stop: None,
         ports,
+        idle_ports: vec![],
         log: dir.join("logs").join(format!("{name}.log")),
         version_dir: None,
         stop_event: None,

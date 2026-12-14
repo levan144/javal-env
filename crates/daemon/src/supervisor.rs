@@ -52,6 +52,10 @@ pub struct ServiceSpec {
     /// Graceful stop: run this program with these arguments.
     pub stop: Option<(PathBuf, Vec<String>)>,
     pub ports: Vec<u16>,
+    /// Ports among `ports` that are checked free at start but not waited
+    /// on: the service opens them on demand (port ranges, such as FTP
+    /// passive ports).
+    pub idle_ports: Vec<u16>,
     pub log: PathBuf,
     /// Version folder the program runs from (for display and for refusing
     /// to delete a version in use).

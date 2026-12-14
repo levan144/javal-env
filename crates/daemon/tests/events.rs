@@ -40,6 +40,7 @@ fn fake_spec(dir: &Path, name: &str) -> ServiceSpec {
         cwd: dir.to_path_buf(),
         stop: None,
         ports: vec![],
+        idle_ports: vec![],
         log: dir.join("fake.log"),
         version_dir: None,
         stop_event: None,

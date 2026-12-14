@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use javal_env_core::config::Config;
 use javal_env_core::module::{Catalog, Manifest, Origin, ServiceTemplate, expand_arg};
 use javal_env_core::paths::Paths;
-use javal_env_core::resolve::find_executable;
+use javal_env_core::resolve::{find_executable, find_program};
 use javal_env_core::rpc::ServiceInfo;
 use javal_env_core::version::{Version, installed_versions};
 
@@ -367,10 +367,15 @@ pub fn prepare_with_notes(paths: &Paths, name: &str) -> Result<(ServiceSpec, Vec
         })?,
     };
     let version_dir = paths.versions_dir().join(&m.tool).join(&version);
-    let program = find_executable(&version_dir, &t.binary).ok_or_else(|| {
+    let program = find_program(&version_dir, &t.binary, t.launcher).ok_or_else(|| {
         InstallError::NotFound(format!(
-            "{} {version} has no `{}` executable",
-            m.name, t.binary
+            "{} {version} has no `{}` {}",
+            m.name,
+            t.binary,
+            match t.launcher {
+                javal_env_core::module::Launcher::Exe => "executable",
+                javal_env_core::module::Launcher::Script => "script",
+            }
         ))
     })?;
     // Resolved before any first-start setup, so a broken install fails fast.
@@ -391,7 +396,8 @@ pub fn prepare_with_notes(paths: &Paths, name: &str) -> Result<(ServiceSpec, Vec
         None => Vec::new(),
     };
     render_files(m, t, &version_dir, &state, &logs)?;
-    run_init_steps(m, t, &version_dir, &state, &logs)?;
+    let env = service_env(t, &version_dir, &state, &logs);
+    run_init_steps(m, t, &version_dir, &state, &logs, &env)?;
     let expand = |args: &[String]| -> Vec<String> {
         args.iter()
             .map(|a| expand_arg(a, &version_dir, &state, &logs))
@@ -402,8 +408,13 @@ pub fn prepare_with_notes(paths: &Paths, name: &str) -> Result<(ServiceSpec, Vec
         args: expand(&t.args),
         stop: t.stop_args.as_ref().map(|a| (stop_program, expand(a))),
         program,
-        env: Vec::new(),
+        env,
         cwd: state,
+        idle_ports: ports
+            .iter()
+            .copied()
+            .filter(|p| t.port_ranges.iter().any(|[lo, hi]| (lo..=hi).contains(&p)))
+            .collect(),
         ports,
         log: log_path(paths, &t.name),
         version_dir: Some(version_dir),
@@ -464,19 +475,33 @@ fn state_path(state: &Path, p: &str) -> PathBuf {
 
 /// Run the setup steps (`[[services.init]]`) whose `creates` path is still
 /// missing. Each step's output goes to `<state>/logs/init.log`.
+/// The manifest's `env`, with path placeholders filled in.
+fn service_env(
+    t: &ServiceTemplate,
+    version_dir: &Path,
+    state: &Path,
+    logs: &Path,
+) -> Vec<(String, String)> {
+    t.env
+        .iter()
+        .map(|(k, v)| (k.clone(), expand_arg(v, version_dir, state, logs)))
+        .collect()
+}
+
 fn run_init_steps(
     m: &Manifest,
     t: &ServiceTemplate,
     version_dir: &Path,
     state: &Path,
     logs: &Path,
+    env: &[(String, String)],
 ) -> Result<()> {
     for (i, step) in t.init.iter().enumerate() {
         let creates = state_path(state, &step.creates);
         if creates.exists() {
             continue;
         }
-        let program = find_executable(version_dir, &step.binary).ok_or_else(|| {
+        let program = find_program(version_dir, &step.binary, step.launcher).ok_or_else(|| {
             InstallError::NotFound(format!(
                 "{} has no `{}` executable for its setup",
                 version_dir.display(),
@@ -493,7 +518,7 @@ fn run_init_steps(
             .unwrap_or(javal_env_core::module::INIT_DEFAULT_TIMEOUT_SECS);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
         let log = state.join("logs").join("init.log");
-        run_bounded_for(&program, &args, state, &log, None, deadline, secs).map_err(|e| {
+        run_bounded_for(&program, &args, env, state, &log, None, deadline, secs).map_err(|e| {
             InstallError::Failed(format!(
                 "{} setup step {} failed: {} (see {})",
                 m.name,
@@ -853,6 +878,7 @@ fn run_bounded(
     run_bounded_for(
         tool,
         args,
+        &[],
         cwd,
         log,
         input,
@@ -862,9 +888,11 @@ fn run_bounded(
 }
 
 /// [`run_bounded`] with the limit named in its timeout message.
+#[allow(clippy::too_many_arguments)]
 fn run_bounded_for(
     tool: &Path,
     args: &[String],
+    env: &[(String, String)],
     cwd: &Path,
     log: &Path,
     input: Option<&[u8]>,
@@ -879,6 +907,7 @@ fn run_bounded_for(
         .map_err(|e| StepFailed(format!("opening {}: {e}", log.display())))?;
     let mut cmd = std::process::Command::new(tool);
     cmd.args(args)
+        .envs(env.iter().map(|(k, v)| (k, v)))
         .current_dir(cwd)
         .stdin(if input.is_some() {
             std::process::Stdio::piped()

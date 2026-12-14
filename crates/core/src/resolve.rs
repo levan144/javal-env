@@ -128,6 +128,24 @@ pub fn find_executable(root: &Path, name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// The program `name` inside a version folder, found the way `launcher`
+/// says: scripts are `<name>.cmd`/`<name>.bat` on Windows and `<name>.sh`
+/// or `<name>` elsewhere, in the folder or its `bin`.
+pub fn find_program(root: &Path, name: &str, launcher: crate::module::Launcher) -> Option<PathBuf> {
+    if launcher == crate::module::Launcher::Exe {
+        return find_executable(root, name);
+    }
+    let files: Vec<String> = if cfg!(windows) {
+        vec![format!("{name}.cmd"), format!("{name}.bat")]
+    } else {
+        vec![format!("{name}.sh"), name.to_owned()]
+    };
+    [root.to_path_buf(), root.join("bin")]
+        .iter()
+        .flat_map(|dir| files.iter().map(move |f| dir.join(f)))
+        .find(|p| p.is_file())
+}
+
 fn executable_candidates(root: &Path, tool: &str) -> Vec<PathBuf> {
     let file = format!("{tool}{}", std::env::consts::EXE_SUFFIX);
     vec![root.join(&file), root.join("bin").join(&file)]

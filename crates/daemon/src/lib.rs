@@ -902,8 +902,12 @@ async fn service_action(
                 if serves_sites {
                     problems.extend(sync_pools(state, Some(name)).await);
                 }
-                let targets: Vec<(String, u16)> =
-                    spec.ports.iter().map(|p| (spec.name.clone(), *p)).collect();
+                let targets: Vec<(String, u16)> = spec
+                    .ports
+                    .iter()
+                    .filter(|p| !spec.idle_ports.contains(p))
+                    .map(|p| (spec.name.clone(), *p))
+                    .collect();
                 state
                     .supervisor
                     .start(spec)

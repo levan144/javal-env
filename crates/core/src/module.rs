@@ -251,6 +251,72 @@ pub struct ServiceTemplate {
     /// One-time setup commands run before a start, in order.
     #[serde(default)]
     pub init: Vec<InitStep>,
+    /// How `binary` is found and run: an executable (default) or a script
+    /// (`.cmd`/`.bat` on Windows, such as `elasticsearch.bat`).
+    #[serde(default)]
+    pub launcher: Launcher,
+    /// Environment variables for the service and its setup steps; values
+    /// may use `{version}`, `{state}`, `{logs}` and `{settings.<key>}`.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Inclusive port ranges, such as FTP passive ports: `[[50000, 50010]]`.
+    /// Merged into `ports` when the manifest is loaded.
+    #[serde(default)]
+    pub port_ranges: Vec<[u16; 2]>,
+}
+
+/// How a service's program is started.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Launcher {
+    /// `<binary>.exe` (Windows) or `<binary>`.
+    #[default]
+    Exe,
+    /// `<binary>.cmd` or `<binary>.bat` on Windows, `<binary>.sh` or
+    /// `<binary>` elsewhere. Arguments must not hold characters the command
+    /// interpreter treats specially.
+    Script,
+}
+
+/// Most ports one range may open.
+pub const MAX_RANGE_PORTS: usize = 100;
+/// Most ports one service may list, ranges included.
+pub const MAX_SERVICE_PORTS: usize = 256;
+
+/// Environment variable names a manifest may not set: they change how
+/// programs are found or loaded.
+const RESERVED_ENV: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "COMSPEC",
+    "SYSTEMROOT",
+    "WINDIR",
+    "SYSTEMDRIVE",
+    "PSMODULEPATH",
+    "NODE_OPTIONS",
+    "PYTHONSTARTUP",
+];
+
+/// `NAME`: letters, digits and `_`, not starting with a digit, at most 64
+/// bytes, and not one that changes how programs are found or loaded.
+pub fn is_valid_env_name(k: &str) -> bool {
+    let upper = k.to_ascii_uppercase();
+    !k.is_empty()
+        && k.len() <= 64
+        && !k.starts_with(|c: char| c.is_ascii_digit())
+        && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !RESERVED_ENV.contains(&upper.as_str())
+        && !upper.starts_with("LD_")
+        && !upper.starts_with("DYLD_")
+        && !upper.starts_with("JAVAL_ENV_")
+}
+
+/// An argument a script launcher can pass on safely: none of the
+/// characters `cmd.exe` gives meaning to, no quotes, no control characters.
+pub fn is_script_safe_arg(a: &str) -> bool {
+    !a.chars().any(|c| {
+        c.is_control() || matches!(c, '%' | '!' | '"' | '^' | '&' | '|' | '<' | '>' | '(' | ')')
+    })
 }
 
 /// A config file a plugin ships as a template.
@@ -277,6 +343,9 @@ pub struct InitStep {
     /// Longest the step may run (default 120 s, at most 600).
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// Same meaning as the service's `launcher`.
+    #[serde(default)]
+    pub launcher: Launcher,
 }
 
 /// Longest an init step may run when the manifest does not say.
@@ -378,6 +447,26 @@ impl Manifest {
             .map_err(|e: toml::de::Error| bad(e.to_string()))?;
         m.origin = origin;
         m.values = values;
+        for s in &mut m.services {
+            for [lo, hi] in &s.port_ranges {
+                if lo > hi || usize::from(hi - lo) >= MAX_RANGE_PORTS {
+                    return Err(bad(format!(
+                        "service `{}`: port range {lo}-{hi} must go up and hold at most \
+                         {MAX_RANGE_PORTS} ports",
+                        s.name
+                    )));
+                }
+                s.ports.extend(*lo..=*hi);
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            s.ports.retain(|p| seen.insert(*p));
+            if s.ports.len() > MAX_SERVICE_PORTS {
+                return Err(bad(format!(
+                    "service `{}` lists more than {MAX_SERVICE_PORTS} ports",
+                    s.name
+                )));
+            }
+        }
         for (s, keys) in m.services.iter().zip(&port_uses) {
             for k in keys {
                 if let Some(SettingValue::Int(p)) = m.values.get(k)
@@ -514,6 +603,54 @@ impl Manifest {
                 if let Some(a) = step.args.iter().find(|a| !check_placeholders(a)) {
                     return Err(bad(format!(
                         "service `{}` init argument `{a}` uses an unknown placeholder",
+                        s.name
+                    )));
+                }
+                if step.launcher == Launcher::Script
+                    && let Some(a) = step.args.iter().find(|a| !is_script_safe_arg(a))
+                {
+                    return Err(bad(format!(
+                        "service `{}` init argument `{a}` has a character scripts cannot be \
+                         given safely (% ! \" ^ & | < > ( ) or control characters)",
+                        s.name
+                    )));
+                }
+            }
+            if s.launcher == Launcher::Script {
+                // Stop, reload and check commands run `binary` too.
+                let script_args = s
+                    .args
+                    .iter()
+                    .chain(s.reload_args.iter().flatten())
+                    .chain(s.check_args.iter().flatten())
+                    .chain(
+                        s.stop_args
+                            .iter()
+                            .flatten()
+                            .filter(|_| s.stop_binary.is_none()),
+                    );
+                for a in script_args {
+                    if !is_script_safe_arg(a) {
+                        return Err(bad(format!(
+                            "service `{}` argument `{a}` has a character scripts cannot be \
+                             given safely (% ! \" ^ & | < > ( ) or control characters)",
+                            s.name
+                        )));
+                    }
+                }
+            }
+            for (k, v) in &s.env {
+                if !is_valid_env_name(k) {
+                    return Err(bad(format!(
+                        "service `{}`: `{k}` cannot be set (letters, digits and _, and not \
+                         PATH or other variables that change how programs load)",
+                        s.name
+                    )));
+                }
+                if v.len() > 4096 || v.chars().any(char::is_control) || !check_placeholders(v) {
+                    return Err(bad(format!(
+                        "service `{}`: value of `{k}` is too long, has control characters or \
+                         an unknown placeholder",
                         s.name
                     )));
                 }
@@ -781,6 +918,121 @@ ports = [8080]
             ),
         ] {
             assert!(Manifest::parse("bad.toml", &bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn launchers_env_and_port_ranges() {
+        let text = r#"id = "com.example.search"
+name = "Search"
+tool = "search"
+category = "database"
+[[services]]
+name = "search"
+binary = "search"
+launcher = "script"
+args = ["-Epath.data={state}/data"]
+ports = [9200]
+port_ranges = [[9300, 9302], [9301, 9305]]
+[services.env]
+SEARCH_HOME = "{version}"
+SEARCH_JAVA_OPTS = "-Xms512m -Xmx512m"
+[[services.init]]
+binary = "search-setup"
+launcher = "script"
+args = ["--dir", "{state}/data"]
+creates = "{state}/data"
+"#;
+        let m = Manifest::parse("search.toml", text).expect("valid");
+        let s = &m.services[0];
+        assert_eq!(s.launcher, Launcher::Script);
+        assert_eq!(s.init[0].launcher, Launcher::Script);
+        assert_eq!(s.ports, vec![9200, 9300, 9301, 9302, 9303, 9304, 9305]);
+        assert_eq!(s.env["SEARCH_HOME"], "{version}");
+        let exe = Manifest::parse("e.toml", &text.replace("launcher = \"script\"\n", ""))
+            .expect("exe default");
+        assert_eq!(exe.services[0].launcher, Launcher::Exe);
+        for bad in [
+            text.replace("[9300, 9302]", "[9302, 9300]"),
+            text.replace("[9300, 9302]", "[9000, 9100]"),
+            text.replace("[9300, 9302]", "[0, 2]"),
+            text.replace("SEARCH_HOME", "PATH"),
+            text.replace("SEARCH_HOME", "path"),
+            text.replace("SEARCH_HOME", "LD_PRELOAD"),
+            text.replace("SEARCH_HOME", "JAVAL_ENV_X"),
+            text.replace("SEARCH_HOME", "1BAD"),
+            text.replace("SEARCH_HOME", "A=B"),
+            text.replace("\"{version}\"", "\"{home}\""),
+            text.replace("\"{version}\"", "\"a\\nb\""),
+            text.replace("-Epath.data", "%PATH%-Epath.data"),
+            text.replace("-Epath.data", "a&b"),
+            text.replace("\"--dir\"", "\"--dir|x\""),
+            text.replace("\"--dir\"", "\"x\\\"y\""),
+            text.replace(
+                "version}\"\n",
+                &format!("version}}{}\"\n", "x".repeat(4100)),
+            ),
+        ] {
+            assert!(Manifest::parse("bad.toml", &bad).is_err(), "{bad}");
+        }
+        // The same characters are fine for an exe launcher.
+        let exe_args = text
+            .replace("launcher = \"script\"\n", "")
+            .replace("-Epath.data", "a&b");
+        assert!(Manifest::parse("ok.toml", &exe_args).is_ok());
+    }
+
+    #[test]
+    fn port_ranges_take_settings() {
+        let text = r#"id = "com.example.ftp"
+name = "FTP"
+tool = "ftp"
+category = "other"
+[settings.low]
+type = "port"
+default = 21100
+[settings.high]
+type = "port"
+default = 21102
+[[services]]
+name = "ftp"
+binary = "ftp"
+args = ["--passive={settings.low}-{settings.high}"]
+ports = [2121]
+port_ranges = [["{settings.low}", "{settings.high}"]]
+"#;
+        let m = Manifest::parse("ftp.toml", text).expect("valid");
+        assert_eq!(m.services[0].ports, vec![2121, 21100, 21101, 21102]);
+        let chosen = BTreeMap::from([("high".to_owned(), SettingValue::Int(21101))]);
+        let m = Manifest::parse_as("ftp.toml", text, Origin::Builtin, &chosen).expect("chosen");
+        assert_eq!(m.services[0].ports, vec![2121, 21100, 21101]);
+        let chosen = BTreeMap::from([("high".to_owned(), SettingValue::Int(21000))]);
+        assert!(Manifest::parse_as("ftp.toml", text, Origin::Builtin, &chosen).is_err());
+    }
+
+    #[test]
+    fn env_names_and_script_args() {
+        assert!(is_valid_env_name("ES_HOME"));
+        assert!(is_valid_env_name("_x1"));
+        for bad in [
+            "",
+            "1A",
+            "A-B",
+            "A B",
+            "Path",
+            "COMSPEC",
+            "LD_LIBRARY_PATH",
+            "DYLD_X",
+            "JAVAL_ENV_DATA",
+        ] {
+            assert!(!is_valid_env_name(bad), "{bad}");
+        }
+        assert!(is_script_safe_arg("-Ehttp.port=9200"));
+        assert!(is_script_safe_arg("C:/data/x y/conf"));
+        for bad in [
+            "%PATH%", "a!b", "a\"b", "a^b", "a&b", "a|b", "a<b", "a>b", "(a)", "a\nb",
+        ] {
+            assert!(!is_script_safe_arg(bad), "{bad}");
         }
     }
 

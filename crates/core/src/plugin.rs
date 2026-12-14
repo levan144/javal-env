@@ -264,7 +264,7 @@ fn fill(
         toml::Value::Array(items) => items.iter_mut().try_for_each(|v| fill(v, values, in_ports)),
         toml::Value::Table(t) => t
             .iter_mut()
-            .try_for_each(|(k, v)| fill(v, values, k == "ports")),
+            .try_for_each(|(k, v)| fill(v, values, k == "ports" || k == "port_ranges")),
         _ => Ok(()),
     }
 }
@@ -370,7 +370,8 @@ pub fn check_plugin_rules(m: &Manifest) -> Result<(), String> {
             .chain(s.stop_args.iter().flatten())
             .chain(s.reload_args.iter().flatten())
             .chain(s.check_args.iter().flatten())
-            .chain(s.init.iter().flat_map(|i| &i.args));
+            .chain(s.init.iter().flat_map(|i| &i.args))
+            .chain(s.env.values());
         for a in args {
             if binds_everywhere(a) {
                 return Err(format!(
