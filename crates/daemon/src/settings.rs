@@ -23,6 +23,7 @@ pub fn get(paths: &Paths) -> Result<Settings> {
     Ok(Settings {
         keep_databases_running: c.keep_databases_running(),
         front_proxy: c.front_proxy(),
+        warnings: Vec::new(),
     })
 }
 

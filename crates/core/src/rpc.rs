@@ -826,9 +826,11 @@ pub struct SiteInfo {
     /// Web server that serves it (`nginx` or `apache`).
     #[serde(default = "default_server")]
     pub server: String,
-    /// `http://<domain>/`, with the port for Apache sites (`:8080`).
+    /// `http://<domain>/`. With the front proxy off, Apache sites carry their
+    /// port (`:8080`).
     pub url: String,
-    /// `https://<domain>/` (Apache: `:8443`), with a certificate from the local CA.
+    /// `https://<domain>/` (Apache with the front proxy off: `:8443`), with a
+    /// certificate from the local CA.
     #[serde(default)]
     pub https_url: String,
     /// Problems that keep the site from working (missing root, PHP not installed).
@@ -884,6 +886,10 @@ pub struct Settings {
     /// on internal ports. Off: Nginx serves 80/443, Apache 8080/8443.
     #[serde(default = "default_true")]
     pub front_proxy: bool,
+    /// From `settings.set`: the setting was saved, but applying it hit
+    /// problems (a web server that did not start again, for example).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 fn default_true() -> bool {

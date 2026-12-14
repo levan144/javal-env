@@ -172,6 +172,11 @@ async fn taken_http_port_is_an_error_and_taken_https_port_is_not() {
         .await
         .expect("https optional");
     assert!(l.https.is_none());
+    // Once the other program lets go, the next start takes HTTPS too.
+    drop(busy);
+    let again = proxy.start(any_port(), taken).await.expect("again");
+    assert_eq!(again.http, l.http);
+    assert_eq!(again.https, Some(taken));
 }
 
 #[tokio::test]
@@ -204,6 +209,14 @@ async fn upgrades_pass_through() {
         .expect("in time")
         .expect("echo");
     assert_eq!(&buf, b"ping");
+    // Stopping the proxy closes upgraded connections as well.
+    proxy.stop().await;
+    let mut rest = Vec::new();
+    let n = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut rest))
+        .await
+        .expect("closed in time")
+        .unwrap_or(0);
+    assert_eq!(n, 0);
 }
 
 #[tokio::test]

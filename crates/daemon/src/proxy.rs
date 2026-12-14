@@ -27,7 +27,7 @@ use rustls::sign::CertifiedKey;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
@@ -239,12 +239,16 @@ fn write<T>(lock: &RwLock<T>, value: T) {
 }
 
 /// Listening sockets of a running proxy. Dropping it closes them and every
-/// open connection.
+/// open connection except upgraded ones; [`FrontProxy::stop`] ends those
+/// too.
 #[derive(Debug)]
 struct Running {
     http: SocketAddr,
     https: Option<SocketAddr>,
     tasks: JoinSet<()>,
+    /// Set on stop; upgraded connections (WebSocket), which outlive their
+    /// request, watch it.
+    closing: watch::Sender<bool>,
 }
 
 /// Addresses a started proxy listens on.
@@ -280,16 +284,28 @@ impl Default for FrontProxy {
 }
 
 impl FrontProxy {
-    /// Listen on `http`, and on `https` when that port is free. Does
-    /// nothing when already running. A taken HTTP port is an error; a taken
-    /// HTTPS port only leaves HTTPS off.
+    /// Listen on `http`, and on `https` when that port is free. When
+    /// already running, only tries HTTPS again if its port was taken. A
+    /// taken HTTP port is an error; a taken HTTPS port only leaves HTTPS off.
     pub async fn start(
         &self,
         http: SocketAddr,
         https: SocketAddr,
     ) -> Result<Listening, ProxyError> {
         let mut running = self.running.lock().await;
-        if let Some(r) = running.as_ref() {
+        if let Some(r) = running.as_mut() {
+            if r.https.is_none()
+                && let Ok(l) = TcpListener::bind(https).await
+            {
+                r.https = l.local_addr().ok();
+                info!(https = ?r.https, "front proxy HTTPS port free again");
+                r.tasks.spawn(accept_loop(
+                    l,
+                    self.shared.clone(),
+                    true,
+                    r.closing.subscribe(),
+                ));
+            }
             return Ok(Listening {
                 http: r.http,
                 https: r.https,
@@ -314,13 +330,29 @@ impl FrontProxy {
         };
         let http = plain.local_addr().map_err(|e| bind_err(http, e))?;
         let https = secure.as_ref().and_then(|l| l.local_addr().ok());
+        let (closing, _) = watch::channel(false);
         let mut tasks = JoinSet::new();
-        tasks.spawn(accept_loop(plain, self.shared.clone(), false));
+        tasks.spawn(accept_loop(
+            plain,
+            self.shared.clone(),
+            false,
+            closing.subscribe(),
+        ));
         if let Some(l) = secure {
-            tasks.spawn(accept_loop(l, self.shared.clone(), true));
+            tasks.spawn(accept_loop(
+                l,
+                self.shared.clone(),
+                true,
+                closing.subscribe(),
+            ));
         }
         info!(%http, https = ?https, "front proxy listening");
-        *running = Some(Running { http, https, tasks });
+        *running = Some(Running {
+            http,
+            https,
+            tasks,
+            closing,
+        });
         Ok(Listening { http, https })
     }
 
@@ -329,6 +361,7 @@ impl FrontProxy {
     pub async fn stop(&self) {
         let taken = self.running.lock().await.take();
         if let Some(mut r) = taken {
+            let _ = r.closing.send(true);
             r.tasks.shutdown().await;
             info!("front proxy stopped");
         }
@@ -361,7 +394,12 @@ impl FrontProxy {
 
 /// Accept connections until the task is dropped; each connection runs in a
 /// task of its own, owned by this one so they end together.
-async fn accept_loop(listener: TcpListener, shared: Arc<Shared>, secure: bool) {
+async fn accept_loop(
+    listener: TcpListener,
+    shared: Arc<Shared>,
+    secure: bool,
+    closing: watch::Receiver<bool>,
+) {
     let mut connections = JoinSet::new();
     loop {
         let (stream, peer) = match listener.accept().await {
@@ -374,8 +412,9 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>, secure: bool) {
             }
         };
         let shared = shared.clone();
+        let closing = closing.clone();
         connections.spawn(async move {
-            if let Err(e) = serve_connection(stream, peer, shared, secure).await {
+            if let Err(e) = serve_connection(stream, peer, shared, secure, closing).await {
                 debug!(%peer, error = %e, "front proxy connection ended");
             }
         });
@@ -388,13 +427,15 @@ async fn serve_connection(
     peer: SocketAddr,
     shared: Arc<Shared>,
     secure: bool,
+    closing: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let _ = stream.set_nodelay(true);
     let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
     let service_shared = shared.clone();
     let service = hyper::service::service_fn(move |req| {
         let shared = service_shared.clone();
-        async move { Ok::<_, Infallible>(handle(&shared, req, peer, secure).await) }
+        let closing = closing.clone();
+        async move { Ok::<_, Infallible>(handle(&shared, req, peer, secure, closing).await) }
     });
     if secure {
         let Some(config) = read(&shared.tls) else {
@@ -483,6 +524,24 @@ fn strip_hop_by_hop(headers: &mut HeaderMap, keep_upgrade: bool) {
     }
 }
 
+/// HTTP/2 browsers may split `Cookie` into several fields; HTTP/1.1
+/// backends need one, joined with `; ` (RFC 9113 8.2.3). PHP behind Apache
+/// would otherwise get them joined with `, ` and lose the session.
+fn join_cookies(headers: &mut HeaderMap) {
+    let values: Vec<&[u8]> = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .map(HeaderValue::as_bytes)
+        .collect();
+    if values.len() < 2 {
+        return;
+    }
+    let joined = values.join(&b"; "[..]);
+    if let Ok(v) = HeaderValue::from_bytes(&joined) {
+        headers.insert(header::COOKIE, v);
+    }
+}
+
 /// Set the forwarded headers. Values from the browser are replaced, never
 /// appended: this proxy is the first hop, so anything already there is
 /// made up.
@@ -545,6 +604,7 @@ async fn handle(
     mut req: Request<Incoming>,
     peer: SocketAddr,
     secure: bool,
+    closing: watch::Receiver<bool>,
 ) -> Response<Body> {
     let (Some(host), Some(host_value)) = (request_host(&req), host_header(&req)) else {
         return page(
@@ -589,6 +649,7 @@ async fn handle(
     let client_upgrade = upgrade.then(|| hyper::upgrade::on(&mut req));
     let (mut parts, body) = req.into_parts();
     strip_hop_by_hop(&mut parts.headers, upgrade);
+    join_cookies(&mut parts.headers);
     parts.headers.insert(header::HOST, host_value.clone());
     set_forwarded(&mut parts.headers, peer, secure, &host_value);
     parts.uri = uri;
@@ -616,7 +677,7 @@ async fn handle(
     if resp.status() == StatusCode::SWITCHING_PROTOCOLS
         && let Some(client_upgrade) = client_upgrade
     {
-        return switch_protocols(resp, client_upgrade);
+        return switch_protocols(resp, client_upgrade, closing);
     }
     let (mut parts, body) = resp.into_parts();
     strip_hop_by_hop(&mut parts.headers, false);
@@ -628,17 +689,25 @@ async fn handle(
 fn switch_protocols(
     mut resp: Response<Incoming>,
     client: hyper::upgrade::OnUpgrade,
+    mut closing: watch::Receiver<bool>,
 ) -> Response<Body> {
     let backend = hyper::upgrade::on(&mut resp);
     tokio::spawn(async move {
-        match tokio::try_join!(client, backend) {
-            Ok((c, b)) => {
-                let (mut c, mut b) = (TokioIo::new(c), TokioIo::new(b));
-                if let Err(e) = tokio::io::copy_bidirectional(&mut c, &mut b).await {
-                    debug!(error = %e, "upgraded connection ended");
+        let relay = async {
+            match tokio::try_join!(client, backend) {
+                Ok((c, b)) => {
+                    let (mut c, mut b) = (TokioIo::new(c), TokioIo::new(b));
+                    if let Err(e) = tokio::io::copy_bidirectional(&mut c, &mut b).await {
+                        debug!(error = %e, "upgraded connection ended");
+                    }
                 }
+                Err(e) => debug!(error = %e, "upgrade failed"),
             }
-            Err(e) => debug!(error = %e, "upgrade failed"),
+        };
+        // Stopping the proxy ends these too.
+        tokio::select! {
+            () = relay => {}
+            _ = closing.wait_for(|c| *c) => {}
         }
     });
     let (parts, _) = resp.into_parts();
@@ -720,6 +789,23 @@ mod tests {
         assert_eq!(h.get(header::CONNECTION).expect("conn"), "upgrade");
         assert_eq!(h.get(header::UPGRADE).expect("upgrade"), "websocket");
         assert!(!h.contains_key("x-secret") && !h.contains_key(header::TE));
+    }
+
+    #[test]
+    fn split_cookies_are_joined() {
+        let mut h = HeaderMap::new();
+        h.append(header::COOKIE, HeaderValue::from_static("PHPSESSID=abc"));
+        h.append(header::COOKIE, HeaderValue::from_static("XSRF=1"));
+        join_cookies(&mut h);
+        assert_eq!(h.get_all(header::COOKIE).iter().count(), 1);
+        assert_eq!(
+            h.get(header::COOKIE).expect("cookie"),
+            "PHPSESSID=abc; XSRF=1"
+        );
+        let mut one = HeaderMap::new();
+        one.insert(header::COOKIE, HeaderValue::from_static("a=1"));
+        join_cookies(&mut one);
+        assert_eq!(one.get(header::COOKIE).expect("cookie"), "a=1");
     }
 
     #[test]

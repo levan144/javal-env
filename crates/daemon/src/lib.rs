@@ -423,6 +423,12 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
                                 warn!(problem = %p, "PHP pools after turning a module off");
                             }
                         }
+                        // The proxy lets go of 80/443 when no server is left.
+                        if SITE_SERVERS.contains(&m.tool.as_str()) {
+                            for p in sync_proxy(state).await {
+                                warn!(problem = %p, "front proxy after turning a module off");
+                            }
+                        }
                     }
                     if let Ok(m) = &r {
                         sites_after_tool_change(state, &m.tool).await;
@@ -917,22 +923,17 @@ async fn service_action(
             let paths = state.paths.clone();
             let owned = name.to_owned();
             let started = async {
+                // Free or take ports 80/443 before the config is written, so
+                // it sees which ports are really free.
+                if serves_sites {
+                    ports_for_site_server(state, name).await?;
+                }
                 let (spec, mut problems) =
                     blocking(move || services::prepare_with_notes(&paths, &owned)).await?;
                 // PHP first, so the first request already finds it. A broken
                 // pool must not keep the web server (and static sites) down.
                 if serves_sites {
                     problems.extend(sync_pools(state, Some(name)).await);
-                }
-                // Behind the front proxy: take ports 80/443 before the server
-                // starts, so a taken port 80 fails the start cleanly.
-                if serves_sites {
-                    if spec.ports.contains(&site::backend_port(name)) {
-                        start_proxy(state).await?;
-                    } else if proxied_servers(state).await.is_empty() {
-                        // Serving 80 itself: the proxy must let go of it.
-                        state.proxy.stop().await;
-                    }
                 }
                 let targets: Vec<(String, u16)> = spec
                     .ports
@@ -945,10 +946,15 @@ async fn service_action(
                     .start(spec)
                     .await
                     .map_err(|e| rpc_err(services::map_supervise(e)))?;
+                // Routes and certificates now, so the proxy does not answer
+                // "no such site" while the server comes up.
+                if serves_sites {
+                    problems.extend(sync_proxy(state).await);
+                }
                 Ok::<_, RpcError>((targets, problems))
             }
             .await;
-            let (targets, mut problems) = match started {
+            let (targets, problems) = match started {
                 Ok(v) => v,
                 Err(e) => {
                     // The server is down (a restart stopped it, or it never
@@ -968,9 +974,6 @@ async fn service_action(
             // Report back once it accepts connections (databases take a
             // moment), so a script can use it right after `jve start`.
             wait_listening(state, &targets, Duration::from_secs(15)).await;
-            if serves_sites {
-                problems.extend(sync_proxy(state).await);
-            }
             let mut info = services::get(&state.paths, &state.supervisor, name)
                 .await
                 .map_err(rpc_err)?;
@@ -1197,7 +1200,47 @@ fn proxy_addrs() -> (std::net::SocketAddr, std::net::SocketAddr) {
     )
 }
 
-/// Listen on 80/443 (no-op when already listening).
+/// Before site server `name` starts: with the front proxy on, take ports
+/// 80/443 for it; with it off, make the proxy let go of them. Refuses when
+/// the other site server runs in the other layout, since both would want
+/// port 80.
+async fn ports_for_site_server(state: &State, name: &str) -> Result<(), RpcError> {
+    let paths = state.paths.clone();
+    let layout = blocking(move || services::site_layout(&paths)).await?;
+    let mut other_layout = None;
+    for server in SITE_SERVERS.iter().filter(|s| **s != name) {
+        if let Some(spec) = state.supervisor.active_spec(server).await {
+            let proxied = spec.ports.contains(&site::backend_port(server));
+            if proxied != (layout == site::Layout::Proxied) {
+                other_layout = Some(*server);
+            }
+        }
+    }
+    if let Some(other) = other_layout {
+        return Err(RpcError::new(
+            javal_env_core::rpc::code::PORT_IN_USE,
+            format!(
+                "{other} still runs {} the front proxy and holds port {}; restart {other} too",
+                if layout == site::Layout::Proxied {
+                    "without"
+                } else {
+                    "behind"
+                },
+                site::PROXY_HTTP_PORT
+            ),
+        ));
+    }
+    match layout {
+        site::Layout::Proxied => start_proxy(state).await.map(|_| ()),
+        site::Layout::Direct => {
+            state.proxy.stop().await;
+            Ok(())
+        }
+    }
+}
+
+/// Listen on 80/443 (no-op when already listening; retries HTTPS when its
+/// port was taken before).
 async fn start_proxy(state: &State) -> Result<proxy::Listening, RpcError> {
     let (http, https) = proxy_addrs();
     state.proxy.start(http, https).await.map_err(|e| {
@@ -1304,12 +1347,10 @@ async fn set_settings(
                 problems.push(format!("{server} did not start again: {}", e.message));
             }
         }
-        if !problems.is_empty() {
-            return Err(RpcError::new(
-                javal_env_core::rpc::code::INSTALL_FAILED,
-                format!("setting saved, but {}", problems.join("; ")),
-            ));
-        }
+        // The setting is saved either way; report what did not follow it.
+        let mut after = after;
+        after.warnings = problems;
+        return Ok(after);
     }
     Ok(after)
 }

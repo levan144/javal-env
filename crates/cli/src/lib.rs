@@ -911,6 +911,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     on_off(st.keep_databases_running)
                 );
                 println!("front-proxy             {}", on_off(st.front_proxy));
+                for w in &st.warnings {
+                    eprintln!("warning: {w}");
+                }
             }
             Ok(ExitCode::SUCCESS)
         }

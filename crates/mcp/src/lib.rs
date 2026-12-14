@@ -170,7 +170,8 @@ pub struct AddSiteArg {
     pub domain: Option<String>,
     /// PHP version such as `8.3`; leave out for static files.
     pub php: Option<String>,
-    /// `nginx` (default, ports 80/443) or `apache` (ports 8080/8443).
+    /// `nginx` (default) or `apache`. Both serve on ports 80/443 through the
+    /// front proxy (with the proxy off, Apache uses 8080/8443).
     pub server: Option<String>,
 }
 

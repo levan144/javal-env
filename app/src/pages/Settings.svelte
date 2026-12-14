@@ -42,8 +42,11 @@
       const d = await daemon();
       settings = await d.call<Settings>("settings.set", { front_proxy: on });
       toast("ok", on ? "Front proxy on: sites use ports 80 and 443" : "Front proxy off: each web server uses its own ports");
+      for (const w of settings.warnings ?? []) toast("error", w);
     } catch (e) {
       toast("error", `Saving the setting: ${errorText(e)}`);
+      // Show what was saved, whatever went wrong after.
+      settings = (await get<Settings>("settings", "settings.get")) ?? settings;
     } finally {
       busy = null;
       proxy = await get<ProxyStatus>("proxy", "proxy.status");

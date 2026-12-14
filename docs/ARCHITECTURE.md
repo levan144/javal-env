@@ -633,7 +633,8 @@ between the two layouts, and changing it restarts running web servers.
   keep `https://`.
 - **Headers.** `Host` is kept as the browser sent it. `X-Forwarded-For`, `-Proto`, `-Host`,
   `-Port` and `X-Real-IP` are set, replacing anything the browser sent (the proxy is the
-  first hop). Hop-by-hop headers are removed.
+  first hop). Hop-by-hop headers are removed, and cookies an HTTP/2 browser split into
+  several fields are joined into one `Cookie` header for the HTTP/1.1 backend.
 - **TLS.** An SNI resolver serves each site's certificate from the local CA
   (`tls/sites/<site>.crt`) and the `localhost` certificate for other names. ALPN offers
   HTTP/2 and HTTP/1.1; backends always get HTTP/1.1. WebSocket and other upgrades pass
@@ -641,8 +642,15 @@ between the two layouts, and changing it restarts running web servers.
 - **Lifecycle.** The proxy listens only while at least one site server runs behind it
   (a server is "behind it" when its running spec has its internal port), so 80/443 stay
   free otherwise. Starting such a server binds 80 first: a taken port 80 fails the start
-  with `-32005` (port in use); a taken 443 only turns HTTPS off with a warning. Routes and
-  certificates are rebuilt after every site change and swapped in place.
+  with `-32005` (port in use); a taken 443 only turns HTTPS off with a warning, and the
+  next start or site change tries 443 again. Starting a server whose layout differs from
+  the other running server's (the setting was edited by hand) is refused with `-32005`,
+  since both would want port 80. Turning a web server module off or stopping the last
+  server frees 80/443; stopping the proxy also ends upgraded (WebSocket) connections.
+  Routes and certificates are set as soon as a server starts and rebuilt after every site
+  change, swapped in place. `settings.set` saves `front_proxy` and restarts running web
+  servers; a server that does not come back is reported in `Settings.warnings`, not as an
+  error, since the setting itself was saved.
 - **Answers of its own.** Unknown names go to the first running server's welcome page. A
   site whose server is stopped gets a 503 page naming `jve start <server>`; a server that
   does not answer, a 502 naming `jve logs <server>`.

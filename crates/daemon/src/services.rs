@@ -592,6 +592,10 @@ const NGINX_PROXIED: &str = "\
         {https_backend}  443;
         default  80;
     }
+    map $server_port $javal_env_scheme {
+        {https_backend}  https;
+        default  http;
+    }
     server {
         listen       127.0.0.1:{https_backend} default_server;
         server_name  localhost;

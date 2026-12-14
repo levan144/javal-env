@@ -380,7 +380,8 @@ pub fn nginx_server(
                     // nginx.conf, from the internal port the proxy used.
                     Listen::Proxied => {
                         "        fastcgi_param HTTPS $javal_env_https if_not_empty;\n        \
-                         fastcgi_param SERVER_PORT $javal_env_port;\n"
+                         fastcgi_param SERVER_PORT $javal_env_port;\n        \
+                         fastcgi_param REQUEST_SCHEME $javal_env_scheme;\n"
                     }
                     Listen::Direct(_) => "",
                 },
@@ -714,6 +715,7 @@ mod tests {
         assert!(!proxied.contains(":443") && !proxied.contains("ssl"));
         assert!(proxied.contains("fastcgi_param HTTPS $javal_env_https if_not_empty;"));
         assert!(proxied.contains("fastcgi_param SERVER_PORT $javal_env_port;"));
+        assert!(proxied.contains("fastcgi_param REQUEST_SCHEME $javal_env_scheme;"));
         let up = nginx_upstream("php-8.3", &[20830, 20831]);
         assert!(up.contains("upstream javal_env_php_8_3 {"));
         assert!(up.contains("server 127.0.0.1:20831"));
