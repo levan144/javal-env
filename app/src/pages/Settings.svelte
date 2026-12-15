@@ -219,9 +219,9 @@
       <p class="mt-2 text-xs text-muted">
         {#if proxy.running}
           Running on port {proxy.http_port}{#if proxy.https_port}&nbsp;and {proxy.https_port}{/if}, for
-          {proxy.routes.length} site{proxy.routes.length === 1 ? "" : "s"}.
+          {proxy.routes.length} name{proxy.routes.length === 1 ? "" : "s"}.
         {:else}
-          Starts with Nginx or Apache.
+          Starts with Nginx, Apache or a service with a web page, or when a site has a proxy port or path rules.
         {/if}
       </p>
       {#each proxy.warnings ?? [] as w (w)}

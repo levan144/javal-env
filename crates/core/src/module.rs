@@ -198,11 +198,95 @@ pub struct Manifest {
     /// (`[[actions]]`), such as flushing a cache.
     #[serde(default)]
     pub actions: Vec<ActionDef>,
+    /// Web pages its services serve (`[[web]]`), such as Mailpit's inbox,
+    /// reached through the front proxy at a `.test` name of their own.
+    #[serde(default)]
+    pub web: Vec<WebDef>,
     #[serde(skip)]
     pub origin: Origin,
     /// Setting values in effect (defaults plus the user's choices).
     #[serde(skip)]
     pub values: BTreeMap<String, SettingValue>,
+}
+
+/// Most `[[web]]` pages one module may declare.
+pub const MAX_WEB: usize = 4;
+
+/// A web page a service serves (`[[web]]`). The front proxy gives it its
+/// own name, so the user opens `https://mailpit.test/` instead of
+/// remembering `127.0.0.1:8025`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebDef {
+    /// Host name, ending in `.test` or `.localhost`; `<tool>.test` when not
+    /// given. A user site with the same name wins.
+    #[serde(default)]
+    pub domain: Option<String>,
+    /// Service that serves it; the module's first service when not given.
+    #[serde(default)]
+    pub service: Option<String>,
+    /// Port on `127.0.0.1`; must be one of that service's `ports`. May be
+    /// `"{settings.<key>}"`.
+    pub port: u16,
+    #[serde(default)]
+    pub label: Option<LocalText>,
+}
+
+impl WebDef {
+    pub fn domain_of(&self, m: &Manifest) -> String {
+        self.domain
+            .clone()
+            .unwrap_or_else(|| format!("{}.test", m.tool))
+    }
+
+    pub fn service_of<'a>(&'a self, m: &'a Manifest) -> Option<&'a ServiceTemplate> {
+        match &self.service {
+            Some(name) => m.services.iter().find(|s| &s.name == name),
+            None => m.services.first(),
+        }
+    }
+}
+
+fn check_web(m: &Manifest) -> Result<(), String> {
+    if m.web.len() > MAX_WEB {
+        return Err(format!("at most {MAX_WEB} [[web]] pages"));
+    }
+    let mut domains = std::collections::BTreeSet::new();
+    for w in &m.web {
+        let domain = w.domain_of(m);
+        if !crate::site::is_valid_domain(&domain) {
+            return Err(format!(
+                "web domain `{domain}` must be a lowercase host name ending in {}",
+                crate::site::LOCAL_TLDS.join(" or ")
+            ));
+        }
+        if !domains.insert(domain.clone()) {
+            return Err(format!("web domain `{domain}` is listed twice"));
+        }
+        let Some(service) = w.service_of(m) else {
+            return Err(format!(
+                "web page {domain}: {} has no service{}",
+                m.name,
+                w.service
+                    .as_ref()
+                    .map(|s| format!(" `{s}`"))
+                    .unwrap_or_default()
+            ));
+        };
+        if !service.ports.contains(&w.port) {
+            return Err(format!(
+                "web page {domain}: port {} must be one of service `{}`'s ports",
+                w.port, service.name
+            ));
+        }
+        if crate::site::is_reserved_port(w.port) {
+            return Err(format!(
+                "web page {domain}: port {} is used by the front proxy or a web server",
+                w.port
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Most actions one module may declare.
@@ -603,6 +687,9 @@ impl Manifest {
         if let Some(actions) = table.get_mut("actions") {
             plugin::fill_settings(actions, &values).map_err(bad)?;
         }
+        if let Some(web) = table.get_mut("web") {
+            plugin::fill_web_settings(web, &values).map_err(bad)?;
+        }
         let mut m: Manifest = toml::Value::Table(table)
             .try_into()
             .map_err(|e: toml::de::Error| bad(e.to_string()))?;
@@ -823,6 +910,7 @@ impl Manifest {
             }
         }
         check_actions(&m).map_err(bad)?;
+        check_web(&m).map_err(bad)?;
         if let Origin::Plugin { .. } = m.origin {
             plugin::check_plugin_rules(&m).map_err(bad)?;
         }
@@ -1148,6 +1236,63 @@ creates = "{state}/data"
             .replace("launcher = \"script\"\n", "")
             .replace("-Epath.data", "a&b");
         assert!(Manifest::parse("ok.toml", &exe_args).is_ok());
+    }
+
+    #[test]
+    fn web_pages() {
+        let text = r#"id = "com.example.mail"
+name = "Mail"
+tool = "mail"
+category = "mail"
+[settings.ui]
+type = "port"
+default = 8025
+[[services]]
+name = "mail"
+binary = "mail"
+args = ["--listen", "127.0.0.1:{settings.ui}"]
+ports = [1025, "{settings.ui}"]
+[[web]]
+port = "{settings.ui}"
+"#;
+        let m = Manifest::parse("mail.toml", text).expect("valid");
+        assert_eq!(m.web[0].port, 8025);
+        // Only a page's `port` becomes a number; an env value named `port`
+        // stays text.
+        let env = Manifest::parse(
+            "mail.toml",
+            &text.replace(
+                "[[web]]\n",
+                "[services.env]\nport = \"{settings.ui}\"\n[[web]]\n",
+            ),
+        )
+        .expect("env port");
+        assert_eq!(env.services[0].env["port"], "8025");
+        assert_eq!(m.web[0].domain_of(&m), "mail.test");
+        assert_eq!(
+            m.web[0].service_of(&m).map(|s| s.name.as_str()),
+            Some("mail")
+        );
+        let named = Manifest::parse(
+            "mail.toml",
+            &text.replace(
+                "[[web]]\n",
+                "[[web]]\ndomain = \"inbox.mail.test\"\nservice = \"mail\"\n",
+            ),
+        )
+        .expect("named");
+        assert_eq!(named.web[0].domain_of(&named), "inbox.mail.test");
+        for bad in [
+            text.replace("port = \"{settings.ui}\"", "port = 9999"),
+            text.replace("[[web]]\n", "[[web]]\ndomain = \"mail.com\"\n"),
+            text.replace("[[web]]\n", "[[web]]\nservice = \"other\"\n"),
+            text.replace("[[web]]\n", "[[web]]\nhost = \"x\"\n"),
+            format!("{text}[[web]]\nport = 1025\n"),
+            text.replace("1025, ", "1025, 443, ")
+                .replace("port = \"{settings.ui}\"\n", "port = 443\n"),
+        ] {
+            assert!(Manifest::parse("bad.toml", &bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

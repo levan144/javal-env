@@ -22,6 +22,7 @@ pub mod settings;
 pub mod sites;
 pub mod supervisor;
 pub mod tls;
+pub mod web;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -35,8 +36,8 @@ use javal_env_core::rpc::{
     PluginInstallLocalParams, PluginInstallParams, PluginRemoveParams, PluginSourceAddParams,
     PluginSourceRemoveParams, PluginSourcesResult, PluginsResult, ProxyStatus, RemoveParams,
     Request, Response, RpcError, RunActionParams, ServiceParams, ServicesResult, SettingsPatch,
-    SiteAddParams, SiteParams, SiteRemoved, SitesResult, StatusResult, ToolFilter, TopicsParams,
-    TopicsResult, code, method,
+    SiteAddParams, SiteParams, SiteRemoved, SiteRoutesParams, SitesResult, StatusResult,
+    ToolFilter, TopicsParams, TopicsResult, code, method,
 };
 use javal_env_core::site;
 use serde::de::DeserializeOwned;
@@ -137,6 +138,10 @@ pub async fn serve(mut listener: Listener, state: Arc<State>) -> Result<(), IpcE
         let st = hosts::sync(&paths, &startup.helper()).await;
         if st.supported && !st.helper {
             info!(reason = ?st.warnings, "site names not synced to the hosts file");
+        }
+        // App sites need the front proxy from the start.
+        for p in sync_proxy(&startup).await {
+            warn!(problem = %p, "front proxy at startup");
         }
     });
     loop {
@@ -432,6 +437,10 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
                     }
                     if let Ok(m) = &r {
                         sites_after_tool_change(state, &m.tool).await;
+                        // Its web pages gain or lose their names.
+                        if !m.web.is_empty() {
+                            web_pages_changed(state).await;
+                        }
                     }
                     r.and_then(to_value)
                 }
@@ -499,6 +508,21 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
                         // Drops the name; nothing to say if the helper is absent.
                         hosts::sync(&state.paths, &state.helper()).await;
                         to_value(SiteRemoved { warnings })
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        },
+        method::SITES_SET_ROUTES => match params::<SiteRoutesParams>(req.params) {
+            Ok(p) => {
+                let _guard = state.changes.lock().await;
+                let paths = state.paths.clone();
+                match blocking(move || sites::set_routes(&paths, &p.name, p.routes)).await {
+                    // Only the proxy reads path rules; servers are untouched.
+                    Ok(mut info) => {
+                        info.warnings.extend(sync_proxy(state).await);
+                        to_value(info)
                     }
                     Err(e) => Err(e),
                 }
@@ -594,16 +618,22 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
                 let id = p.id.clone();
                 match blocking(move || plugins::service_names(&paths, &id)).await {
                     Ok(services) => {
+                        let pages_before = web_pages(state).await;
+                        let had_pages = pages_before.iter().any(|pg| pg.module == p.id);
                         for s in &services {
                             state.supervisor.stop(s).await;
                         }
                         let paths = state.paths.clone();
                         let shim = state.shim_exe.clone();
-                        blocking(move || {
+                        let r = blocking(move || {
                             plugins::remove(&paths, shim.as_deref(), &p.id, p.purge, &services)
                         })
-                        .await
-                        .and_then(to_value)
+                        .await;
+                        // Its services stopped even if the removal failed.
+                        if had_pages || web_pages(state).await != pages_before {
+                            web_pages_changed(state).await;
+                        }
+                        r.and_then(to_value)
                     }
                     Err(e) => Err(e),
                 }
@@ -798,6 +828,7 @@ async fn install_plugin(
     from: PluginFrom,
 ) -> Result<javal_env_core::rpc::PluginInfo, RpcError> {
     let guard = state.changes.lock().await;
+    let pages_before = web_pages(state).await;
     let paths = state.paths.clone();
     let (old, m, from) = blocking(move || {
         let (m, _) = match &from {
@@ -829,6 +860,9 @@ async fn install_plugin(
         }
     })
     .await;
+    if web_pages(state).await != pages_before {
+        web_pages_changed(state).await;
+    }
     drop(guard);
     if was_running.is_empty() {
         return result;
@@ -862,10 +896,15 @@ async fn set_module_settings(
     p: ModuleSettingsPatch,
 ) -> Result<javal_env_core::rpc::ModuleSettings, RpcError> {
     let guard = state.changes.lock().await;
+    let pages_before = web_pages(state).await;
     let paths = state.paths.clone();
     let (mut out, services) =
         blocking(move || plugins::set_settings(&paths, &p.module, &p.values)).await?;
     let running = running_of(state, &services).await;
+    // A page's port or name may come from a setting.
+    if web_pages(state).await != pages_before {
+        web_pages_changed(state).await;
+    }
     drop(guard);
     for s in running {
         match service_action(state, method::SERVICES_RESTART, &s).await {
@@ -904,15 +943,26 @@ async fn service_action(
         }
     } else {
         let serves_sites = SITE_SERVERS.contains(&name);
+        // Site servers and services with a web page sit behind the proxy.
+        let behind_proxy = serves_sites || {
+            let (paths, owned) = (state.paths.clone(), name.to_owned());
+            blocking(move || web::pages(&paths))
+                .await
+                .is_ok_and(|pages| pages.iter().any(|p| p.service == owned))
+        };
         if action != method::SERVICES_START {
             state.supervisor.stop(name).await;
             // A restart lines the pools and the proxy up when it starts again.
-            if serves_sites && action == method::SERVICES_STOP {
-                for p in sync_pools(state, None).await {
-                    warn!(problem = %p, "PHP pools after stopping {name}");
+            if action == method::SERVICES_STOP {
+                if serves_sites {
+                    for p in sync_pools(state, None).await {
+                        warn!(problem = %p, "PHP pools after stopping {name}");
+                    }
                 }
-                for p in sync_proxy(state).await {
-                    warn!(problem = %p, "front proxy after stopping {name}");
+                if behind_proxy {
+                    for p in sync_proxy(state).await {
+                        warn!(problem = %p, "front proxy after stopping {name}");
+                    }
                 }
             }
         }
@@ -951,7 +1001,7 @@ async fn service_action(
                     .map_err(|e| rpc_err(services::map_supervise(e)))?;
                 // Routes and certificates now, so the proxy does not answer
                 // "no such site" while the server comes up.
-                if serves_sites {
+                if behind_proxy {
                     problems.extend(sync_proxy(state).await);
                 }
                 Ok::<_, RpcError>((targets, problems))
@@ -967,6 +1017,8 @@ async fn service_action(
                         for p in sync_pools(state, None).await {
                             warn!(problem = %p, "PHP pools after {name} did not start");
                         }
+                    }
+                    if behind_proxy {
                         for p in sync_proxy(state).await {
                             warn!(problem = %p, "front proxy after {name} did not start");
                         }
@@ -1121,6 +1173,28 @@ async fn sites_after_tool_change(state: &State, tool: &str) {
     }
 }
 
+/// The module web pages now; empty when they cannot be read.
+async fn web_pages(state: &State) -> Vec<web::Page> {
+    let paths = state.paths.clone();
+    blocking(move || web::pages(&paths))
+        .await
+        .unwrap_or_default()
+}
+
+/// After module web pages came or went (a module switched, a plugin
+/// installed, removed or given new settings): new names for the proxy and
+/// the hosts file. Problems are logged; the change already happened. Call
+/// with the change lock held.
+async fn web_pages_changed(state: &State) {
+    for p in sync_proxy(state).await {
+        warn!(problem = %p, "front proxy after a web page change");
+    }
+    let st = hosts::sync(&state.paths, &state.helper()).await;
+    for w in st.warnings {
+        warn!(problem = %w, "hosts after a web page change");
+    }
+}
+
 /// After a site change: if a web server runs, rewrite its site files,
 /// line up the PHP pools and reload it. Returns what went wrong.
 async fn apply_sites(state: &State) -> Vec<String> {
@@ -1163,7 +1237,6 @@ async fn apply_sites(state: &State) -> Vec<String> {
     if !reload.is_empty() {
         problems.extend(sync_pools(state, None).await);
     }
-    let any = !reload.is_empty();
     for spec in reload {
         let pid = match state.supervisor.status(&spec.name).await {
             Status::Running { pid, .. } => Some(pid),
@@ -1173,10 +1246,9 @@ async fn apply_sites(state: &State) -> Vec<String> {
             problems.push(e.to_string());
         }
     }
-    // New names and certificates for the proxy.
-    if any {
-        problems.extend(sync_proxy(state).await);
-    }
+    // New names and certificates for the proxy; app sites need it even with
+    // no web server running.
+    problems.extend(sync_proxy(state).await);
     problems
 }
 
@@ -1255,24 +1327,60 @@ async fn start_proxy(state: &State) -> Result<proxy::Listening, RpcError> {
     })
 }
 
-/// Make the front proxy match the site servers behind it: stopped when
-/// none runs, otherwise listening with current routes and certificates.
+/// Make the front proxy match what needs it (site servers behind it,
+/// running services with a web page, app sites, path rules): stopped when
+/// nothing does, otherwise listening with current routes and certificates.
 /// Returns problems (HTTPS off, a site file that does not load).
 async fn sync_proxy(state: &State) -> Vec<String> {
     let running = proxied_servers(state).await;
-    if running.is_empty() {
+    let paths = state.paths.clone();
+    let mut problems = Vec::new();
+    // App sites, path rules (which work while their site's server is
+    // stopped) and module web pages need the proxy too, but only while the
+    // setting is on; site servers already behind it keep it either way.
+    let others = blocking(move || {
+        if services::site_layout(&paths)? != site::Layout::Proxied {
+            return Ok((false, Vec::new()));
+        }
+        let apps = sites::load_sites(&paths)?
+            .iter()
+            .any(|s| s.is_app() || !s.routes.is_empty());
+        let pages: Vec<String> = web::pages(&paths)?
+            .into_iter()
+            .filter(|p| p.problem.is_none())
+            .map(|p| p.service)
+            .collect();
+        Ok((apps, pages))
+    })
+    .await;
+    let (apps, page_services) = match others {
+        Ok(v) => v,
+        Err(e) => {
+            problems.push(format!("front proxy routes not updated: {}", e.message));
+            (false, Vec::new())
+        }
+    };
+    let mut services = Vec::new();
+    for name in page_services {
+        if !services.contains(&name) && state.supervisor.active_spec(&name).await.is_some() {
+            services.push(name);
+        }
+    }
+    if running.is_empty() && !apps && services.is_empty() {
         state.proxy.stop().await;
-        return Vec::new();
+        return problems;
     }
     let paths = state.paths.clone();
-    let mut problems = match blocking(move || proxy::plan(&paths, &running)).await {
-        Ok(plan) => {
-            state.proxy.set_routes(plan.routes);
-            state.proxy.set_tls(plan.tls);
-            plan.warnings
-        }
-        Err(e) => vec![format!("front proxy routes not updated: {}", e.message)],
-    };
+    problems.extend(
+        match blocking(move || proxy::plan(&paths, &running, &services)).await {
+            Ok(plan) => {
+                state.proxy.set_routes(plan.routes);
+                state.proxy.set_tls(plan.tls);
+                plan.warnings
+            }
+            Err(e) => vec![format!("front proxy routes not updated: {}", e.message)],
+        },
+    );
     match start_proxy(state).await {
         Ok(l) if l.https.is_none() => problems.push(format!(
             "port {} is in use by another program, so sites are served over HTTP only",
@@ -1350,6 +1458,11 @@ async fn set_settings(
                 problems.push(format!("{server} did not start again: {}", e.message));
             }
         }
+        // App sites and web pages follow the setting even with no server;
+        // web page names come and go with it.
+        problems.extend(sync_proxy(state).await);
+        let _guard = state.changes.lock().await;
+        hosts::sync(&state.paths, &state.helper()).await;
         // The setting is saved either way; report what did not follow it.
         let mut after = after;
         after.warnings = problems;

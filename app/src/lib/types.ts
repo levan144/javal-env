@@ -16,10 +16,20 @@ export interface ServiceInfo {
   log: string;
 }
 
+/** A path rule: `path` and everything below it go to `port` on 127.0.0.1. */
+export interface PathRoute {
+  path: string;
+  port: number;
+}
+
 export interface SiteInfo {
   name: string;
   domain: string;
+  /** Empty for an app site. */
   root: string;
+  /** App site: the port on 127.0.0.1 the front proxy sends it to. */
+  proxy?: number;
+  routes?: PathRoute[];
   php?: string;
   php_version?: string;
   pool?: string;
@@ -32,7 +42,11 @@ export interface SiteInfo {
 
 export interface SiteAddParams {
   name: string;
+  /** Empty for an app site (`proxy`). */
   root: string;
+  proxy?: number;
+  /** Left out, a replaced site keeps its path rules. */
+  routes?: PathRoute[];
   domain?: string;
   php?: string;
   server?: string;
@@ -89,6 +103,18 @@ export interface ModuleInfo {
   installed: string[];
   /** Comes from a plugin rather than this build. */
   plugin?: boolean;
+  /** Web pages its services serve, reached through the front proxy. */
+  web?: WebPage[];
+}
+
+export interface WebPage {
+  domain: string;
+  url: string;
+  service: string;
+  port: number;
+  label?: string;
+  /** Why its name does not reach it right now. */
+  problem?: string;
 }
 
 export interface AvailableTool {
@@ -142,9 +168,13 @@ export interface Settings {
 /** One name the front proxy forwards (`proxy.status`). */
 export interface ProxyRoute {
   domain: string;
+  /** `site`, `app` or `web`. */
+  kind?: string;
+  /** `nginx`, `apache`, a web page's service, or `app`. */
   server: string;
-  /** Internal port; absent while that server is not running. */
+  /** Port it goes to; absent while that server or service is not running. */
   port?: number;
+  paths?: PathRoute[];
 }
 
 export interface ProxyStatus {
@@ -173,6 +203,8 @@ export interface PluginPermissions {
   services: string[];
   keeps_running: boolean;
   setup_steps: number;
+  /** Names its web pages get through the front proxy. */
+  web?: string[];
 }
 
 /** An installed plugin (`plugins.list`). */

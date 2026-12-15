@@ -135,3 +135,70 @@ async fn disabling_php_stops_pools() {
     assert!(r.error.is_none(), "{r:?}");
     assert!(state.supervisor().names().await.is_empty());
 }
+
+#[tokio::test]
+async fn path_rules_through_rpc() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let paths = Paths::under(tmp.path());
+    // With the proxy off nothing binds ports 80/443 in this test.
+    std::fs::create_dir_all(paths.config_dir()).expect("config dir");
+    std::fs::write(paths.config_file(), "[services]\nfront_proxy = false\n").expect("config");
+    let state = State::new("test".into(), paths.clone(), None);
+    let www = tmp.path().join("www");
+    std::fs::create_dir_all(&www).expect("www");
+    let add = json!({"name": "shop", "root": www.display().to_string()});
+    let r = call(&state, method::SITES_ADD, add.clone()).await;
+    assert!(r.error.is_none(), "{r:?}");
+
+    let rules = json!({"name": "shop", "routes": [{"path": "/socket", "port": 6001}]});
+    let r = call(&state, method::SITES_SET_ROUTES, rules).await;
+    let info: SiteInfo = serde_json::from_value(r.result.clone().expect("result")).expect("info");
+    assert_eq!(info.routes.len(), 1);
+    assert!(
+        info.warnings
+            .iter()
+            .any(|w| w.contains("front proxy is off")),
+        "{:?}",
+        info.warnings
+    );
+
+    // Adding the site again keeps its rules unless new ones are given.
+    let r = call(&state, method::SITES_ADD, add.clone()).await;
+    let info: SiteInfo = serde_json::from_value(r.result.clone().expect("result")).expect("info");
+    assert_eq!(info.routes[0].port, 6001, "kept");
+    let mut cleared = add;
+    cleared["routes"] = json!([]);
+    let r = call(&state, method::SITES_ADD, cleared).await;
+    let info: SiteInfo = serde_json::from_value(r.result.clone().expect("result")).expect("info");
+    assert!(info.routes.is_empty(), "cleared");
+
+    for bad in [
+        json!({"name": "nope", "routes": []}),
+        json!({"name": "shop", "routes": [{"path": "socket", "port": 6001}]}),
+        json!({"name": "shop", "routes": [{"path": "/x", "port": 443}]}),
+    ] {
+        let r = call(&state, method::SITES_SET_ROUTES, bad.clone()).await;
+        assert!(r.error.is_some(), "{bad}");
+    }
+    let r = call(
+        &state,
+        method::SITES_SET_ROUTES,
+        json!({"name": "nope", "routes": []}),
+    )
+    .await;
+    assert_eq!(r.error.as_ref().map(|e| e.code), Some(code::NOT_FOUND));
+
+    // An app site needs no folder.
+    let r = call(
+        &state,
+        method::SITES_ADD,
+        json!({"name": "api", "proxy": 3000}),
+    )
+    .await;
+    let info: SiteInfo = serde_json::from_value(r.result.clone().expect("result")).expect("info");
+    assert_eq!(
+        (info.proxy, info.server.as_str(), info.root.as_str()),
+        (Some(3000), "app", "")
+    );
+    assert_eq!(info.url, "http://api.test/");
+}

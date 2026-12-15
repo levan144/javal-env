@@ -24,7 +24,8 @@ use javal_env_core::rpc::{
     PluginSourceAddParams, PluginSourceRemoveParams, PluginSourcesResult, PluginsAvailableResult,
     PluginsResult, ProxyStatus, RemoveParams, RunActionParams, ServiceInfo, ServiceParams,
     ServicesResult, Settings, SettingsPatch, SiteAddParams, SiteInfo, SiteParams, SiteRemoved,
-    SitesResult, StatusResult, TlsStatus, ToolFilter, TopicsParams, method, topic,
+    SiteRoutesParams, SitesResult, StatusResult, TlsStatus, ToolFilter, TopicsParams, method,
+    topic,
 };
 use serde_json::Value;
 
@@ -361,10 +362,36 @@ enum SiteCmd {
         /// through the front proxy (Apache on 8080/8443 when it is off).
         #[arg(long, value_parser = ["nginx", "apache"])]
         server: Option<String>,
+        /// App site: send every request to this port on 127.0.0.1 (a Node,
+        /// Go or Python dev server) instead of serving a folder. Needs the
+        /// front proxy.
+        #[arg(long, conflicts_with_all = ["path", "php", "server"])]
+        proxy: Option<u16>,
     },
     /// Remove a site (its files are not touched).
     #[command(alias = "rm")]
     Remove { name: String },
+    /// Path rules: send a path of a site to another local port, such as a
+    /// WebSocket server (served by the front proxy).
+    #[command(subcommand)]
+    Route(RouteCmd),
+}
+
+#[derive(Debug, Subcommand)]
+enum RouteCmd {
+    /// Show a site's path rules.
+    #[command(alias = "ls")]
+    List { site: String },
+    /// Send `path` and everything below it to `port` on 127.0.0.1 (adding
+    /// a path again changes its port).
+    Add {
+        site: String,
+        path: String,
+        port: u16,
+    },
+    /// Remove the rule for `path`.
+    #[command(alias = "rm")]
+    Remove { site: String, path: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -561,6 +588,14 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         m.name,
                         m.category,
                     );
+                    if m.enabled {
+                        for w in &m.web {
+                            match &w.problem {
+                                None => println!("    web {}", w.url),
+                                Some(p) => println!("    web 127.0.0.1:{} ({p})", w.port),
+                            }
+                        }
+                    }
                 }
             }
             Ok(ExitCode::SUCCESS)
@@ -586,6 +621,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 println!("{}", serde_json::to_string(&m)?);
             } else if on {
                 println!("{} is on", m.name);
+                for w in m.web.iter().filter(|w| w.problem.is_none()) {
+                    println!("web page {} once `jve start {}` runs", w.url, w.service);
+                }
                 if m.installed.is_empty() {
                     println!("no version installed yet; try `jve install {}`", m.tool);
                 }
@@ -785,25 +823,85 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     php,
                     domain,
                     server,
+                    proxy,
                 },
         } => {
-            let folder = match path {
-                Some(p) => p,
-                None => std::env::current_dir()?,
+            let root = if proxy.is_some() {
+                String::new()
+            } else {
+                let folder = match path {
+                    Some(p) => p,
+                    None => std::env::current_dir()?,
+                };
+                // The daemon may run with another working folder.
+                std::path::absolute(&folder)?.display().to_string()
             };
-            // The daemon may run with another working folder.
-            let folder = std::path::absolute(&folder)?;
             let mut c = client(&endpoint).await?;
             let s: SiteInfo = c
                 .call_as(
                     method::SITES_ADD,
                     serde_json::to_value(SiteAddParams {
                         name,
-                        root: folder.display().to_string(),
+                        root,
                         domain,
                         php,
                         server,
+                        proxy,
+                        // Adding again replaces the site; the daemon keeps
+                        // its path rules.
+                        routes: None,
                     })?,
+                )
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&s)?);
+            } else {
+                print_site(&s);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Site {
+            action: SiteCmd::Route(action),
+        } => {
+            let mut c = client(&endpoint).await?;
+            let site = match &action {
+                RouteCmd::List { site }
+                | RouteCmd::Add { site, .. }
+                | RouteCmd::Remove { site, .. } => site.clone(),
+            };
+            let list: SitesResult = c
+                .call_as(method::SITES_LIST, serde_json::Value::Null)
+                .await?;
+            let Some(current) = list.sites.into_iter().find(|s| s.name == site) else {
+                anyhow::bail!("no site named `{site}`");
+            };
+            let routes = match action {
+                RouteCmd::List { .. } => {
+                    if cli.json {
+                        println!("{}", serde_json::to_string(&current.routes)?);
+                    } else if current.routes.is_empty() {
+                        println!("{site} has no path rules");
+                    } else {
+                        for r in &current.routes {
+                            println!("{:<24} -> 127.0.0.1:{}", r.path, r.port);
+                        }
+                    }
+                    return Ok(ExitCode::SUCCESS);
+                }
+                RouteCmd::Add { path, port, .. } => edit_routes(current.routes, &path, Some(port)),
+                RouteCmd::Remove { path, .. } => {
+                    let before = current.routes.len();
+                    let after = edit_routes(current.routes, &path, None);
+                    if after.len() == before {
+                        anyhow::bail!("{site} has no path rule for {path}");
+                    }
+                    after
+                }
+            };
+            let s: SiteInfo = c
+                .call_as(
+                    method::SITES_SET_ROUTES,
+                    serde_json::to_value(SiteRoutesParams { name: site, routes })?,
                 )
                 .await?;
             if cli.json {
@@ -939,7 +1037,10 @@ fn proxy_text(st: &ProxyStatus) -> String {
              (turn on with `jve settings --front-proxy on`)\n",
         );
     } else if !st.running {
-        out.push_str("front proxy is on; it listens while Nginx or Apache runs\n");
+        out.push_str(
+            "front proxy is on; it listens while Nginx, Apache or a service with a web page \
+             runs, or a site has a proxy port or path rules\n",
+        );
     } else {
         let port = |p: Option<u16>| p.map_or_else(|| "off".to_owned(), |p| p.to_string());
         out.push_str(&format!(
@@ -949,11 +1050,18 @@ fn proxy_text(st: &ProxyStatus) -> String {
         ));
         let width = st.routes.iter().map(|r| r.domain.len()).max().unwrap_or(0);
         for r in &st.routes {
-            let target = match r.port {
-                Some(p) => format!("{} (127.0.0.1:{p})", r.server),
-                None => format!("{} (not running)", r.server),
+            let target = match (r.kind.as_str(), r.port) {
+                ("app", Some(p)) => format!("app (127.0.0.1:{p})"),
+                (_, Some(p)) => format!("{} (127.0.0.1:{p})", r.server),
+                (_, None) => format!("{} (not running)", r.server),
             };
             out.push_str(&format!("  {:width$}  -> {target}\n", r.domain));
+            for p in &r.paths {
+                out.push_str(&format!(
+                    "  {:width$}     {} -> 127.0.0.1:{}\n",
+                    "", p.path, p.port
+                ));
+            }
         }
     }
     for w in &st.warnings {
@@ -1313,6 +1421,9 @@ fn permissions_text(m: &javal_env_core::rpc::PluginPermissions) -> String {
             m.actions.join(", ")
         ));
     }
+    if !m.web.is_empty() {
+        out.push(format!("  serves a web page at {}", m.web.join(", ")));
+    }
     if out.is_empty() {
         out.push("  no services, commands or ports".to_owned());
     }
@@ -1507,18 +1618,44 @@ fn print_tls(st: &TlsStatus) {
     println!("trusted     {trusted}");
 }
 
+/// Path rules with the rule for `path` set to `port`, or removed when
+/// `port` is `None`. Paths compare without a trailing `/`.
+fn edit_routes(
+    mut routes: Vec<javal_env_core::site::PathRoute>,
+    path: &str,
+    port: Option<u16>,
+) -> Vec<javal_env_core::site::PathRoute> {
+    let key = |p: &str| p.trim_end_matches('/').to_owned();
+    routes.retain(|r| key(&r.path) != key(path));
+    if let Some(port) = port {
+        routes.push(javal_env_core::site::PathRoute {
+            path: path.to_owned(),
+            port,
+        });
+    }
+    routes
+}
+
 fn print_site(s: &SiteInfo) {
-    let php = match (&s.php_version, &s.php) {
-        (Some(v), _) => format!("php {v}"),
-        (None, Some(r)) => format!("php {r}?"),
-        (None, None) => "static".to_owned(),
+    let php = match (&s.php_version, &s.php, s.proxy) {
+        (_, _, Some(_)) => "app".to_owned(),
+        (Some(v), _, _) => format!("php {v}"),
+        (None, Some(r), _) => format!("php {r}?"),
+        (None, None, None) => "static".to_owned(),
     };
-    println!("{:<16} {:<32} {:<12} {}", s.name, s.url, php, s.root);
+    let target = match s.proxy {
+        Some(port) => format!("-> 127.0.0.1:{port}"),
+        None => s.root.clone(),
+    };
+    println!("{:<16} {:<32} {:<12} {target}", s.name, s.url, php);
     if !s.https_url.is_empty() {
         println!("{:<16} {}", "", s.https_url);
     }
     if let Some(m) = &s.module {
         println!("{:<16} built in, from module {m}", "");
+    }
+    for r in &s.routes {
+        println!("{:<16} {} -> 127.0.0.1:{}", "", r.path, r.port);
     }
     for w in &s.warnings {
         println!("  warning: {w}");
@@ -1886,19 +2023,33 @@ mod tests {
             enabled: true,
             ..ProxyStatus::default()
         };
-        assert!(proxy_text(&st).contains("listens while Nginx or Apache runs"));
+        assert!(proxy_text(&st).contains("listens while Nginx, Apache"));
         st.running = true;
         st.http_port = Some(80);
         st.routes = vec![
             javal_env_core::rpc::ProxyRoute {
                 domain: "shop.test".into(),
+                kind: "site".into(),
                 server: "nginx".into(),
                 port: Some(18080),
+                paths: vec![javal_env_core::site::PathRoute {
+                    path: "/socket".into(),
+                    port: 6001,
+                }],
             },
             javal_env_core::rpc::ProxyRoute {
                 domain: "legacy.test".into(),
+                kind: "site".into(),
                 server: "apache".into(),
                 port: None,
+                paths: Vec::new(),
+            },
+            javal_env_core::rpc::ProxyRoute {
+                domain: "api.test".into(),
+                kind: "app".into(),
+                server: "app".into(),
+                port: Some(3000),
+                paths: Vec::new(),
             },
         ];
         let text = proxy_text(&st);
@@ -1908,6 +2059,8 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("apache (not running)"));
+        assert!(text.contains("/socket -> 127.0.0.1:6001"), "{text}");
+        assert!(text.contains("app (127.0.0.1:3000)"), "{text}");
         st.enabled = false;
         assert!(proxy_text(&st).contains("front proxy is off"));
     }
@@ -1970,14 +2123,52 @@ mod tests {
     }
 
     #[test]
+    fn route_edits() {
+        let r = |path: &str, port| javal_env_core::site::PathRoute {
+            path: path.into(),
+            port,
+        };
+        let routes = edit_routes(vec![r("/a", 1)], "/b", Some(2));
+        assert_eq!(routes, vec![r("/a", 1), r("/b", 2)]);
+        let routes = edit_routes(routes, "/a/", Some(3));
+        assert_eq!(routes, vec![r("/b", 2), r("/a/", 3)], "same path, new port");
+        assert_eq!(edit_routes(routes, "/a", None), vec![r("/b", 2)]);
+    }
+
+    #[test]
     fn site_commands_parse() {
         let c = Cli::try_parse_from(["jve", "site", "add", "shop", "C:/www/shop", "--php", "8.3"])
             .expect("add");
         assert!(matches!(
             c.command,
-            Cmd::Site { action: SiteCmd::Add { name, php: Some(p), path: Some(_), domain: None, server: None } }
+            Cmd::Site { action: SiteCmd::Add { name, php: Some(p), path: Some(_), domain: None, server: None, proxy: None } }
                 if name == "shop" && p == "8.3"
         ));
+        let c = Cli::try_parse_from(["jve", "site", "add", "api", "--proxy", "3000"]).expect("app");
+        assert!(matches!(
+            c.command,
+            Cmd::Site {
+                action: SiteCmd::Add {
+                    proxy: Some(3000),
+                    path: None,
+                    ..
+                }
+            }
+        ));
+        assert!(
+            Cli::try_parse_from(["jve", "site", "add", "api", "/www", "--proxy", "3000"]).is_err(),
+            "a folder or a port, not both"
+        );
+        let c = Cli::try_parse_from(["jve", "site", "route", "add", "shop", "/socket", "6001"])
+            .expect("route add");
+        assert!(matches!(
+            c.command,
+            Cmd::Site {
+                action: SiteCmd::Route(RouteCmd::Add { port: 6001, .. })
+            }
+        ));
+        assert!(Cli::try_parse_from(["jve", "site", "route", "rm", "shop", "/socket"]).is_ok());
+        assert!(Cli::try_parse_from(["jve", "site", "route", "ls", "shop"]).is_ok());
         let c = Cli::try_parse_from(["jve", "site", "rm", "shop"]).expect("rm");
         assert!(matches!(
             c.command,

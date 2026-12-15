@@ -1,7 +1,7 @@
 api = 1
 id = "ge.javal.env.mailpit"
 name = "Mailpit"
-version = "0.1.0"
+version = "0.2.0"
 tool = "mailpit"
 category = "mail"
 author = "Javal Env"
@@ -21,7 +21,7 @@ default = 1025
 [settings.http_port]
 type = "port"
 label = "Web inbox port"
-description = "Open http://127.0.0.1:<port> to read caught mail."
+description = "Read caught mail at https://mailpit.test/ (or http://127.0.0.1:<port>)."
 default = 8025
 
 [settings.max_messages]
@@ -45,3 +45,8 @@ args = [
     "--disable-version-check",
 ]
 ports = ["{settings.smtp_port}", "{settings.http_port}"]
+
+# The inbox at https://mailpit.test/ through the front proxy.
+[[web]]
+port = "{settings.http_port}"
+label = "Inbox"

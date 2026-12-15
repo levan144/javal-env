@@ -32,7 +32,7 @@ use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabiliti
 use rmcp::{
     ErrorData as McpError, ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// How much an agent may do.
@@ -75,7 +75,7 @@ impl std::str::FromStr for Level {
 
 /// Level each tool needs. A tool missing here needs [`Level::Full`], so a
 /// new tool is never offered at a lower level by mistake.
-const NEEDS: [(&str, Level); 40] = [
+const NEEDS: [(&str, Level); 41] = [
     ("status", Level::Read),
     ("list_services", Level::Read),
     ("service_logs", Level::Read),
@@ -96,6 +96,7 @@ const NEEDS: [(&str, Level); 40] = [
     ("restart_service", Level::Change),
     ("add_site", Level::Change),
     ("remove_site", Level::Change),
+    ("set_site_routes", Level::Change),
     ("enable_module", Level::Change),
     ("disable_module", Level::Change),
     ("install_version", Level::Change),
@@ -164,8 +165,9 @@ pub struct LogsArg {
 pub struct AddSiteArg {
     /// Short name: lowercase letters, digits and `-`. The site opens at `<name>.test`.
     pub name: String,
-    /// Absolute path of the folder to serve (for Laravel, its `public` folder).
-    pub root: String,
+    /// Absolute path of the folder to serve (for Laravel, its `public`
+    /// folder). Leave out for an app site (`proxy`).
+    pub root: Option<String>,
     /// Other domain ending in `.test` or `.localhost`.
     pub domain: Option<String>,
     /// PHP version such as `8.3`; leave out for static files.
@@ -173,6 +175,26 @@ pub struct AddSiteArg {
     /// `nginx` (default) or `apache`. Both serve on ports 80/443 through the
     /// front proxy (with the proxy off, Apache uses 8080/8443).
     pub server: Option<String>,
+    /// App site: send every request to this port on 127.0.0.1 (a Node, Go
+    /// or Python dev server) instead of serving a folder. Leave out `root`,
+    /// `php` and `server`. Needs the front proxy.
+    pub proxy: Option<u16>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SiteRoutesArg {
+    /// Site name as `list_sites` shows it.
+    pub name: String,
+    /// The whole new list (empty removes all). Each sends a path and
+    /// everything below it to a port on 127.0.0.1, path unchanged.
+    pub routes: Vec<RouteArg>,
+}
+
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RouteArg {
+    /// Starts with `/`, such as `/socket` or `/api`.
+    pub path: String,
+    pub port: u16,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1320,7 +1342,7 @@ impl JavalEnvMcp {
     }
 
     #[tool(
-        description = "Serve a folder as a local site at <name>.test (HTTP and HTTPS), optionally with PHP. Returns its URLs. A site with the same name is replaced (check list_sites first).",
+        description = "Serve a folder as a local site at <name>.test (HTTP and HTTPS), optionally with PHP, or give a dev server on a local port a .test name (proxy). Returns its URLs. A site with the same name is replaced; its path rules are kept (check list_sites first).",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -1334,9 +1356,31 @@ impl JavalEnvMcp {
     ) -> Result<CallToolResult, McpError> {
         let params = json!({
             "name": a.name, "root": a.root, "domain": a.domain, "php": a.php, "server": a.server,
+            "proxy": a.proxy,
         });
         self.simple("add_site", method::SITES_ADD, strip_nulls(params))
             .await
+    }
+
+    #[tool(
+        description = "Replace a site's path rules: each sends a path (and everything below it) to another port on 127.0.0.1, such as /socket to a WebSocket server on 6001. Served by the front proxy. Read the current rules with list_sites first.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn set_site_routes(
+        &self,
+        Parameters(a): Parameters<SiteRoutesArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.simple(
+            "set_site_routes",
+            method::SITES_SET_ROUTES,
+            json!({ "name": a.name, "routes": a.routes }),
+        )
+        .await
     }
 
     #[tool(

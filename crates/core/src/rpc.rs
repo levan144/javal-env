@@ -78,6 +78,9 @@ pub mod method {
     /// Remove a site ([`super::SiteParams`]); reloads the web server when it runs.
     /// Returns [`super::SiteRemoved`].
     pub const SITES_REMOVE: &str = "sites.remove";
+    /// Replace a site's path rules ([`super::SiteRoutesParams`]), which the
+    /// front proxy serves. Returns [`super::SiteInfo`].
+    pub const SITES_SET_ROUTES: &str = "sites.set_routes";
     /// Global settings. Returns [`super::Settings`].
     pub const SETTINGS_GET: &str = "settings.get";
     /// Change settings: params [`super::SettingsPatch`] (missing fields stay
@@ -348,6 +351,27 @@ pub struct ModuleInfo {
     /// Whether the module comes from a plugin rather than this build.
     #[serde(default)]
     pub plugin: bool,
+    /// Web pages its services serve (`[[web]]`), reached through the front
+    /// proxy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub web: Vec<WebPage>,
+}
+
+/// One `[[web]]` page of a module.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebPage {
+    pub domain: String,
+    /// `https://<domain>/`.
+    pub url: String,
+    pub service: String,
+    /// Port on `127.0.0.1` the service serves it on.
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Why it cannot be opened through its name right now (front proxy
+    /// off, a site uses the same name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -378,6 +402,9 @@ pub struct PluginPermissions {
     /// Commands the user can run on demand (`[[actions]]`), by id.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<String>,
+    /// Host names its web pages get through the front proxy (`[[web]]`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub web: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -813,7 +840,15 @@ fn default_server() -> String {
 pub struct SiteInfo {
     pub name: String,
     pub domain: String,
+    /// Folder it serves; empty for an app site.
+    #[serde(default)]
     pub root: String,
+    /// App site: the port on `127.0.0.1` the front proxy sends it to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<u16>,
+    /// Path rules: paths the front proxy sends to other local ports.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<crate::site::PathRoute>,
     /// PHP version request as stored (`8.3`), if the site uses PHP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub php: Option<String>,
@@ -847,11 +882,21 @@ pub struct SitesResult {
     pub sites: Vec<SiteInfo>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SiteAddParams {
     pub name: String,
-    /// Absolute folder to serve.
+    /// Absolute folder to serve; leave empty for an app site (`proxy`).
+    #[serde(default)]
     pub root: String,
+    /// App site: send every request to this port on `127.0.0.1` (a Node,
+    /// Go or Python dev server) instead of serving a folder. Needs the
+    /// front proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<u16>,
+    /// Path rules (`/socket` to port 6001); need the front proxy. Left out,
+    /// a site that is replaced keeps its rules; `[]` removes them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routes: Option<Vec<crate::site::PathRoute>>,
     /// Defaults to `<name>.test`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
@@ -866,6 +911,14 @@ pub struct SiteAddParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SiteParams {
     pub name: String,
+}
+
+/// Params of `sites.set_routes`: the whole new list (empty removes all).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteRoutesParams {
+    pub name: String,
+    #[serde(default)]
+    pub routes: Vec<crate::site::PathRoute>,
 }
 
 /// Result of `sites.remove`. The site is removed even when `warnings` says
@@ -930,12 +983,24 @@ pub struct ProxyStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyRoute {
     pub domain: String,
-    /// `nginx` or `apache`.
+    /// `site` (Nginx or Apache), `app` (an app site's port) or `web` (a
+    /// module's web page).
+    #[serde(default = "default_route_kind")]
+    pub kind: String,
+    /// What serves it: `nginx`, `apache`, the service of a web page, or
+    /// `app`.
     pub server: String,
-    /// Internal port of the server; `None` when that server is not running
+    /// Port it goes to; `None` when that server or service is not running
     /// (the proxy then answers 503 with a hint).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
+    /// Path rules that go elsewhere, longest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<crate::site::PathRoute>,
+}
+
+fn default_route_kind() -> String {
+    "site".into()
 }
 
 /// Result of `tls.status`, `tls.trust` and `tls.untrust`.
