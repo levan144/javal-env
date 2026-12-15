@@ -8,6 +8,7 @@
     stopping: "bg-warn",
     restarting: "bg-warn",
     failed: "bg-err",
+    sleeping: "bg-accent/50",
   };
 </script>
 

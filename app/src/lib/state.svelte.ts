@@ -100,6 +100,23 @@ export async function startDaemon(): Promise<void> {
   }
 }
 
+/** Turn on-demand on or off (or change its idle time) and report the outcome. */
+export async function setOnDemand(name: string, enabled: boolean, idleMinutes?: number): Promise<void> {
+  const d = await daemon();
+  try {
+    const info = await d.call<ServiceInfo>("services.set_on_demand", {
+      service: name,
+      enabled,
+      ...(idleMinutes === undefined ? {} : { idle_minutes: idleMinutes }),
+    });
+    const i = app.services.findIndex((s) => s.name === info.name);
+    if (i >= 0) app.services[i] = info;
+    if (info.message) toast("error", info.message);
+  } catch (e) {
+    toast("error", errorText(e));
+  }
+}
+
 /** Run a service action and report the outcome. */
 export async function serviceAction(
   action: "start" | "stop" | "restart",

@@ -202,3 +202,71 @@ async fn path_rules_through_rpc() {
     );
     assert_eq!(info.url, "http://api.test/");
 }
+
+#[tokio::test]
+async fn on_demand_through_rpc() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let paths = Paths::under(tmp.path());
+    std::fs::create_dir_all(paths.config_dir()).expect("config dir");
+    std::fs::write(paths.config_file(), "[services]\nfront_proxy = false\n").expect("config");
+    let state = State::new("test".into(), paths.clone(), None);
+
+    let on = json!({"service": "nginx", "enabled": true});
+    let r = call(&state, method::SERVICES_SET_ON_DEMAND, on).await;
+    let e = r.error.expect("refused without the front proxy");
+    assert!(e.message.contains("front proxy"), "{}", e.message);
+    let r = call(
+        &state,
+        method::SERVICES_SET_ON_DEMAND,
+        json!({"service": "mariadb", "enabled": true}),
+    )
+    .await;
+    assert!(
+        r.error
+            .expect("no web page")
+            .message
+            .contains("no web page")
+    );
+    let r = call(
+        &state,
+        method::SERVICES_SET_ON_DEMAND,
+        json!({"service": "nginx", "enabled": false, "extra": 1}),
+    )
+    .await;
+    assert!(r.error.is_some(), "unknown fields are refused");
+
+    let r = call(
+        &state,
+        method::SERVICES_SET_ON_DEMAND,
+        json!({"service": "nginx", "enabled": false}),
+    )
+    .await;
+    let info: javal_env_core::rpc::ServiceInfo =
+        serde_json::from_value(r.result.expect("off works")).expect("info");
+    assert_eq!((info.status.as_str(), info.on_demand), ("stopped", None));
+    assert!(info.on_demand_capable);
+
+    // Set while the proxy was on, then the proxy went off: kept, inactive.
+    std::fs::write(
+        paths.config_file(),
+        "[services]\nfront_proxy = false\n[on_demand.nginx]\nidle_minutes = 7\n",
+    )
+    .expect("config");
+    let r = call(&state, method::SERVICES_LIST, Value::Null).await;
+    let list: javal_env_core::rpc::ServicesResult =
+        serde_json::from_value(r.result.expect("list")).expect("list");
+    let nginx = list
+        .services
+        .iter()
+        .find(|s| s.name == "nginx")
+        .expect("nginx");
+    assert_eq!(nginx.status, "stopped", "cannot wake, so not sleeping");
+    let d = nginx.on_demand.as_ref().expect("kept");
+    assert_eq!((d.idle_minutes, d.active), (7, false));
+    let maria = list
+        .services
+        .iter()
+        .find(|s| s.name == "mariadb")
+        .expect("mariadb");
+    assert!(!maria.on_demand_capable && maria.on_demand.is_none());
+}

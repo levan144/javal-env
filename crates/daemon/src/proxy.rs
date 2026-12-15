@@ -5,15 +5,23 @@
 //! some paths to other local ports first. Every target is on 127.0.0.1.
 //!
 //! It runs only while something runs behind it (a site server or a service
-//! with a web page) or an app site exists, so ports 80/443 stay free
-//! otherwise. Routes and certificates are swapped in place when sites
-//! change; connections in flight keep the old ones.
+//! with a web page), an app site exists or an on-demand service sleeps, so
+//! ports 80/443 stay free otherwise. Routes and certificates are swapped in
+//! place when sites change; connections in flight keep the old ones.
+//!
+//! On-demand services: a request for a sleeping one asks the [`Waker`] to
+//! start it and waits a few seconds for its port; a browser that waits
+//! longer gets a page that reloads itself. The proxy also counts requests
+//! per on-demand service ([`FrontProxy::idle_for`]) so the daemon can stop
+//! the ones nobody uses.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
@@ -75,6 +83,35 @@ impl Kind {
     }
 }
 
+/// Whether the server or service behind a name runs on demand.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Demand {
+    /// Started and stopped by the user only.
+    #[default]
+    Always,
+    /// On demand and running: requests count as activity.
+    Awake,
+    /// On demand and stopped: the first request starts it.
+    Asleep,
+}
+
+/// How a start that a [`Waker`] runs is going.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Wake {
+    Starting,
+    /// It runs and listens.
+    Ready,
+    /// It did not start; says why.
+    Failed(String),
+}
+
+/// Starts sleeping on-demand services; the daemon provides it.
+pub trait Waker: Send + Sync + std::fmt::Debug {
+    /// Start `service` unless a start is under way (or failed a moment
+    /// ago), and follow that start. Must not block.
+    fn wake(&self, service: &str) -> watch::Receiver<Wake>;
+}
+
 /// Where requests for one host name go.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Backend {
@@ -84,10 +121,12 @@ pub struct Backend {
     pub server: String,
     /// Ports for requests that came over HTTP and over HTTPS: a site
     /// server's two internal ports (`site::backend_ports`), or one port
-    /// twice. `None` while that server or service is not running.
+    /// twice. `None` while that server or service is not running (unless
+    /// it sleeps on demand: then the ports it will listen on).
     pub ports: Option<(u16, u16)>,
     /// Path rules, tried before the rest.
     pub paths: Vec<PathRoute>,
+    pub demand: Demand,
 }
 
 impl Backend {
@@ -98,7 +137,21 @@ impl Backend {
             server: server.to_owned(),
             ports,
             paths: Vec::new(),
+            demand: Demand::Always,
         }
+    }
+
+    /// Mark it as on demand: awake when it has ports, otherwise asleep and
+    /// woken on `ports`.
+    #[must_use]
+    pub fn on_demand(mut self, ports: (u16, u16)) -> Self {
+        self.demand = if self.ports.is_some() {
+            Demand::Awake
+        } else {
+            self.ports = Some(ports);
+            Demand::Asleep
+        };
+        self
     }
 }
 
@@ -128,6 +181,7 @@ impl Routes {
                     server: b.server.clone(),
                     port: b.ports.map(|p| p.0),
                     paths,
+                    sleeping: b.demand == Demand::Asleep,
                 }
             })
             .collect()
@@ -146,11 +200,13 @@ pub struct Plan {
 /// Routes for every site (to its server's internal ports when that server
 /// is in `running`), app site and module web page (when its service is in
 /// `services`), and certificates from the local CA, created or renewed as
-/// needed. A certificate problem turns HTTPS off, never HTTP.
+/// needed. A certificate problem turns HTTPS off, never HTTP. Servers and
+/// services in `on_demand` that do not run are woken by the first request.
 pub fn plan(
     paths: &javal_env_core::paths::Paths,
     running: &[(String, (u16, u16))],
     services: &[String],
+    on_demand: &[String],
 ) -> Result<Plan, crate::installer::InstallError> {
     let sites = crate::sites::load_sites(paths)?;
     let port_of = |server: &str| running.iter().find(|(s, _)| s == server).map(|(_, p)| *p);
@@ -168,8 +224,16 @@ pub fn plan(
                 server: "app".to_owned(),
                 ports: Some((port, port)),
                 paths: Vec::new(),
+                demand: Demand::Always,
             },
-            None => Backend::server(s.server(), port_of(s.server())),
+            None => {
+                let b = Backend::server(s.server(), port_of(s.server()));
+                if on_demand.iter().any(|d| d == s.server()) {
+                    b.on_demand(javal_env_core::site::backend_ports(s.server()))
+                } else {
+                    b
+                }
+            }
         };
         b.paths = s.routes.clone();
         routes.hosts.insert(s.domain(), b);
@@ -181,15 +245,19 @@ pub fn plan(
             continue;
         }
         let up = services.contains(&p.service);
-        routes.hosts.insert(
-            p.domain.clone(),
-            Backend {
-                kind: Kind::Web,
-                server: p.service.clone(),
-                ports: up.then_some((p.port, p.port)),
-                paths: Vec::new(),
-            },
-        );
+        let b = Backend {
+            kind: Kind::Web,
+            server: p.service.clone(),
+            ports: up.then_some((p.port, p.port)),
+            paths: Vec::new(),
+            demand: Demand::Always,
+        };
+        let b = if on_demand.contains(&p.service) {
+            b.on_demand((p.port, p.port))
+        } else {
+            b
+        };
+        routes.hosts.insert(p.domain.clone(), b);
     }
     let names = crate::web::local_names(paths)?;
     let tls = crate::tls::ensure(paths, &names)
@@ -291,12 +359,74 @@ pub fn tls_config(
     Ok(Arc::new(config))
 }
 
+/// Requests to one on-demand service.
+#[derive(Debug, Default)]
+struct Activity {
+    /// When the last request started or ended, in ms since `Shared::base`.
+    last_ms: AtomicU64,
+    /// Requests (and upgraded connections) open now.
+    inflight: AtomicUsize,
+}
+
+/// One open request to an on-demand service; dropping it ends it.
+#[derive(Debug)]
+struct Busy {
+    activity: Arc<Activity>,
+    base: Instant,
+}
+
+fn ms_since(base: Instant) -> u64 {
+    u64::try_from(base.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+impl Busy {
+    fn new(activity: Arc<Activity>, base: Instant) -> Self {
+        activity.inflight.fetch_add(1, Ordering::SeqCst);
+        activity.last_ms.store(ms_since(base), Ordering::SeqCst);
+        Self { activity, base }
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.activity
+            .last_ms
+            .store(ms_since(self.base), Ordering::SeqCst);
+        self.activity.inflight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// How long a request for a sleeping service waits for it before the
+/// browser gets the page that reloads itself.
+const WAKE_WAIT: Duration = Duration::from_secs(10);
+
 /// What the proxy shares with its connections.
 #[derive(Debug)]
 struct Shared {
     routes: RwLock<Arc<Routes>>,
     tls: RwLock<Option<Arc<ServerConfig>>>,
     client: Client<HttpConnector, Incoming>,
+    waker: RwLock<Option<Arc<dyn Waker>>>,
+    wake_wait: RwLock<Duration>,
+    /// By on-demand service name.
+    activity: std::sync::Mutex<HashMap<String, Arc<Activity>>>,
+    base: Instant,
+}
+
+impl Shared {
+    fn activity(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Activity>>> {
+        self.activity.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Count a request to `service` until the returned guard drops.
+    fn track(&self, service: &str) -> Busy {
+        let a = self
+            .activity()
+            .entry(service.to_owned())
+            .or_default()
+            .clone();
+        Busy::new(a, self.base)
+    }
 }
 
 fn read<T: Clone>(lock: &RwLock<T>) -> T {
@@ -346,6 +476,10 @@ impl Default for FrontProxy {
                 routes: RwLock::new(Arc::new(Routes::default())),
                 tls: RwLock::new(None),
                 client,
+                waker: RwLock::new(None),
+                wake_wait: RwLock::new(WAKE_WAIT),
+                activity: std::sync::Mutex::new(HashMap::new()),
+                base: Instant::now(),
             }),
             running: Mutex::new(None),
         }
@@ -443,8 +577,52 @@ impl FrontProxy {
         })
     }
 
+    /// New routes. Activity of on-demand services that went to sleep is
+    /// forgotten (unless a request to them is still open); ones that woke
+    /// up count as used now, so they get their full idle time.
     pub fn set_routes(&self, routes: Routes) {
+        let awake: HashSet<String> = routes
+            .hosts
+            .values()
+            .chain(routes.fallback.as_ref())
+            .filter(|b| b.demand == Demand::Awake)
+            .map(|b| b.server.clone())
+            .collect();
         write(&self.shared.routes, Arc::new(routes));
+        let now = ms_since(self.shared.base);
+        let mut activity = self.shared.activity();
+        activity.retain(|name, a| awake.contains(name) || a.inflight.load(Ordering::SeqCst) > 0);
+        for name in awake {
+            activity.entry(name).or_insert_with(|| {
+                Arc::new(Activity {
+                    last_ms: AtomicU64::new(now),
+                    inflight: AtomicUsize::new(0),
+                })
+            });
+        }
+    }
+
+    /// How long nobody used on-demand service `service`: zero while a
+    /// request to it is open, `None` when it is not awake behind the proxy.
+    pub fn idle_for(&self, service: &str) -> Option<Duration> {
+        let a = self.shared.activity().get(service)?.clone();
+        if a.inflight.load(Ordering::SeqCst) > 0 {
+            return Some(Duration::ZERO);
+        }
+        let now = ms_since(self.shared.base);
+        Some(Duration::from_millis(
+            now.saturating_sub(a.last_ms.load(Ordering::SeqCst)),
+        ))
+    }
+
+    /// Who starts sleeping on-demand services.
+    pub fn set_waker(&self, waker: Arc<dyn Waker>) {
+        write(&self.shared.waker, Some(waker));
+    }
+
+    /// How long a request waits for a sleeping service (tests shorten it).
+    pub fn set_wake_wait(&self, wait: Duration) {
+        write(&self.shared.wake_wait, wait);
     }
 
     pub fn routes(&self) -> Arc<Routes> {
@@ -639,14 +817,23 @@ fn set_forwarded(headers: &mut HeaderMap, peer: SocketAddr, secure: bool, host: 
 }
 
 fn page(status: StatusCode, title: &str, text: &str) -> Response<Body> {
+    page_with(status, title, text, None)
+}
+
+/// An HTML page; with `reload`, the browser loads the address again after
+/// that many seconds (and clients are told to retry then).
+fn page_with(status: StatusCode, title: &str, text: &str, reload: Option<u32>) -> Response<Body> {
     let escape = |s: &str| {
         s.replace('&', "&amp;")
             .replace('<', "&lt;")
             .replace('>', "&gt;")
             .replace('"', "&quot;")
     };
+    let refresh = reload.map_or_else(String::new, |s| {
+        format!("<meta http-equiv=\"refresh\" content=\"{s}\">")
+    });
     let html = format!(
-        "<!doctype html><meta charset=\"utf-8\"><title>{t}</title>\
+        "<!doctype html><meta charset=\"utf-8\">{refresh}<title>{t}</title>\
          <style>body{{font:16px system-ui,sans-serif;margin:3rem auto;max-width:40rem;\
          padding:0 1rem;color:#222}}code{{background:#f2f2f2;padding:0 .25em}}</style>\
          <h1>{t}</h1><p>{x}</p><p><small>Javal Env front proxy</small></p>\n",
@@ -665,7 +852,50 @@ fn page(status: StatusCode, title: &str, text: &str) -> Response<Body> {
     );
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Some(s) = reload {
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(s));
+    }
     resp
+}
+
+/// Start the sleeping service behind `backend` and wait (bounded) for it.
+/// `None` once it runs; otherwise the page to answer with.
+async fn wake(shared: &Shared, backend: &Backend, host: &str) -> Option<Response<Body>> {
+    let server = &backend.server;
+    let Some(waker) = read(&shared.waker) else {
+        return Some(page(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Service not running",
+            &format!("{host} is served by {server}, which is not running."),
+        ));
+    };
+    let mut progress = waker.wake(server);
+    let wait = read(&shared.wake_wait);
+    let state = tokio::time::timeout(wait, progress.wait_for(|w| *w != Wake::Starting))
+        .await
+        .map(|r| r.map(|w| w.clone()));
+    match state {
+        Ok(Ok(Wake::Ready)) => None,
+        Ok(Ok(Wake::Failed(why))) => Some(page(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Could not start",
+            &format!(
+                "{host} is served by {server}, which starts on demand but did not start: \
+                 {why}. See `jve logs {server}`."
+            ),
+        )),
+        // Still starting (or the waker went away): let the browser retry.
+        _ => Some(page_with(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &format!("Starting {server}"),
+            &format!(
+                "{host} is served by {server}, which was asleep and is starting now. This \
+                 page reloads by itself."
+            ),
+            Some(2),
+        )),
+    }
 }
 
 /// What a request is forwarded to, for the error page.
@@ -725,6 +955,16 @@ async fn handle(
             );
         }
     };
+    // Requests to an on-demand service keep it awake; path rules go
+    // elsewhere, so they do not.
+    let on_demand = rule.is_none() && backend.demand != Demand::Always;
+    let busy = on_demand.then(|| shared.track(&backend.server));
+    if on_demand
+        && backend.demand == Demand::Asleep
+        && let Some(resp) = wake(shared, &backend, &host).await
+    {
+        return resp;
+    }
     let upgrade = is_upgrade(&req);
     let path = req
         .uri()
@@ -780,11 +1020,21 @@ async fn handle(
     if resp.status() == StatusCode::SWITCHING_PROTOCOLS
         && let Some(client_upgrade) = client_upgrade
     {
-        return switch_protocols(resp, client_upgrade, closing);
+        return switch_protocols(resp, client_upgrade, closing, busy);
     }
     let (mut parts, body) = resp.into_parts();
     strip_hop_by_hop(&mut parts.headers, false);
-    Response::from_parts(parts, body.boxed())
+    let body = match busy {
+        // The request counts as open until the whole reply is sent.
+        Some(busy) => body
+            .map_frame(move |f| {
+                let _open = &busy;
+                f
+            })
+            .boxed(),
+        None => body.boxed(),
+    };
+    Response::from_parts(parts, body)
 }
 
 /// Hand the browser the backend's `101`, then join the two upgraded
@@ -793,9 +1043,12 @@ fn switch_protocols(
     mut resp: Response<Incoming>,
     client: hyper::upgrade::OnUpgrade,
     mut closing: watch::Receiver<bool>,
+    busy: Option<Busy>,
 ) -> Response<Body> {
     let backend = hyper::upgrade::on(&mut resp);
     tokio::spawn(async move {
+        // An open WebSocket keeps an on-demand service awake.
+        let _open = busy;
         let relay = async {
             match tokio::try_join!(client, backend) {
                 Ok((c, b)) => {

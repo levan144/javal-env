@@ -20,12 +20,12 @@ use javal_env_core::rpc::{
     ActionResult, AvailableResult, DbCreateParams, DbCredentials, DbPasswordParams, Event,
     HostsStatus, InstallParams, InstallResult, InstalledResult, LogsParams, LogsResult,
     ModuleActions, ModuleInfo, ModuleParams, ModuleSettings, ModuleSettingsPatch, ModulesResult,
-    PluginIdParams, PluginInfo, PluginInstallLocalParams, PluginInstallParams, PluginRemoveParams,
-    PluginSourceAddParams, PluginSourceRemoveParams, PluginSourcesResult, PluginsAvailableResult,
-    PluginsResult, ProxyStatus, RemoveParams, RunActionParams, ServiceInfo, ServiceParams,
-    ServicesResult, Settings, SettingsPatch, SiteAddParams, SiteInfo, SiteParams, SiteRemoved,
-    SiteRoutesParams, SitesResult, StatusResult, TlsStatus, ToolFilter, TopicsParams, method,
-    topic,
+    OnDemandParams, PluginIdParams, PluginInfo, PluginInstallLocalParams, PluginInstallParams,
+    PluginRemoveParams, PluginSourceAddParams, PluginSourceRemoveParams, PluginSourcesResult,
+    PluginsAvailableResult, PluginsResult, ProxyStatus, RemoveParams, RunActionParams, ServiceInfo,
+    ServiceParams, ServicesResult, Settings, SettingsPatch, SiteAddParams, SiteInfo, SiteParams,
+    SiteRemoved, SiteRoutesParams, SitesResult, StatusResult, TlsStatus, ToolFilter, TopicsParams,
+    method, topic,
 };
 use serde_json::Value;
 
@@ -104,6 +104,17 @@ enum Cmd {
     Stop { service: String },
     /// Restart a service.
     Restart { service: String },
+    /// Let a web server or a service with a web page start on its first
+    /// request and stop after idle time: `jve on-demand nginx on --idle 15`.
+    /// Without on/off, show the setting.
+    OnDemand {
+        service: String,
+        #[arg(value_name = "on|off", value_parser = parse_on_off)]
+        state: Option<bool>,
+        /// Minutes without requests before it stops (1-1440, default 15).
+        #[arg(long, value_name = "MINUTES")]
+        idle: Option<u16>,
+    },
     /// Show how to connect to a database, change a password or create a
     /// database.
     Db {
@@ -662,6 +673,40 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::OnDemand {
+            service,
+            state,
+            idle,
+        } => {
+            let mut c = client(&endpoint).await?;
+            let s: ServiceInfo = match (state, idle) {
+                (None, None) => {
+                    let r: ServicesResult = c.call_as(method::SERVICES_LIST, Value::Null).await?;
+                    r.services
+                        .into_iter()
+                        .find(|s| s.name == service)
+                        .ok_or_else(|| anyhow::anyhow!("unknown service `{service}`"))?
+                }
+                (state, idle) => {
+                    c.call_as(
+                        method::SERVICES_SET_ON_DEMAND,
+                        serde_json::to_value(OnDemandParams {
+                            service,
+                            enabled: state.unwrap_or(true),
+                            idle_minutes: idle,
+                        })?,
+                    )
+                    .await?
+                }
+            };
+            if cli.json {
+                println!("{}", serde_json::to_string(&s)?);
+            } else {
+                print_service(&s);
+                println!("{}", on_demand_text(&s));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::Db { service, action } => {
             let mut c = client(&endpoint).await?;
             let (m, p) = match action {
@@ -1039,7 +1084,7 @@ fn proxy_text(st: &ProxyStatus) -> String {
     } else if !st.running {
         out.push_str(
             "front proxy is on; it listens while Nginx, Apache or a service with a web page \
-             runs, or a site has a proxy port or path rules\n",
+             runs, a site has a proxy port or path rules, or a service runs on demand\n",
         );
     } else {
         let port = |p: Option<u16>| p.map_or_else(|| "off".to_owned(), |p| p.to_string());
@@ -1051,6 +1096,9 @@ fn proxy_text(st: &ProxyStatus) -> String {
         let width = st.routes.iter().map(|r| r.domain.len()).max().unwrap_or(0);
         for r in &st.routes {
             let target = match (r.kind.as_str(), r.port) {
+                (_, Some(_)) if r.sleeping => {
+                    format!("{} (asleep, starts on request)", r.server)
+                }
                 ("app", Some(p)) => format!("app (127.0.0.1:{p})"),
                 (_, Some(p)) => format!("{} (127.0.0.1:{p})", r.server),
                 (_, None) => format!("{} (not running)", r.server),
@@ -1662,6 +1710,33 @@ fn print_site(s: &SiteInfo) {
     }
 }
 
+/// `1 minute`, `15 minutes`.
+fn minutes(n: u16) -> String {
+    if n == 1 {
+        "1 minute".into()
+    } else {
+        format!("{n} minutes")
+    }
+}
+
+/// The on-demand line of `jve on-demand`.
+fn on_demand_text(s: &ServiceInfo) -> String {
+    match &s.on_demand {
+        None => format!("{} starts and stops only when you say so", s.name),
+        Some(d) if d.active => format!(
+            "{} starts on its first request and stops after {} without requests",
+            s.name,
+            minutes(d.idle_minutes)
+        ),
+        Some(d) => format!(
+            "{} is set to run on demand (stops after {} idle), but no request can wake it \
+             now: it needs the front proxy, its module on, and a web page with its name",
+            s.name,
+            minutes(d.idle_minutes)
+        ),
+    }
+}
+
 fn print_service(s: &ServiceInfo) {
     let ports: Vec<String> = s.ports.iter().map(u16::to_string).collect();
     let detail = match (&s.pid, &s.message) {
@@ -1670,6 +1745,12 @@ fn print_service(s: &ServiceInfo) {
         (_, Some(m)) => m.clone(),
         _ if !s.module_enabled => "module off".to_owned(),
         _ => String::new(),
+    };
+    let detail = match &s.on_demand {
+        Some(d) if d.active => format!("{detail} (on demand, {} min)", d.idle_minutes)
+            .trim_start()
+            .to_owned(),
+        _ => detail,
     };
     println!(
         "{:<10} {:<10} {:<10} ports {:<8} {detail}",
@@ -2036,6 +2117,7 @@ mod tests {
                     path: "/socket".into(),
                     port: 6001,
                 }],
+                sleeping: false,
             },
             javal_env_core::rpc::ProxyRoute {
                 domain: "legacy.test".into(),
@@ -2043,6 +2125,15 @@ mod tests {
                 server: "apache".into(),
                 port: None,
                 paths: Vec::new(),
+                sleeping: false,
+            },
+            javal_env_core::rpc::ProxyRoute {
+                domain: "mail.test".into(),
+                kind: "web".into(),
+                server: "mailpit".into(),
+                port: Some(8025),
+                paths: Vec::new(),
+                sleeping: true,
             },
             javal_env_core::rpc::ProxyRoute {
                 domain: "api.test".into(),
@@ -2050,6 +2141,7 @@ mod tests {
                 server: "app".into(),
                 port: Some(3000),
                 paths: Vec::new(),
+                sleeping: false,
             },
         ];
         let text = proxy_text(&st);
@@ -2061,8 +2153,59 @@ mod tests {
         assert!(text.contains("apache (not running)"));
         assert!(text.contains("/socket -> 127.0.0.1:6001"), "{text}");
         assert!(text.contains("app (127.0.0.1:3000)"), "{text}");
+        assert!(
+            text.contains("mailpit (asleep, starts on request)"),
+            "{text}"
+        );
         st.enabled = false;
         assert!(proxy_text(&st).contains("front proxy is off"));
+    }
+
+    #[test]
+    fn on_demand_command_parses_and_prints() {
+        let c =
+            Cli::try_parse_from(["jve", "on-demand", "nginx", "on", "--idle", "5"]).expect("on");
+        assert!(matches!(
+            c.command,
+            Cmd::OnDemand { service, state: Some(true), idle: Some(5) } if service == "nginx"
+        ));
+        let c = Cli::try_parse_from(["jve", "on-demand", "nginx"]).expect("show");
+        assert!(matches!(
+            c.command,
+            Cmd::OnDemand {
+                state: None,
+                idle: None,
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(["jve", "on-demand", "nginx", "maybe"]).is_err());
+
+        let mut s = ServiceInfo {
+            name: "nginx".into(),
+            module: "ge.javal.env.nginx".into(),
+            module_enabled: true,
+            status: "sleeping".into(),
+            pid: None,
+            since: None,
+            version: None,
+            ports: vec![18080],
+            message: None,
+            log: String::new(),
+            on_demand: None,
+            on_demand_capable: true,
+        };
+        assert!(on_demand_text(&s).contains("only when you say so"));
+        s.on_demand = Some(javal_env_core::rpc::OnDemandInfo {
+            idle_minutes: 15,
+            active: true,
+        });
+        assert!(on_demand_text(&s).contains("after 15 minutes without requests"));
+        s.on_demand = Some(javal_env_core::rpc::OnDemandInfo {
+            idle_minutes: 15,
+            active: false,
+        });
+        assert!(on_demand_text(&s).contains("no request can wake it"));
+        assert_eq!(minutes(1), "1 minute");
     }
 
     #[test]

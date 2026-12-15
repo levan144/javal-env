@@ -54,6 +54,23 @@ pub struct Config {
         String,
         std::collections::BTreeMap<String, crate::plugin::SettingValue>,
     >,
+    /// Services that start on the first request and stop when idle, by
+    /// service name: `[on_demand.nginx] idle_minutes = 15`.
+    #[serde(default)]
+    pub on_demand: std::collections::BTreeMap<String, OnDemandConfig>,
+}
+
+/// Idle time before an on-demand service stops when nothing names one.
+pub const DEFAULT_IDLE_MINUTES: u16 = 15;
+/// Longest idle time (one day).
+pub const MAX_IDLE_MINUTES: u16 = 1440;
+
+/// One on-demand service: `[on_demand.<service>]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OnDemandConfig {
+    /// Minutes without requests before it stops (1-1440, default 15).
+    pub idle_minutes: Option<u16>,
 }
 
 /// A third-party plugin registry: `[[plugin_sources]] url, key, name`.
@@ -150,6 +167,16 @@ impl Config {
         }
     }
 
+    /// Idle minutes of `service` when it runs on demand (clamped to
+    /// 1..=[`MAX_IDLE_MINUTES`]); `None` when it does not.
+    pub fn on_demand(&self, service: &str) -> Option<u16> {
+        self.on_demand.get(service).map(|o| {
+            o.idle_minutes
+                .unwrap_or(DEFAULT_IDLE_MINUTES)
+                .clamp(1, MAX_IDLE_MINUTES)
+        })
+    }
+
     /// php-cgi workers per PHP version, clamped to 1..=8.
     pub fn php_workers(&self) -> u16 {
         self.php
@@ -233,6 +260,22 @@ mod tests {
         );
         let c: Config = toml::from_str("[services]\nfront_proxy = false\n").expect("parse");
         assert_eq!(c.site_layout(), crate::site::Layout::Direct);
+    }
+
+    #[test]
+    fn on_demand_services_and_idle_minutes() {
+        assert_eq!(Config::default().on_demand("nginx"), None);
+        let c: Config = toml::from_str(
+            "[on_demand.nginx]\n[on_demand.mailpit]\nidle_minutes = 5\n\
+             [on_demand.big]\nidle_minutes = 9999\n[on_demand.zero]\nidle_minutes = 0\n",
+        )
+        .expect("parse");
+        assert_eq!(c.on_demand("nginx"), Some(DEFAULT_IDLE_MINUTES));
+        assert_eq!(c.on_demand("mailpit"), Some(5));
+        assert_eq!(c.on_demand("big"), Some(MAX_IDLE_MINUTES));
+        assert_eq!(c.on_demand("zero"), Some(1));
+        assert_eq!(c.on_demand("apache"), None);
+        assert!(toml::from_str::<Config>("[on_demand.nginx]\nidle = 5\n").is_err());
     }
 
     #[test]

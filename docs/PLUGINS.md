@@ -134,6 +134,12 @@ plugins and other plugins. A page that loses its name still works on its port. U
 the names on the review screen before install (`permissions.web`), and a registry entry
 must list them too.
 
+A service with a web page can also **run on demand** (`jve on-demand <service> on`): it
+sleeps until the first request for its page and stops after its idle time. Nothing in the
+manifest is needed for that; the service only has to listen on the page's port soon after
+it starts (the first request waits up to 10 seconds, then the browser gets a page that
+reloads itself).
+
 ### Templates
 
 Templates are plain text with:
