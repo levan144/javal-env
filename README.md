@@ -78,9 +78,10 @@ jve restart nginx
 jve stop nginx
 ```
 
-Web servers and services with a web page (such as Mailpit) can run **on demand**: they
+Web servers (and plugin services that only serve a web page) can run **on demand**: they
 sleep until a browser asks for one of their sites, start within a moment, and stop again
-after some idle time. It needs the front proxy (on by default).
+after some idle time. It needs the front proxy (on by default). Services with other ports,
+such as Mailpit's SMTP port, cannot yet, since a sleeping one would refuse that port.
 
 ```sh
 jve on-demand nginx on --idle 15   # sleep until the first request, stop after 15 idle minutes

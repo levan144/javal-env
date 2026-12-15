@@ -61,6 +61,15 @@ struct TestWaker {
 }
 
 impl Waker for TestWaker {
+    fn pending(&self, _service: &str) -> Option<watch::Receiver<Wake>> {
+        self.current
+            .lock()
+            .expect("lock")
+            .as_ref()
+            .filter(|rx| *rx.borrow() == Wake::Starting)
+            .cloned()
+    }
+
     fn wake(&self, _service: &str) -> watch::Receiver<Wake> {
         let mut current = self.current.lock().expect("lock");
         if let Some(rx) = current.as_ref() {
@@ -250,5 +259,65 @@ async fn open_requests_keep_a_service_busy() {
     // Asleep again (stopped): forgotten.
     proxy.set_routes(sleeping(port));
     assert_eq!(proxy.idle_for("nginx"), None);
+    proxy.stop().await;
+}
+
+#[tokio::test]
+async fn awake_but_still_starting_waits_too() {
+    // The daemon marks a service awake before it listens; requests then
+    // wait for the start under way instead of failing.
+    let port = free_port().await;
+    let w = waker(port, Duration::from_millis(400), None);
+    let _ = w.wake("nginx");
+    let proxy = FrontProxy::default();
+    proxy.set_waker(w);
+    let mut r = Routes::default();
+    r.hosts.insert(
+        "shop.test".into(),
+        Backend::server("nginx", Some((port, port))).on_demand((port, port)),
+    );
+    proxy.set_routes(r);
+    let addr = proxy
+        .start(any_port(), any_port())
+        .await
+        .expect("start")
+        .http;
+    let (head, body) = fetch(addr, "shop.test").await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(body, "awake");
+    proxy.stop().await;
+}
+
+#[tokio::test]
+async fn waking_up_restarts_the_idle_clock() {
+    let port = free_port().await;
+    let proxy = FrontProxy::default();
+    proxy.set_waker(waker(port, Duration::ZERO, Some("broken")));
+    proxy.set_routes(sleeping(port));
+    let addr = proxy
+        .start(any_port(), any_port())
+        .await
+        .expect("start")
+        .http;
+    // A failed wake leaves an entry behind.
+    let (head, _) = fetch(addr, "mail.test").await;
+    assert!(head.starts_with("HTTP/1.1 503"), "{head}");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(proxy.idle_for("mailpit").expect("left") >= Duration::from_millis(300));
+    // Started by hand later: its idle time starts now.
+    let mut r = Routes::default();
+    r.hosts.insert(
+        "mail.test".into(),
+        Backend {
+            kind: Kind::Web,
+            server: "mailpit".into(),
+            ports: Some((port, port)),
+            paths: Vec::new(),
+            demand: Demand::Always,
+        }
+        .on_demand((port, port)),
+    );
+    proxy.set_routes(r);
+    assert!(proxy.idle_for("mailpit").expect("awake") < Duration::from_millis(200));
     proxy.stop().await;
 }

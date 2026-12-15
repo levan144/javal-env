@@ -225,7 +225,7 @@ async fn on_demand_through_rpc() {
         r.error
             .expect("no web page")
             .message
-            .contains("no web page")
+            .contains("cannot run on demand")
     );
     let r = call(
         &state,

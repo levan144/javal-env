@@ -949,7 +949,17 @@ async fn service_action(
     action: &str,
     name: &str,
 ) -> Result<javal_env_core::rpc::ServiceInfo, RpcError> {
-    let _guard = state.changes.lock().await;
+    let guard = state.changes.lock().await;
+    service_action_locked(state, &guard, action, name).await
+}
+
+/// [`service_action`] for a caller that holds the change lock (`_held`).
+async fn service_action_locked(
+    state: &State,
+    _held: &tokio::sync::MutexGuard<'_, ()>,
+    action: &str,
+    name: &str,
+) -> Result<javal_env_core::rpc::ServiceInfo, RpcError> {
     // Validate the name before touching the supervisor.
     services::get(&state.paths, &state.supervisor, name)
         .await

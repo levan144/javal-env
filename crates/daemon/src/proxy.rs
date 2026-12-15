@@ -110,6 +110,9 @@ pub trait Waker: Send + Sync + std::fmt::Debug {
     /// Start `service` unless a start is under way (or failed a moment
     /// ago), and follow that start. Must not block.
     fn wake(&self, service: &str) -> watch::Receiver<Wake>;
+    /// The start of `service` under way, if any. Routes say a service is
+    /// awake before it listens, so requests then wait for it too.
+    fn pending(&self, service: &str) -> Option<watch::Receiver<Wake>>;
 }
 
 /// Where requests for one host name go.
@@ -581,24 +584,28 @@ impl FrontProxy {
     /// forgotten (unless a request to them is still open); ones that woke
     /// up count as used now, so they get their full idle time.
     pub fn set_routes(&self, routes: Routes) {
-        let awake: HashSet<String> = routes
-            .hosts
-            .values()
-            .chain(routes.fallback.as_ref())
-            .filter(|b| b.demand == Demand::Awake)
-            .map(|b| b.server.clone())
-            .collect();
+        let awake_in = |r: &Routes| -> HashSet<String> {
+            r.hosts
+                .values()
+                .chain(r.fallback.as_ref())
+                .filter(|b| b.demand == Demand::Awake)
+                .map(|b| b.server.clone())
+                .collect()
+        };
+        let before = awake_in(&read::<Arc<Routes>>(&self.shared.routes));
+        let awake = awake_in(&routes);
         write(&self.shared.routes, Arc::new(routes));
         let now = ms_since(self.shared.base);
         let mut activity = self.shared.activity();
         activity.retain(|name, a| awake.contains(name) || a.inflight.load(Ordering::SeqCst) > 0);
         for name in awake {
-            activity.entry(name).or_insert_with(|| {
-                Arc::new(Activity {
-                    last_ms: AtomicU64::new(now),
-                    inflight: AtomicUsize::new(0),
-                })
-            });
+            let woke = !before.contains(&name);
+            let a = activity.entry(name).or_default();
+            // Its idle time starts now, whatever an older entry (a request
+            // still open from before it stopped) remembers.
+            if woke {
+                a.last_ms.store(now, Ordering::SeqCst);
+            }
         }
     }
 
@@ -870,7 +877,18 @@ async fn wake(shared: &Shared, backend: &Backend, host: &str) -> Option<Response
             &format!("{host} is served by {server}, which is not running."),
         ));
     };
-    let mut progress = waker.wake(server);
+    wait_start(shared, waker.wake(server), backend, host).await
+}
+
+/// Wait (bounded) for a start to end. `None` once the service runs;
+/// otherwise the page to answer with.
+async fn wait_start(
+    shared: &Shared,
+    mut progress: watch::Receiver<Wake>,
+    backend: &Backend,
+    host: &str,
+) -> Option<Response<Body>> {
+    let server = &backend.server;
     let wait = read(&shared.wake_wait);
     let state = tokio::time::timeout(wait, progress.wait_for(|w| *w != Wake::Starting))
         .await
@@ -959,11 +977,18 @@ async fn handle(
     // elsewhere, so they do not.
     let on_demand = rule.is_none() && backend.demand != Demand::Always;
     let busy = on_demand.then(|| shared.track(&backend.server));
-    if on_demand
-        && backend.demand == Demand::Asleep
-        && let Some(resp) = wake(shared, &backend, &host).await
-    {
-        return resp;
+    if on_demand {
+        let answer = match backend.demand {
+            Demand::Asleep => wake(shared, &backend, &host).await,
+            // Awake in the routes, but maybe not listening yet.
+            _ => match read(&shared.waker).and_then(|w| w.pending(&backend.server)) {
+                Some(progress) => wait_start(shared, progress, &backend, &host).await,
+                None => None,
+            },
+        };
+        if let Some(resp) = answer {
+            return resp;
+        }
     }
     let upgrade = is_upgrade(&req);
     let path = req

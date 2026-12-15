@@ -32,9 +32,22 @@ fn load(paths: &Paths) -> Result<Config> {
 }
 
 /// Whether service `name` of module `m` can run on demand: a site server,
-/// or a service with a web page.
+/// or a service with a web page whose every port is a web page port. A
+/// port that is not (Mailpit's SMTP) would be refused while it sleeps and
+/// would not count as use, so such services wait for TCP waking.
 pub fn capable(m: &javal_env_core::module::Manifest, name: &str) -> bool {
-    site::SERVERS.contains(&name) || crate::web::pages_of(m).iter().any(|p| p.service == name)
+    if site::SERVERS.contains(&name) {
+        return true;
+    }
+    let Some(t) = m.services.iter().find(|t| t.name == name) else {
+        return false;
+    };
+    let web: Vec<u16> = crate::web::pages_of(m)
+        .iter()
+        .filter(|p| p.service == name)
+        .map(|p| p.port)
+        .collect();
+    !web.is_empty() && t.ports.iter().all(|p| web.contains(p))
 }
 
 /// Whether `service` can run on demand at all: a site server, or a service
@@ -56,8 +69,9 @@ fn check_kind(paths: &Paths, service: &str) -> Result<()> {
         Ok(())
     } else {
         Err(InstallError::Invalid(format!(
-            "{service} has no web page, so no request can wake it; only web servers and \
-             services with a web page can run on demand"
+            "{service} cannot run on demand: only web servers and services whose ports are \
+             all web pages can, since a request through the front proxy is what wakes them \
+             and keeps them awake"
         )))
     }
 }
@@ -205,14 +219,24 @@ impl DaemonWaker {
 }
 
 impl Waker for DaemonWaker {
+    fn pending(&self, service: &str) -> Option<watch::Receiver<Wake>> {
+        let wakes = self.wakes.lock().unwrap_or_else(|e| e.into_inner());
+        let w = wakes.get(service)?;
+        (*w.progress.borrow() == Wake::Starting && w.progress.has_changed().is_ok())
+            .then(|| w.progress.clone())
+    }
+
     fn wake(&self, service: &str) -> watch::Receiver<Wake> {
         let mut wakes = self.wakes.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(w) = wakes.get(service) {
             let ended = *w.ended.lock().unwrap_or_else(|e| e.into_inner());
             let current = w.progress.borrow().clone();
+            // A start task that ended without saying how (it panicked) left
+            // `Starting` behind for good: start anew.
+            let alive = w.progress.has_changed().is_ok();
             match (current, ended) {
                 // Join the start under way.
-                (Wake::Starting, _) => return w.progress.clone(),
+                (Wake::Starting, _) if alive => return w.progress.clone(),
                 // Do not start a broken service on every request.
                 (Wake::Failed(_), Some(at)) if at.elapsed() < RETRY_AFTER_FAILURE => {
                     return w.progress.clone();
@@ -387,7 +411,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tmp");
         let paths = Paths::under(dir.path());
         let msg = |r: Result<()>| r.expect_err("refused").to_string();
-        assert!(msg(set(&paths, &params("mariadb", true, None))).contains("no web page"));
+        assert!(msg(set(&paths, &params("mariadb", true, None))).contains("cannot run on demand"));
         assert!(msg(set(&paths, &params("nope", true, None))).contains("unknown service"));
         assert!(msg(set(&paths, &params("php-8.3", true, None))).contains("PHP pool"));
         assert!(msg(set(&paths, &params("nginx", true, Some(0)))).contains("1-1440"));
@@ -400,6 +424,30 @@ mod tests {
         assert!(msg(set(&paths, &params("nginx", true, None))).contains("front proxy"));
         // Turning it off always works.
         set(&paths, &params("nginx", false, None)).expect("off");
+    }
+
+    #[test]
+    fn only_services_with_web_ports_alone_are_capable() {
+        let m = |ports: &str| {
+            javal_env_core::module::Manifest::parse(
+                "inbox.toml",
+                &format!(
+                    "id = \"ge.javal.env.inbox\"\nname = \"Inbox\"\ntool = \"inbox\"\n\
+                     category = \"mail\"\nbinaries = [\"inbox\"]\n[[services]]\n\
+                     name = \"inbox\"\nbinary = \"inbox\"\nports = [{ports}]\n\
+                     [[web]]\nport = 8025\n"
+                ),
+            )
+            .expect("manifest")
+        };
+        assert!(capable(&m("8025"), "inbox"));
+        // SMTP on 1025 would be refused while it sleeps.
+        assert!(!capable(&m("1025, 8025"), "inbox"));
+        assert!(!capable(&m("8025"), "other"));
+        let nginx = crate::modules::catalog(&Paths::under(std::path::Path::new("/nonexistent")))
+            .expect("catalog");
+        let (m, _) = nginx.service("nginx").expect("nginx");
+        assert!(capable(m, "nginx"));
     }
 
     #[test]
