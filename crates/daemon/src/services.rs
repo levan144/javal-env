@@ -152,8 +152,15 @@ async fn info(
     m: &Manifest,
     t: &ServiceTemplate,
     enabled: &[String],
+    demand: &std::collections::HashMap<String, javal_env_core::rpc::OnDemandInfo>,
 ) -> Result<ServiceInfo> {
     let status = sup.status(&t.name).await;
+    let on_demand = demand.get(&t.name).cloned();
+    // Stopped, but the next request starts it.
+    let label = match (&status, &on_demand) {
+        (Status::Stopped, Some(d)) if d.active => "sleeping",
+        _ => status.label(),
+    };
     // Report the version that runs, not just the newest one installed.
     let active = sup.active_spec(&t.name).await;
     // Ports it really listens on (Nginx drops 443 when it is taken).
@@ -172,7 +179,7 @@ async fn info(
         name: t.name.clone(),
         module: m.id.clone(),
         module_enabled: enabled.contains(&m.id),
-        status: status.label().to_owned(),
+        status: label.to_owned(),
         pid,
         since,
         version: match running {
@@ -182,6 +189,8 @@ async fn info(
         ports,
         message,
         log: log_path(paths, &t.name).display().to_string(),
+        on_demand,
+        on_demand_capable: crate::ondemand::capable(m, &t.name),
     })
 }
 
@@ -189,10 +198,11 @@ async fn info(
 pub async fn list(paths: &Paths, sup: &Supervisor) -> Result<Vec<ServiceInfo>> {
     let catalog = catalog(paths)?;
     let enabled = enabled(paths)?;
+    let demand = crate::ondemand::infos(paths);
     let mut out = Vec::new();
     for m in catalog.all() {
         for t in &m.services {
-            out.push(info(paths, sup, m, t, &enabled).await?);
+            out.push(info(paths, sup, m, t, &enabled, &demand).await?);
         }
     }
     for pool in visible_pools(paths, sup).await? {
@@ -305,6 +315,8 @@ async fn pool_info(
         ports: pool.ports.clone(),
         message: failed,
         log: log_path(paths, &pool.name).display().to_string(),
+        on_demand: None,
+        on_demand_capable: false,
     }
 }
 
@@ -328,7 +340,15 @@ pub async fn get(paths: &Paths, sup: &Supervisor, name: &str) -> Result<ServiceI
     }
     let catalog = catalog(paths)?;
     let (m, t) = lookup(&catalog, name)?;
-    info(paths, sup, m, t, &enabled(paths)?).await
+    info(
+        paths,
+        sup,
+        m,
+        t,
+        &enabled(paths)?,
+        &crate::ondemand::infos(paths),
+    )
+    .await
 }
 
 /// The version a service runs: the newest installed, or for a PostgreSQL

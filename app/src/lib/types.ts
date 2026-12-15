@@ -1,6 +1,7 @@
 // Mirrors of the daemon's JSON-RPC types (crates/core/src/rpc.rs).
 
-export type ServiceStatus = "stopped" | "running" | "stopping" | "restarting" | "failed";
+/** `sleeping`: stopped, but its next request starts it (on demand). */
+export type ServiceStatus = "stopped" | "running" | "stopping" | "restarting" | "failed" | "sleeping";
 
 export interface ServiceInfo {
   name: string;
@@ -14,6 +15,25 @@ export interface ServiceInfo {
   ports: number[];
   message?: string;
   log: string;
+  /** Set when it starts on its first request and stops when idle. */
+  on_demand?: OnDemandInfo;
+  /** A web server or a service with a web page: it can run on demand. */
+  on_demand_capable?: boolean;
+}
+
+export interface OnDemandInfo {
+  /** Minutes without requests before it stops. */
+  idle_minutes: number;
+  /** False while nothing can wake it (front proxy off, module off, page without a name). */
+  active: boolean;
+}
+
+/** Params of `services.set_on_demand`. */
+export interface OnDemandParams {
+  service: string;
+  enabled: boolean;
+  /** 1-1440; default 15, or the current value when already on. */
+  idle_minutes?: number;
 }
 
 /** A path rule: `path` and everything below it go to `port` on 127.0.0.1. */
@@ -175,6 +195,8 @@ export interface ProxyRoute {
   /** Port it goes to; absent while that server or service is not running. */
   port?: number;
   paths?: PathRoute[];
+  /** Runs on demand and is stopped now; the first request starts it. */
+  sleeping?: boolean;
 }
 
 export interface ProxyStatus {

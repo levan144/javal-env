@@ -684,7 +684,49 @@ between the two layouts, and changing it restarts running web servers.
   `jve site route add|remove|list`; MCP `proxy_status` (read), `add_site` with `proxy`,
   `set_site_routes` (change); app Sites (app sites, path rules) and Modules (page links).
 
-Not yet: starting a stopped server on the first request (Phase 6c).
+### On-demand services
+
+A web server or a service with a web page can **run on demand** (`ondemand.rs`): it sleeps
+until a request for one of its names reaches the front proxy, and stops after
+`idle_minutes` (1-1440, default 15) without requests. The setting is
+`[on_demand.<service>] idle_minutes = 15` in `config.toml`; nothing else changes, so the
+user can still start and stop it by hand (a stopped one sleeps again).
+
+- **Which services.** Site servers (`site::SERVERS`) and services whose every port is a
+  module's `[[web]]` page port (`ondemand::capable`, reported as
+  `ServiceInfo.on_demand_capable`). A service with another port (Mailpit's SMTP) is left
+  out: that port would be refused while it sleeps and would not count as use. PHP pools
+  follow their web server; databases, other TCP ports and such services come with TCP
+  waking in Phase 6d.
+  Turning it on needs the front proxy, which does the waking. A service can wake only
+  while the front proxy is on, its module is on and (for a page) the page has its name;
+  otherwise the setting is kept but inactive (`OnDemandInfo.active = false`).
+- **Sleeping.** A stopped service whose setting is active reports status `sleeping`. The
+  proxy keeps running for it, and its routes carry the ports it will listen on with
+  `Demand::Asleep` (`ProxyRoute.sleeping`).
+- **Waking.** A request for a sleeping service asks the daemon's `DaemonWaker` to start
+  it, through the same path as `services.start` (pools, ports, routes), one start per
+  service at a time; requests that arrive meanwhile join that start, also once the routes
+  already say it is awake (they do before it listens). The request waits up to 10 s for the
+  start to finish, then is forwarded as usual.
+  If the start takes longer, the browser gets a 503 page that reloads itself every 2 s
+  (`Retry-After: 2`). A failed start is reported on the page for 30 s before the next
+  request tries again, so a broken service is not restarted on every request. Path rules
+  never wake anything, since they go to other ports.
+- **Idle stop.** The proxy counts requests per awake on-demand service: open requests,
+  responses still streaming and upgraded connections (WebSocket) keep it busy; the last
+  one to end sets the idle clock. A service counts as used from the moment it woke (or was
+  started by hand). The idle watch runs only while some on-demand service is awake, checks
+  once a minute, and stops the ones idle for their `idle_minutes` through `services.stop`,
+  checking again once it holds the change lock so a request that came meanwhile keeps the
+  service up; it ends itself when none is awake, so an idle daemon still does no periodic
+  work. A start task that ended without a result does not block later wakes.
+- **API.** `services.set_on_demand` (`OnDemandParams`: `service`, `enabled`,
+  `idle_minutes`; returns `ServiceInfo` with `on_demand`); `services.list` shows
+  `on_demand` and `on_demand_capable`; `proxy.status` marks sleeping routes. CLI
+  `jve on-demand <service> [on|off] [--idle MINUTES]`; MCP `set_service_on_demand`
+  (change); app Services page (switch and idle time per service); the tray offers
+  "Start … (sleeping)".
 
 ## HTTPS (local CA)
 

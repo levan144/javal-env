@@ -226,6 +226,11 @@ pub fn entries(services: Option<&Statuses>) -> Vec<Entry> {
                         Action::Start(name.clone()),
                         format!("Start {label} (failed)"),
                     ),
+                    // On demand: the next request would start it anyway.
+                    "sleeping" => (
+                        Action::Start(name.clone()),
+                        format!("Start {label} (sleeping)"),
+                    ),
                     _ => (Action::Start(name.clone()), format!("Start {label}")),
                 };
                 out.push(Entry::Item {
@@ -259,6 +264,8 @@ mod tests {
             ports: Vec::new(),
             message: None,
             log: String::new(),
+            on_demand: None,
+            on_demand_capable: false,
         }
     }
 
@@ -327,6 +334,12 @@ mod tests {
             ["Start MariaDB (failed)", "Stop Nginx"]
         );
 
+        assert!(s.update(&info("nginx", "sleeping", true)));
+        assert!(
+            labels(&s.entries()).contains(&"Start Nginx (sleeping)".to_owned()),
+            "{:?}",
+            labels(&s.entries())
+        );
         assert!(s.update(&info("nginx", "stopped", true)));
         assert!(!s.update(&info("nginx", "stopped", true)), "no change");
         assert!(

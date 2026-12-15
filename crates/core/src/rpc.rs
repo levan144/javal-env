@@ -41,6 +41,8 @@ pub mod method {
     pub const SERVICES_STOP: &str = "services.stop";
     /// Stop then start. Params: [`super::ServiceParams`]. Result: [`super::ServiceInfo`].
     pub const SERVICES_RESTART: &str = "services.restart";
+    /// Start a web service on its first request and stop it when idle.
+    pub const SERVICES_SET_ON_DEMAND: &str = "services.set_on_demand";
     /// Last lines of a service log. Params: [`super::LogsParams`].
     /// Result: [`super::LogsResult`].
     pub const SERVICES_LOGS: &str = "services.logs";
@@ -644,7 +646,8 @@ pub struct ServiceInfo {
     /// Module id that owns the service.
     pub module: String,
     pub module_enabled: bool,
-    /// `stopped`, `running`, `restarting` or `failed`.
+    /// `stopped`, `running`, `restarting`, `failed`, or `sleeping` (stopped,
+    /// but the next request starts it).
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
@@ -659,6 +662,37 @@ pub struct ServiceInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     pub log: String,
+    /// Set when the service starts on its first request and stops when
+    /// idle (`services.set_on_demand`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_demand: Option<OnDemandInfo>,
+    /// Whether it can run on demand: a web server, or a service with a web
+    /// page.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_demand_capable: bool,
+}
+
+/// A service's on-demand setting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnDemandInfo {
+    /// Minutes without requests before it stops.
+    pub idle_minutes: u16,
+    /// Whether a request can wake it now: false while the front proxy is
+    /// off, its module is off or its web page has no name. A stopped
+    /// service whose setting is active has status `sleeping`.
+    pub active: bool,
+}
+
+/// Params of `services.set_on_demand`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OnDemandParams {
+    pub service: String,
+    pub enabled: bool,
+    /// Minutes without requests before it stops (1-1440); default 15, or
+    /// the current value when already on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_minutes: Option<u16>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -997,6 +1031,10 @@ pub struct ProxyRoute {
     /// Path rules that go elsewhere, longest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<crate::site::PathRoute>,
+    /// Its server or service runs on demand and is stopped now; the first
+    /// request starts it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sleeping: bool,
 }
 
 fn default_route_kind() -> String {

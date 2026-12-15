@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use javal_env_core::site::PathRoute;
-use javal_env_daemon::proxy::{Backend, FrontProxy, Kind, Routes, tls_config};
+use javal_env_daemon::proxy::{Backend, Demand, FrontProxy, Kind, Routes, tls_config};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -313,7 +313,7 @@ fn plan_routes_every_site_and_loads_certificates() {
         )
         .expect("site");
     }
-    let plan = javal_env_daemon::proxy::plan(&paths, &[("nginx".into(), (18080, 18443))], &[])
+    let plan = javal_env_daemon::proxy::plan(&paths, &[("nginx".into(), (18080, 18443))], &[], &[])
         .expect("plan");
     assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
     assert!(plan.tls.is_some(), "certificates from the local CA");
@@ -387,6 +387,7 @@ async fn path_rules_app_sites_and_web_pages() {
             server: "app".into(),
             ports: Some((dead, dead)),
             paths: Vec::new(),
+            demand: Demand::Always,
         },
     );
     r.hosts.insert(
@@ -396,6 +397,7 @@ async fn path_rules_app_sites_and_web_pages() {
             server: "app".into(),
             ports: Some((live, live)),
             paths: Vec::new(),
+            demand: Demand::Always,
         },
     );
     r.hosts.insert(
@@ -405,6 +407,7 @@ async fn path_rules_app_sites_and_web_pages() {
             server: "mailpit".into(),
             ports: None,
             paths: Vec::new(),
+            demand: Demand::Always,
         },
     );
     let listed = r.list();
@@ -495,7 +498,8 @@ fn plan_includes_app_sites_rules_and_web_pages() {
     )
     .expect("config");
 
-    let plan = javal_env_daemon::proxy::plan(&paths, &[], &["inbox".to_owned()]).expect("plan");
+    let plan =
+        javal_env_daemon::proxy::plan(&paths, &[], &["inbox".to_owned()], &[]).expect("plan");
     assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
     let api = &plan.routes.hosts["api.test"];
     assert_eq!((api.kind, api.ports), (Kind::App, Some((3000, 3000))));
@@ -508,6 +512,41 @@ fn plan_includes_app_sites_rules_and_web_pages() {
     // Every name has a certificate, the page's under its own key.
     let (crt, _) = javal_env_daemon::tls::cert_files(&paths, "_web-inbox.test");
     assert!(crt.is_file(), "{}", crt.display());
-    let stopped = javal_env_daemon::proxy::plan(&paths, &[], &[]).expect("plan");
+    let stopped = javal_env_daemon::proxy::plan(&paths, &[], &[], &[]).expect("plan");
     assert_eq!(stopped.routes.hosts["inbox.test"].ports, None);
+
+    // On demand: asleep on the ports they will use, awake once running.
+    let ondemand = ["inbox".to_owned(), "nginx".to_owned()];
+    let asleep = javal_env_daemon::proxy::plan(&paths, &[], &[], &ondemand).expect("plan");
+    let inbox = &asleep.routes.hosts["inbox.test"];
+    assert_eq!(
+        (inbox.ports, inbox.demand),
+        (Some((8025, 8025)), Demand::Asleep)
+    );
+    let shop = &asleep.routes.hosts["shop.test"];
+    assert_eq!(
+        (shop.ports, shop.demand),
+        (
+            Some(javal_env_core::site::backend_ports("nginx")),
+            Demand::Asleep
+        )
+    );
+    assert_eq!(asleep.routes.hosts["api.test"].demand, Demand::Always);
+    assert!(
+        asleep
+            .routes
+            .list()
+            .iter()
+            .any(|r| r.domain == "shop.test" && r.sleeping)
+    );
+    let awake = javal_env_daemon::proxy::plan(
+        &paths,
+        &[("nginx".to_owned(), (18080, 18443))],
+        &["inbox".to_owned()],
+        &ondemand,
+    )
+    .expect("plan");
+    assert_eq!(awake.routes.hosts["inbox.test"].demand, Demand::Awake);
+    assert_eq!(awake.routes.hosts["shop.test"].demand, Demand::Awake);
+    assert!(awake.routes.list().iter().all(|r| !r.sleeping));
 }

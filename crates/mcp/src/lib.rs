@@ -75,7 +75,7 @@ impl std::str::FromStr for Level {
 
 /// Level each tool needs. A tool missing here needs [`Level::Full`], so a
 /// new tool is never offered at a lower level by mistake.
-const NEEDS: [(&str, Level); 41] = [
+const NEEDS: [(&str, Level); 42] = [
     ("status", Level::Read),
     ("list_services", Level::Read),
     ("service_logs", Level::Read),
@@ -94,6 +94,7 @@ const NEEDS: [(&str, Level); 41] = [
     ("start_service", Level::Change),
     ("stop_service", Level::Change),
     ("restart_service", Level::Change),
+    ("set_service_on_demand", Level::Change),
     ("add_site", Level::Change),
     ("remove_site", Level::Change),
     ("set_site_routes", Level::Change),
@@ -179,6 +180,17 @@ pub struct AddSiteArg {
     /// or Python dev server) instead of serving a folder. Leave out `root`,
     /// `php` and `server`. Needs the front proxy.
     pub proxy: Option<u16>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct OnDemandArg {
+    /// A web server (`nginx`, `apache`) or a service with a web page.
+    pub service: String,
+    /// On: it sleeps until its first request. Off: it runs only when started.
+    pub enabled: bool,
+    /// Minutes without requests before it stops (1-1440, default 15).
+    #[serde(default)]
+    pub idle_minutes: Option<u16>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1337,6 +1349,31 @@ impl JavalEnvMcp {
             "restart_service",
             method::SERVICES_RESTART,
             json!({ "service": a.service }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Make a web server (nginx, apache) or a service with a web page run on demand: it sleeps until the first request through the front proxy starts it, and stops after idle_minutes without requests. Off: it runs only when started.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn set_service_on_demand(
+        &self,
+        Parameters(a): Parameters<OnDemandArg>,
+    ) -> Result<CallToolResult, McpError> {
+        let mut params = json!({ "service": a.service, "enabled": a.enabled });
+        if let Some(m) = a.idle_minutes {
+            params["idle_minutes"] = json!(m);
+        }
+        self.simple(
+            "set_service_on_demand",
+            method::SERVICES_SET_ON_DEMAND,
+            params,
         )
         .await
     }
