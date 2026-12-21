@@ -174,7 +174,9 @@ fn parse_rows(words: &[u32]) -> Vec<Conn> {
         let p = port.to_ne_bytes();
         SocketAddrV4::new(ip.to_ne_bytes().into(), u16::from_be_bytes([p[0], p[1]]))
     };
-    rows.chunks_exact(5)
+    rows.as_chunks::<5>()
+        .0
+        .iter()
         .take(count as usize)
         // 2 listening, 3 SYN sent, 4 SYN received, 5 established.
         .filter(|r| r[0] != 2)
