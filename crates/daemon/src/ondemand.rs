@@ -347,15 +347,29 @@ async fn idle_loop(state: Arc<crate::State>) {
             continue;
         }
         for (name, minutes) in running {
-            let Some(idle) = state.proxy.idle_for(&name) else {
-                continue;
-            };
-            if idle >= minute * u32::from(minutes) {
-                info!(service = %name, minutes, "stopping on-demand service after idle time");
-                if let Err(e) = crate::service_action(&state, method::SERVICES_STOP, &name).await {
-                    warn!(service = %name, error = %e.message, "idle stop failed");
-                }
-            }
+            stop_if_idle(&state, &name, minute * u32::from(minutes)).await;
+        }
+    }
+}
+
+/// Stop `name` when nobody used it for `limit`; returns whether it did.
+async fn stop_if_idle(state: &crate::State, name: &str, limit: Duration) -> bool {
+    let idle = || state.proxy.idle_for(name).is_some_and(|i| i >= limit);
+    if !idle() {
+        return false;
+    }
+    // Waiting for the lock can take as long as an install does, and a
+    // request may have come in meanwhile: look again once it is held.
+    let guard = state.changes.lock().await;
+    if !idle() {
+        return false;
+    }
+    info!(service = %name, "stopping on-demand service after idle time");
+    match crate::service_action_locked(state, &guard, method::SERVICES_STOP, name).await {
+        Ok(_) => true,
+        Err(e) => {
+            warn!(service = %name, error = %e.message, "idle stop failed");
+            false
         }
     }
 }
@@ -448,6 +462,56 @@ mod tests {
             .expect("catalog");
         let (m, _) = nginx.service("nginx").expect("nginx");
         assert!(capable(m, "nginx"));
+    }
+
+    #[tokio::test]
+    async fn a_request_during_the_wait_for_the_lock_prevents_the_stop() {
+        use crate::proxy::{Backend, Routes};
+        use tokio::io::AsyncWriteExt;
+
+        let dir = tempfile::tempdir().expect("tmp");
+        let state = crate::State::new("test".into(), Paths::under(dir.path()), None);
+        // A server that takes requests and never answers, so they stay open.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = silent.local_addr().expect("addr").port();
+        let mut routes = Routes::default();
+        routes.hosts.insert(
+            "shop.test".into(),
+            Backend::server("nginx", Some((port, port))).on_demand((port, port)),
+        );
+        state.proxy.set_routes(routes);
+        let any = "127.0.0.1:0".parse().expect("addr");
+        let http = state.proxy.start(any, any).await.expect("proxy").http;
+
+        let limit = Duration::from_millis(100);
+        tokio::time::sleep(limit * 2).await;
+        assert!(state.proxy.idle_for("nginx").expect("tracked") >= limit);
+
+        // Idle for long enough, but another change (an install) is under way.
+        let busy = state.changes.lock().await;
+        let stopping = {
+            let state = state.clone();
+            tokio::spawn(async move { stop_if_idle(&state, "nginx", limit).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!stopping.is_finished(), "waits for the lock");
+        let mut client = tokio::net::TcpStream::connect(http).await.expect("connect");
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: shop.test\r\n\r\n")
+            .await
+            .expect("request");
+        let _open = silent.accept().await.expect("request reached the server");
+        drop(busy);
+        assert!(!stopping.await.expect("join"), "stopped while in use");
+
+        // Without a request it does stop.
+        drop(client);
+        drop(_open);
+        tokio::time::sleep(limit * 3).await;
+        assert!(stop_if_idle(&state, "nginx", limit).await);
+        state.proxy.stop().await;
     }
 
     #[test]
