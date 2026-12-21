@@ -1473,6 +1473,12 @@ fn permissions_text(m: &javal_env_core::rpc::PluginPermissions) -> String {
     if !m.web.is_empty() {
         out.push(format!("  serves a web page at {}", m.web.join(", ")));
     }
+    if !m.code.is_empty() {
+        out.push(format!(
+            "  runs its own code in a sandbox (no files, network or programs): {}",
+            m.code.join(", ")
+        ));
+    }
     if out.is_empty() {
         out.push("  no services, commands or ports".to_owned());
     }

@@ -26,6 +26,7 @@ child processes; the desktop app, the CLI and the MCP server only send it reques
 | `javal-env-shim` | Per-tool launcher that picks the project's version | Phase 0 |
 | `javal-env-helper` | Windows service that maps site names in the hosts file (only admin-level part) | Phase 2d |
 | `javal-env-app` | Desktop app (Tauri v2 shell around the Svelte 5 page in `app/`) | Phase 3b |
+| `javal-env-wasm` | Sandbox for the code plugins bring (`plugin.wasm`) and its interface, `wit/plugin.wit` | Phase 6e |
 | `javal-env-mcp` | MCP server (`jve mcp`): tools for AI agents over the local API, with allow levels, redaction and an audit log | Phase 4 |
 
 More crates (supervisor, registry, sites, plugin host, MCP, helper) start as modules and
@@ -148,9 +149,10 @@ renamed into `<data>/tmp` and deleted by the next sweep.
 ## Plugins
 
 A plugin is a module that does not ship with Javal Env: a folder with `plugin.toml`, in
-the module format, plus config templates. No plugin code runs inside Javal Env; the
-daemon reads the manifest, renders the templates and runs the program from the plugin's
-tool exactly as it does for built-in modules (code plugins are Phase 6, as WASM).
+the module format, plus config templates. The daemon reads the manifest, renders the
+templates and runs the program from the plugin's tool exactly as it does for built-in
+modules. What templates cannot express, a plugin does in [code of its own](#plugin-code),
+which only ever runs in a sandbox.
 
 The author guide is [PLUGINS.md](PLUGINS.md). Official plugins live in `plugins/<name>/`
 (id `ge.javal.env.<name>`) and are linted as the official registry would by
@@ -159,8 +161,8 @@ cache; Redis has no official Windows build) and Elasticsearch (single node, secu
 `.bat` launcher, plugin install/list/remove actions). MinIO was dropped: upstream no
 longer publishes community binaries.
 
-Package layout: `plugin.toml`, optional `README.md`, `LICENSE`, `icon.svg`, and
-`templates/...`. Nothing else (hidden entries such as `.git` or `.DS_Store` are skipped),
+Package layout: `plugin.toml`, optional `README.md`, `LICENSE`, `icon.svg`, `plugin.wasm`
+(up to 8 MiB, not counted below) and `templates/...`. Nothing else (hidden entries such as `.git` or `.DS_Store` are skipped),
 no links, at most 200 files, 1 MiB per file and 4 MiB in all, names of letters, digits,
 `.`, `_` and `-`, four levels deep at most.
 
@@ -285,6 +287,40 @@ services' state folders and saved settings. `modules.set_settings` checks every 
 against its definition, checks the manifest still loads, saves only the values the user
 chose (defaults stay defaults, so a newer plugin's defaults apply), and restarts the
 module's running services; one that fails is reported in `problems`.
+
+### Plugin code
+
+`[code] hooks = [...]` in the manifest says which hooks `plugin.wasm` implements. The daemon
+calls only those, so the manifest (and with it the review before install and the signed
+registry entry) says everything the code is used for, and nothing has to be compiled to find
+out. The file is part of the package, so its hash is signed like the templates.
+
+- **Interface:** `crates/wasm/wit/plugin.wit`, package `javal-env:plugin@1.0.0`, one
+  interface per hook, so a component exports just what it needs. New hooks are new
+  interfaces; existing ones never change. It targets WASI 0.2 with plain synchronous calls.
+- **Sandbox:** the `javal-env-wasm` crate, on Wasmtime's component model. Every call gets a
+  new instance on its own thread. WASI is linked because language runtimes expect it, with
+  nothing behind it: no files, environment, arguments or programs, and every socket and name
+  lookup refused.
+- **Limits:** 64 MiB over all memories and tables, 5 s of real time (epoch interruption stops
+  code that computes, a timeout stops code that sleeps), 16 MiB copied out of the sandbox,
+  1000 open handles, 200 files with 4 MiB of text, 200 log lines.
+- **`render-files`** runs for one service before its start. It returns `{state}/...` paths
+  and text; the daemon applies the checks templates get (plain path inside the state folder,
+  no listen-everywhere address, nothing a template writes), fills in the path placeholders
+  and writes them. `<state>/.generated-files` lists them, so files that are no longer
+  returned are deleted, also after an update that drops the hook.
+- **`validate-settings`** runs in `modules.set_settings` after the type checks.
+  `render-files` is then tried for every service, so settings that would stop a start are
+  refused before they are saved.
+- **Install** (and `plugins.inspect_local`) compiles the code without running it and checks
+  that it exports its hooks and imports only what the sandbox offers.
+- **Cost:** compiled code is cached in `<data>/cache/wasm` by Wasmtime's own cache, which
+  keys by content, compiler settings and version and trims itself. Engine and code are
+  dropped after each use, so nothing stays in memory. The daemon's cargo feature `wasm` (on
+  by default) leaves all of it out; such a build refuses plugins with code.
+- **Logs and errors** from the code are cut to one line, and values of secret settings are
+  blanked in them, since AI clients below full access can read both.
 
 ### Plugin registries
 
@@ -981,5 +1017,5 @@ origin check (and an audit log).
 - **Local domains:** `.test` only.
 - **MCP over stdio:** no listener; three allow levels (default `change`), redaction of
   database passwords, audit log.
-- **MSRV 1.89:** required by the maintained `zip` crate (older releases have extraction
-  advisories).
+- **MSRV 1.95:** required by Wasmtime 48, the long-term support line with security fixes
+  until August 2028. The older line that builds with 1.89 (36) ends a year earlier.

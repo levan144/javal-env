@@ -227,6 +227,8 @@ export interface PluginPermissions {
   setup_steps: number;
   /** Names its web pages get through the front proxy. */
   web?: string[];
+  /** Hooks its own sandboxed code runs for. */
+  code?: string[];
 }
 
 /** An installed plugin (`plugins.list`). */

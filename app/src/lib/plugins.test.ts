@@ -42,6 +42,9 @@ describe("plugins", () => {
   it("lists what a plugin will do", () => {
     expect(permissionLines(none)).toEqual(["No services, commands or ports"]);
     expect(permissionLines({ ...none, actions: ["flush"] })).toEqual(["Offers action you run yourself: flush"]);
+    expect(permissionLines({ ...none, code: ["render-files"] })).toEqual([
+      "Runs its own code in a sandbox (no files, network or programs): render-files",
+    ]);
     expect(permissionLines({ ...none, web: ["mailpit.test"] })).toEqual(["Serves a web page at mailpit.test"]);
     expect(
       permissionLines({ ports: [1025, 8025], binaries: ["mailpit"], services: ["mailpit"], keeps_running: true, setup_steps: 1 }),

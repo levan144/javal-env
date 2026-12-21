@@ -449,7 +449,7 @@ pub fn prepare_with_notes(paths: &Paths, name: &str) -> Result<(ServiceSpec, Vec
         Some(config) => render_config(paths, t, config, &version_dir, &state, &logs, &mut ports)?,
         None => Vec::new(),
     };
-    render_files(m, t, &version_dir, &state, &logs)?;
+    render_files(paths, m, t, &version_dir, &state, &logs)?;
     let env = service_env(t, &version_dir, &state, &logs);
     run_init_steps(m, t, &version_dir, &state, &logs, &env)?;
     let expand = |args: &[String]| -> Vec<String> {
@@ -484,33 +484,42 @@ pub fn prepare_with_notes(paths: &Paths, name: &str) -> Result<(ServiceSpec, Vec
     Ok((spec, notes))
 }
 
-/// Write the config files a plugin ships as templates (`[[services.files]]`),
-/// filling settings and path placeholders. Destinations were checked to stay
-/// in the state folder when the manifest was loaded.
+/// Write a plugin's config files: the templates it ships
+/// (`[[services.files]]`), with settings and path placeholders filled in, and
+/// the ones its code makes. Destinations stay in the state folder: templates'
+/// were checked when the manifest was loaded, the code's just now.
 fn render_files(
+    paths: &Paths,
     m: &Manifest,
     t: &ServiceTemplate,
     version_dir: &Path,
     state: &Path,
     logs: &Path,
 ) -> Result<()> {
-    if t.files.is_empty() {
-        return Ok(());
-    }
     let Origin::Plugin { dir, .. } = &m.origin else {
+        if t.files.is_empty() {
+            return Ok(());
+        }
         return Err(InstallError::Failed(format!(
             "{} lists template files but is not a plugin",
             m.name
         )));
     };
+    let mut files = Vec::new();
     for f in &t.files {
         let src = dir.join(&f.template);
         let text = fs::read_to_string(&src)
             .map_err(|e| InstallError::Failed(format!("reading {}: {e}", src.display())))?;
         // Settings may have put anything into the text: check it again.
         let text = javal_env_core::plugin::check_rendered(&f.template, &text, m)?;
+        files.push((f.dest.clone(), text));
+    }
+    let generated = crate::plugin_code::render(paths, dir, m, t, Some(&log_path(paths, &t.name)))?;
+    remove_old_generated(state, t, &generated)?;
+    files.extend(generated.into_iter().map(|g| (g.dest, g.text)));
+    for (dest, text) in files {
         let text = expand_arg(&text, version_dir, state, logs);
-        let dest = state_path(state, &f.dest);
+        let dest = state_path(state, &dest);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| InstallError::Failed(format!("creating {}: {e}", parent.display())))?;
@@ -519,6 +528,46 @@ fn render_files(
             .map_err(|e| InstallError::Failed(format!("writing {}: {e}", dest.display())))?;
     }
     Ok(())
+}
+
+/// Paths the plugin's code made last time, one per line. Its own files can
+/// not take this name: they never start with a dot.
+const GENERATED_RECORD: &str = ".generated-files";
+
+/// Delete files the plugin's code made for an earlier start and no longer
+/// makes, so a config folder read with a wildcard holds no leftovers, and
+/// record the ones it makes now.
+fn remove_old_generated(
+    state: &Path,
+    t: &ServiceTemplate,
+    now: &[crate::plugin_code::Generated],
+) -> Result<()> {
+    let record = state.join(GENERATED_RECORD);
+    let old = match fs::read_to_string(&record) {
+        Ok(text) => text,
+        Err(_) if now.is_empty() => return Ok(()),
+        Err(_) => String::new(),
+    };
+    for path in old.lines() {
+        // Checked again: only paths the code could have written, and never a
+        // file that a template writes now.
+        let gone = !now.iter().any(|g| g.dest.eq_ignore_ascii_case(path));
+        if gone && javal_env_core::plugin::check_generated(t, path, "").is_ok() {
+            let path = state_path(state, path);
+            match fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(InstallError::Failed(format!(
+                        "deleting the old {}: {e}",
+                        path.display()
+                    )));
+                }
+                _ => {}
+            }
+        }
+    }
+    let list: String = now.iter().map(|g| format!("{}\n", g.dest)).collect();
+    fs::write(&record, list)
+        .map_err(|e| InstallError::Failed(format!("writing {}: {e}", record.display())))
 }
 
 /// `{state}/a/b` as a path under `state`.

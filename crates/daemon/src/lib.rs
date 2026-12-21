@@ -16,6 +16,7 @@ pub mod metrics;
 pub mod modules;
 pub mod ondemand;
 pub mod phpmyadmin;
+pub mod plugin_code;
 pub mod plugin_registry;
 pub mod plugins;
 pub mod process;

@@ -1,0 +1,26 @@
+# The plugin code the sandbox tests run. Built by the tests themselves for
+# wasm32-wasip2, so it is not part of the workspace.
+[package]
+name = "test-plugin"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = { version = "0.64.1", default-features = false, features = ["macros", "realloc"] }
+
+[features]
+# Leaves the `validate-settings` hook out.
+render-only = []
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true
+
+[workspace]
