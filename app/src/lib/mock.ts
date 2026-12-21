@@ -36,6 +36,7 @@ function service(
     version,
     ports,
     log: `C:\\Users\\dev\\AppData\\Local\\Javal\\Env\\logs\\${name}.log`,
+    ...(name === "nginx" || name === "apache" ? { on_demand_capable: true } : {}),
     ...(status === "running" ? { pid: 4000 + name.length * 7, since: now() - 3 * 3600 } : {}),
   };
 }
@@ -337,7 +338,11 @@ export function mockTransport(): Transport {
     const i = services.findIndex((s) => s.name === name);
     const cur = services[i];
     if (!cur) throw new DaemonError({ code: -32002, message: `unknown service \`${name}\`` });
-    const next = service(name, status, cur.version ?? "", cur.ports);
+    const asleep = status === "stopped" && cur.on_demand?.active;
+    const next = {
+      ...service(name, asleep ? "sleeping" : status, cur.version ?? "", cur.ports),
+      ...(cur.on_demand ? { on_demand: cur.on_demand } : {}),
+    };
     services[i] = next;
     emit({ topic: "service", service: next });
     return next;
@@ -353,6 +358,19 @@ export function mockTransport(): Transport {
     }),
     "services.list": () => ({ services: structuredClone(services) }),
     "services.start": (p) => setStatus(p.service, "running"),
+    "services.set_on_demand": (p) => {
+      const cur = services.find((s) => s.name === p.service);
+      if (!cur) throw new DaemonError({ code: -32002, message: `unknown service \`${p.service}\`` });
+      if (!cur.on_demand_capable) {
+        throw new DaemonError({ code: -32602, message: `${p.service} has no web page, so no request can wake it` });
+      }
+      const m = p.idle_minutes ?? cur.on_demand?.idle_minutes ?? 15;
+      if (m < 1 || m > 1440) throw new DaemonError({ code: -32602, message: `idle_minutes must be 1-1440, not ${m}` });
+      if (p.enabled) cur.on_demand = { idle_minutes: m, active: settings.front_proxy };
+      else delete cur.on_demand;
+      const running = cur.status === "running" || cur.status === "restarting";
+      return setStatus(p.service, running ? cur.status : "stopped");
+    },
     "services.stop": (p) => setStatus(p.service, "stopped"),
     "services.restart": (p) => setStatus(p.service, "running"),
     "services.logs": (p) => ({ lines: fakeLog(p.service, p.lines ?? 100) }),

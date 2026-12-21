@@ -12,6 +12,7 @@ pub mod hosts;
 pub mod installer;
 pub mod metrics;
 pub mod modules;
+pub mod ondemand;
 pub mod phpmyadmin;
 pub mod plugin_registry;
 pub mod plugins;
@@ -32,7 +33,7 @@ use javal_env_core::paths::Paths;
 use javal_env_core::rpc::{
     DbCreateParams, DbPasswordParams, Event, Id, InstallParams, InstalledResult, LogsParams,
     LogsResult, METRICS_INTERVAL_MS, MetricsHistoryParams, MetricsHistoryResult, ModuleParams,
-    ModuleSettingsPatch, ModulesResult, Notification, PingResult, PluginIdParams,
+    ModuleSettingsPatch, ModulesResult, Notification, OnDemandParams, PingResult, PluginIdParams,
     PluginInstallLocalParams, PluginInstallParams, PluginRemoveParams, PluginSourceAddParams,
     PluginSourceRemoveParams, PluginSourcesResult, PluginsResult, ProxyStatus, RemoveParams,
     Request, Response, RpcError, RunActionParams, ServiceParams, ServicesResult, SettingsPatch,
@@ -69,23 +70,45 @@ pub struct State {
     helper: std::sync::Mutex<hosts::Helper>,
     /// Front proxy on 80/443; listens only while a site server runs behind it.
     proxy: proxy::FrontProxy,
+    /// This state, for tasks that outlive a request (the idle watch).
+    me: std::sync::Weak<State>,
+    /// Whether the on-demand idle watch runs.
+    idle_watch: std::sync::atomic::AtomicBool,
+    /// How long a "minute" of idle time is (tests shorten it).
+    idle_minute: std::sync::Mutex<Duration>,
 }
 
 impl State {
     pub fn new(endpoint: String, paths: Paths, shim_exe: Option<PathBuf>) -> Arc<Self> {
         let (shutdown, _) = watch::channel(false);
-        Arc::new(Self {
-            started: Instant::now(),
-            endpoint,
-            paths,
-            shim_exe,
-            shutdown,
-            changes: Mutex::new(()),
-            supervisor: Arc::new(Supervisor::default()),
-            metrics: Arc::new(metrics::Metrics::default()),
-            helper: std::sync::Mutex::new(hosts::Helper::system()),
-            proxy: proxy::FrontProxy::default(),
+        Arc::new_cyclic(|me| {
+            let proxy = proxy::FrontProxy::default();
+            proxy.set_waker(Arc::new(ondemand::DaemonWaker::new(me.clone())));
+            Self {
+                started: Instant::now(),
+                endpoint,
+                paths,
+                shim_exe,
+                shutdown,
+                changes: Mutex::new(()),
+                supervisor: Arc::new(Supervisor::default()),
+                metrics: Arc::new(metrics::Metrics::default()),
+                helper: std::sync::Mutex::new(hosts::Helper::system()),
+                proxy,
+                me: me.clone(),
+                idle_watch: std::sync::atomic::AtomicBool::new(false),
+                idle_minute: std::sync::Mutex::new(Duration::from_secs(60)),
+            }
         })
+    }
+
+    /// Make an idle "minute" of on-demand services this long (tests).
+    pub fn set_idle_minute(&self, minute: Duration) {
+        *self.idle_minute.lock().unwrap_or_else(|e| e.into_inner()) = minute;
+    }
+
+    fn idle_minute(&self) -> Duration {
+        *self.idle_minute.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Never talk to the machine's hosts helper (tests, so they cannot touch
@@ -514,6 +537,10 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
             }
             Err(e) => Err(e),
         },
+        method::SERVICES_SET_ON_DEMAND => match params::<OnDemandParams>(req.params) {
+            Ok(p) => set_on_demand(state, p).await.and_then(to_value),
+            Err(e) => Err(e),
+        },
         method::SITES_SET_ROUTES => match params::<SiteRoutesParams>(req.params) {
             Ok(p) => {
                 let _guard = state.changes.lock().await;
@@ -922,7 +949,17 @@ async fn service_action(
     action: &str,
     name: &str,
 ) -> Result<javal_env_core::rpc::ServiceInfo, RpcError> {
-    let _guard = state.changes.lock().await;
+    let guard = state.changes.lock().await;
+    service_action_locked(state, &guard, action, name).await
+}
+
+/// [`service_action`] for a caller that holds the change lock (`_held`).
+async fn service_action_locked(
+    state: &State,
+    _held: &tokio::sync::MutexGuard<'_, ()>,
+    action: &str,
+    name: &str,
+) -> Result<javal_env_core::rpc::ServiceInfo, RpcError> {
     // Validate the name before touching the supervisor.
     services::get(&state.paths, &state.supervisor, name)
         .await
@@ -1338,9 +1375,10 @@ async fn sync_proxy(state: &State) -> Vec<String> {
     // App sites, path rules (which work while their site's server is
     // stopped) and module web pages need the proxy too, but only while the
     // setting is on; site servers already behind it keep it either way.
+    // Sleeping on-demand services need it to wake them.
     let others = blocking(move || {
         if services::site_layout(&paths)? != site::Layout::Proxied {
-            return Ok((false, Vec::new()));
+            return Ok((false, Vec::new(), Vec::new()));
         }
         let apps = sites::load_sites(&paths)?
             .iter()
@@ -1350,14 +1388,18 @@ async fn sync_proxy(state: &State) -> Vec<String> {
             .filter(|p| p.problem.is_none())
             .map(|p| p.service)
             .collect();
-        Ok((apps, pages))
+        let on_demand: Vec<String> = ondemand::wakeable(&paths)?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        Ok((apps, pages, on_demand))
     })
     .await;
-    let (apps, page_services) = match others {
+    let (apps, page_services, on_demand) = match others {
         Ok(v) => v,
         Err(e) => {
             problems.push(format!("front proxy routes not updated: {}", e.message));
-            (false, Vec::new())
+            (false, Vec::new(), Vec::new())
         }
     };
     let mut services = Vec::new();
@@ -1366,13 +1408,17 @@ async fn sync_proxy(state: &State) -> Vec<String> {
             services.push(name);
         }
     }
-    if running.is_empty() && !apps && services.is_empty() {
+    if running.is_empty() && !apps && services.is_empty() && on_demand.is_empty() {
         state.proxy.stop().await;
         return problems;
     }
+    let mut awake = false;
+    for name in &on_demand {
+        awake |= state.supervisor.active_spec(name).await.is_some();
+    }
     let paths = state.paths.clone();
     problems.extend(
-        match blocking(move || proxy::plan(&paths, &running, &services)).await {
+        match blocking(move || proxy::plan(&paths, &running, &services, &on_demand)).await {
             Ok(plan) => {
                 state.proxy.set_routes(plan.routes);
                 state.proxy.set_tls(plan.tls);
@@ -1389,7 +1435,30 @@ async fn sync_proxy(state: &State) -> Vec<String> {
         Ok(_) => {}
         Err(e) => problems.push(e.message),
     }
+    if awake {
+        ondemand::watch_idle(state);
+    }
     problems
+}
+
+/// `services.set_on_demand`: save the setting, then let the proxy know
+/// (it keeps running for a sleeping service, and wakes it).
+async fn set_on_demand(
+    state: &State,
+    p: OnDemandParams,
+) -> Result<javal_env_core::rpc::ServiceInfo, RpcError> {
+    let _guard = state.changes.lock().await;
+    let paths = state.paths.clone();
+    let service = p.service.clone();
+    blocking(move || ondemand::set(&paths, &p)).await?;
+    let problems = sync_proxy(state).await;
+    let mut info = services::get(&state.paths, &state.supervisor, &service)
+        .await
+        .map_err(rpc_err)?;
+    if !problems.is_empty() {
+        info.message = Some(format!("saved, but {}", problems.join("; ")));
+    }
+    Ok(info)
 }
 
 async fn proxy_status(state: &State) -> Result<ProxyStatus, RpcError> {

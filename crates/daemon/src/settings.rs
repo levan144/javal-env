@@ -64,6 +64,27 @@ pub(crate) fn write_value(
     key: &str,
     value: toml_edit::Item,
 ) -> Result<()> {
+    edit(path, |doc| {
+        let entry = doc
+            .entry(table)
+            .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
+        let Some(t) = entry.as_table_like_mut() else {
+            return Err(InstallError::Invalid(format!(
+                "`{table}` in {} must be a table",
+                path.display()
+            )));
+        };
+        t.insert(key, value);
+        Ok(())
+    })
+}
+
+/// Change the config file with `f`, keeping the rest of it (comments
+/// included) as it is. Nothing is saved that the loader would reject.
+pub(crate) fn edit(
+    path: &Path,
+    f: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>,
+) -> Result<()> {
     let text = match fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
@@ -77,16 +98,7 @@ pub(crate) fn write_value(
     let mut doc: toml_edit::DocumentMut = text
         .parse()
         .map_err(|e| InstallError::Invalid(format!("invalid {}: {e}", path.display())))?;
-    let entry = doc
-        .entry(table)
-        .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
-    let Some(t) = entry.as_table_like_mut() else {
-        return Err(InstallError::Invalid(format!(
-            "`{table}` in {} must be a table",
-            path.display()
-        )));
-    };
-    t.insert(key, value);
+    f(&mut doc)?;
     let out = doc.to_string();
     // Never save something that the loader would reject.
     toml::from_str::<Config>(&out)
