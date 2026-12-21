@@ -1309,6 +1309,14 @@ ports = [{port}]
         set(json!({ "mode": "tell" })).await,
         "name=ann password=***",
     );
+    refused(
+        set(json!({ "mode": "secret-path" })).await,
+        "`{state}/name=ann password=***",
+    );
+    refused(
+        set(json!({ "mode": "clash" })).await,
+        "cannot exist together",
+    );
     let config = std::fs::read_to_string(paths.config_file()).expect("config");
     assert!(!config.contains("mode"), "{config}");
 
@@ -1316,6 +1324,14 @@ ports = [{port}]
     let _: ModuleSettings = ok(set(json!({ "mode": "fewer" })).await);
     assert_eq!(read("main.conf"), "fewer\n");
     assert!(!svc.join("conf").join("users.conf").exists());
+
+    let _: ModuleSettings = ok(set(json!({ "mode": "folder" })).await);
+    wait_for_port(port).await;
+    assert!(svc.join("conf").is_file());
+    let st: ModuleSettings = ok(set(json!({ "mode": "" })).await);
+    assert!(st.problems.is_empty(), "{:?}", st.problems);
+    wait_for_port(port).await;
+    assert!(read("main.conf").contains("for codesvc"));
 
     // Also when an update drops the hook.
     std::fs::write(src.join("plugin.toml"), text(r#""validate-settings""#)).expect("manifest");

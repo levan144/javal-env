@@ -514,7 +514,7 @@ fn render_files(
         let text = javal_env_core::plugin::check_rendered(&f.template, &text, m)?;
         files.push((f.dest.clone(), text));
     }
-    let generated = crate::plugin_code::render(paths, dir, m, t, Some(&log_path(paths, &t.name)))?;
+    let generated = crate::plugin_code::render(paths, dir, m, t, &log_path(paths, &t.name))?;
     remove_old_generated(state, t, &generated)?;
     files.extend(generated.into_iter().map(|g| (g.dest, g.text)));
     for (dest, text) in files {
@@ -561,13 +561,27 @@ fn remove_old_generated(
                         path.display()
                     )));
                 }
-                _ => {}
+                _ => remove_empty_parents(state, &path),
             }
         }
     }
     let list: String = now.iter().map(|g| format!("{}\n", g.dest)).collect();
     fs::write(&record, list)
         .map_err(|e| InstallError::Failed(format!("writing {}: {e}", record.display())))
+}
+
+/// Delete the folders that held `file` and are empty now, so that a file may
+/// take the name of one. The state folder and its own `logs` and `temp` stay.
+fn remove_empty_parents(state: &Path, file: &Path) {
+    for dir in file.ancestors().skip(1).take_while(|d| *d != state) {
+        let own = javal_env_core::plugin::STATE_FOLDERS
+            .iter()
+            .any(|f| state_path(state, f) == dir);
+        // Fails when something is left in it.
+        if own || fs::remove_dir(dir).is_err() {
+            return;
+        }
+    }
 }
 
 /// `{state}/a/b` as a path under `state`.

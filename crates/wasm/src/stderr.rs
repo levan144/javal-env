@@ -7,11 +7,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
+use javal_env_core::plugin::Secrets;
 use tokio::io::AsyncWrite;
 use wasmtime_wasi::cli::{IsTerminal, StdoutStream};
 use wasmtime_wasi::p2::{OutputStream, Pollable, StreamResult};
 
 const KEEP: usize = 4096;
+/// Longest a secret setting can be, in bytes.
+const MAX_SECRET: usize = 256;
 
 /// Accepts everything and remembers the end.
 #[derive(Debug, Clone, Default)]
@@ -27,10 +30,17 @@ impl Tail {
         }
     }
 
-    /// What was written last.
-    pub fn text(&self) -> String {
+    /// What was written last, without part of a secret at its start.
+    pub fn text(&self, secrets: &Secrets) -> String {
         let buf = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        String::from_utf8_lossy(&buf).into_owned()
+        let text = String::from_utf8_lossy(&buf);
+        if buf.len() < KEEP {
+            return text.into_owned();
+        }
+        // The cut may have left the end of a secret at the start, where it is
+        // not recognised. Blank the whole ones, then drop that much.
+        let blanked = secrets.one_line(&text, KEEP);
+        blanked.chars().skip(MAX_SECRET).collect()
     }
 }
 
@@ -96,9 +106,14 @@ mod tests {
     #[test]
     fn keeps_only_the_end() {
         let t = Tail::default();
-        t.push(&vec![b'a'; KEEP]);
+        let secrets = Secrets::new(vec!["hunter22".to_owned()]);
+        t.push(b"hunter22");
+        assert_eq!(t.text(&secrets), "hunter22");
+        // Leaves `ter22` as the first of the kept bytes.
+        t.push(&vec![b'a'; KEEP - 12]);
         t.push(b"the end");
-        assert_eq!(t.text().len(), KEEP);
-        assert!(t.text().ends_with("athe end"));
+        let text = t.text(&secrets);
+        assert!(!text.contains("22"), "{text}");
+        assert!(text.ends_with("athe end"));
     }
 }

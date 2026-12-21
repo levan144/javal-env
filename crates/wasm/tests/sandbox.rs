@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use javal_env_core::module::CodeHook;
 use javal_env_core::plugin::SettingValue;
-use javal_env_wasm::{Call, CodeError, GeneratedFile, Level, MAX_LOG_LINES, PluginCode};
+use javal_env_wasm::{Call, CodeError, GeneratedFile, Level, MAX_LOG_LINES, PluginCode, deadline};
 
 fn guest() -> &'static [u8] {
     static WASM: OnceLock<Vec<u8>> = OnceLock::new();
@@ -31,7 +31,7 @@ fn text(key: &str, value: &str) -> (String, SettingValue) {
 }
 
 fn render(mode: &str) -> Call<Vec<GeneratedFile>> {
-    code().render_files("web", &[text("mode", mode)])
+    code().render_files("web", &[text("mode", mode)], deadline())
 }
 
 fn failure(mode: &str) -> String {
@@ -54,7 +54,7 @@ fn settings_go_in_and_files_come_out() {
         ("tls".to_owned(), SettingValue::Bool(false)),
         ("users".to_owned(), SettingValue::List(vec![user])),
     ];
-    let call = code().render_files("web", &settings);
+    let call = code().render_files("web", &settings, deadline());
     let files = call.result.expect("render");
     assert_eq!(files[0].path, "{state}/conf/main.conf");
     assert_eq!(files[0].content, "root {state}/www\nfor web\n");
@@ -70,9 +70,14 @@ fn settings_go_in_and_files_come_out() {
 #[test]
 fn settings_are_accepted_or_refused() {
     let code = code();
-    assert_eq!(code.validate_settings(&[text("mode", "")]).result, Ok(()));
     assert_eq!(
-        code.validate_settings(&[text("mode", "invalid")]).result,
+        code.validate_settings(&[text("mode", "")], deadline())
+            .result,
+        Ok(())
+    );
+    assert_eq!(
+        code.validate_settings(&[text("mode", "invalid")], deadline())
+            .result,
         Err(CodeError::Refused("mode cannot be `invalid`".to_owned()))
     );
     assert_eq!(
@@ -96,7 +101,7 @@ fn endless_work_and_endless_waits_are_stopped() {
     let code = code();
     for mode in ["loop", "sleep"] {
         let started = Instant::now();
-        let call = code.render_files("web", &[text("mode", mode)]);
+        let call = code.render_files("web", &[text("mode", mode)], deadline());
         assert_eq!(
             call.result,
             Err(CodeError::Failed(
@@ -107,6 +112,19 @@ fn endless_work_and_endless_waits_are_stopped() {
         let took = started.elapsed();
         assert!(took < Duration::from_secs(15), "{mode} took {took:?}");
     }
+}
+
+#[test]
+fn calls_can_share_a_deadline() {
+    let code = code();
+    let started = Instant::now();
+    let soon = started + Duration::from_millis(500);
+    for _ in 0..4 {
+        let call = code.render_files("web", &[text("mode", "loop")], soon);
+        assert!(call.result.is_err());
+    }
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(4), "took {took:?}");
 }
 
 #[test]

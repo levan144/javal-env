@@ -18,10 +18,10 @@ mod run;
 mod stderr;
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use javal_env_core::module::CodeHook;
-use javal_env_core::plugin::SettingValue;
+use javal_env_core::plugin::{Secrets, SettingValue};
 use wasmtime::component::{Component, InstancePre, Linker};
 use wasmtime::{Cache, CacheConfig, Config, Engine};
 
@@ -31,6 +31,12 @@ use run::Sandbox;
 pub const MAX_MEMORY: usize = 64 * 1024 * 1024;
 /// Longest one call may take.
 pub const TIME_LIMIT: Duration = Duration::from_secs(5);
+/// When a call that starts now has to be done. Calls that belong together
+/// share one, so many of them cannot add up to a long wait.
+pub fn deadline() -> Instant {
+    Instant::now() + TIME_LIMIT
+}
+
 /// Most files one `render-files` call may return.
 pub const MAX_FILES: usize = 200;
 /// Most text all returned files may hold together.
@@ -110,6 +116,7 @@ pub struct Call<T> {
 pub struct PluginCode {
     engine: Engine,
     pre: InstancePre<Sandbox>,
+    secrets: Secrets,
 }
 
 impl std::fmt::Debug for PluginCode {
@@ -134,7 +141,17 @@ impl PluginCode {
         let pre = linker.instantiate_pre(&component).map_err(|e| {
             CodeError::Invalid(format!("asks for something plugins do not get: {e:#}"))
         })?;
-        Ok(Self { engine, pre })
+        Ok(Self {
+            engine,
+            pre,
+            secrets: Secrets::default(),
+        })
+    }
+
+    /// Blank these values in everything the code logs and in its errors.
+    pub fn hiding(mut self, secrets: Secrets) -> Self {
+        self.secrets = secrets;
+        self
     }
 
     /// Check that the code exports a hook under its exact interface.
@@ -151,9 +168,10 @@ impl PluginCode {
         &self,
         service: &str,
         settings: &[(String, SettingValue)],
+        deadline: Instant,
     ) -> Call<Vec<GeneratedFile>> {
         let settings = settings_in(settings);
-        let mut call = run::call(&self.engine, async |store| {
+        let mut call = run::call(&self.engine, &self.secrets, deadline, async |store| {
             let guest = hooks::render::GuestIndices::new(&self.pre)?;
             let instance = self.pre.instantiate_async(&mut *store).await?;
             guest
@@ -177,9 +195,13 @@ impl PluginCode {
     }
 
     /// Hook `validate-settings`: whether these settings fit together.
-    pub fn validate_settings(&self, settings: &[(String, SettingValue)]) -> Call<()> {
+    pub fn validate_settings(
+        &self,
+        settings: &[(String, SettingValue)],
+        deadline: Instant,
+    ) -> Call<()> {
         let settings = settings_in(settings);
-        run::call(&self.engine, async |store| {
+        run::call(&self.engine, &self.secrets, deadline, async |store| {
             let guest = hooks::validate::GuestIndices::new(&self.pre)?;
             let instance = self.pre.instantiate_async(&mut *store).await?;
             guest

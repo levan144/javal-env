@@ -673,23 +673,109 @@ fn check_code(m: &Manifest) -> Result<(), String> {
     Ok(())
 }
 
+/// A plugin's secret setting values, to keep them out of text its code says.
+#[derive(Clone, Default)]
+pub struct Secrets(Vec<String>);
+
+impl std::fmt::Debug for Secrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Secrets({})", self.0.len())
+    }
+}
+
+impl Secrets {
+    /// The values in effect in `m`, also those inside lists.
+    pub fn of(m: &Manifest) -> Self {
+        let mut out = Vec::new();
+        for (key, def) in &m.settings {
+            match (def.kind, m.values.get(key)) {
+                (SettingKind::Secret, Some(SettingValue::Str(s))) => out.push(s.clone()),
+                (SettingKind::List, Some(SettingValue::List(items))) => {
+                    for (field, d) in &def.fields {
+                        if d.kind == SettingKind::Secret {
+                            let values = items.iter().filter_map(|i| i.get(field));
+                            out.extend(values.map(ToString::to_string));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self::new(out)
+    }
+
+    pub fn new(mut values: Vec<String>) -> Self {
+        values.retain(|s| !s.is_empty());
+        // Longest first: one secret may begin with another.
+        values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        values.dedup();
+        Self(values)
+    }
+
+    /// Text from a plugin made safe to show: secrets as `***`, one line, at
+    /// most `max` characters. Secrets are found before anything is cut, so no
+    /// half of one is left at the end.
+    pub fn one_line(&self, text: &str, max: usize) -> String {
+        let mut rest = text.trim();
+        let mut out = String::new();
+        let mut len = 0;
+        while let Some(c) = rest.chars().next() {
+            if len >= max {
+                out.push('…');
+                break;
+            }
+            if let Some(s) = self.0.iter().find(|s| rest.starts_with(s.as_str())) {
+                out.push_str("***");
+                len += 3;
+                rest = &rest[s.len()..];
+            } else {
+                out.push(if c.is_control() { ' ' } else { c });
+                len += 1;
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+        out
+    }
+}
+
+/// Whether two `{state}/...` files cannot both exist: the same path, or one
+/// is a folder on the way to the other. Case is ignored, as on Windows.
+pub fn paths_clash(a: &str, b: &str) -> bool {
+    let (a, b) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
+    let inside = |x: &str, y: &str| x.strip_prefix(y).is_some_and(|r| r.starts_with('/'));
+    a == b || inside(&a, &b) || inside(&b, &a)
+}
+
+/// Folders in every service's state folder that the daemon makes.
+pub const STATE_FOLDERS: &[&str] = &["{state}/logs", "{state}/temp"];
+
 /// Check a config file the plugin's code made for service `s` before it is
 /// written, like a rendered template: a plain path inside the state folder
-/// that no template uses, and no address that listens on every interface.
+/// that nothing else uses, and no address that listens on every interface.
+/// The message may quote secrets: pass it through [`Secrets::one_line`].
 pub fn check_generated(s: &ServiceTemplate, path: &str, content: &str) -> Result<(), PluginError> {
     let ok = path
         .strip_prefix("{state}/")
         .is_some_and(is_valid_package_path);
     if !ok {
         return Err(PluginError(format!(
-            "the plugin's code wants to write `{}`; paths must be like {{state}}/conf/a.conf, \
-             with letters, digits, `.`, `_` and `-`",
-            path.escape_debug().take(200).collect::<String>()
+            "the plugin's code wants to write `{path}`; paths must be like {{state}}/conf/a.conf, \
+             with letters, digits, `.`, `_` and `-`"
         )));
     }
-    if s.files.iter().any(|f| f.dest.eq_ignore_ascii_case(path)) {
+    let clash = if s.files.iter().any(|f| paths_clash(&f.dest, path)) {
+        Some("a template already writes")
+    } else if s.init.iter().any(|i| paths_clash(&i.creates, path)) {
+        // Its existence would make the first start skip that step.
+        Some("a setup step creates")
+    } else if STATE_FOLDERS.iter().any(|f| f.eq_ignore_ascii_case(path)) {
+        Some("is a folder of the service")
+    } else {
+        None
+    };
+    if let Some(why) = clash {
         return Err(PluginError(format!(
-            "the plugin's code wants to write `{path}`, which a template already writes"
+            "the plugin's code wants to write `{path}`, which {why}"
         )));
     }
     if let Some(found) = template_binds_everywhere(content) {
@@ -1498,8 +1584,41 @@ choices = ["read", "write"]
         }
         let e = check("{state}/conf/EXTRA.conf", "").expect_err("template's file");
         assert!(e.0.contains("template already writes"), "{e}");
+        for (path, why) in [
+            ("{state}/conf", "template already writes"),
+            ("{state}/conf/extra.conf/a", "template already writes"),
+            ("{state}/data", "setup step creates"),
+            ("{state}/data/a.conf", "setup step creates"),
+            ("{state}/Logs", "folder of the service"),
+        ] {
+            let e = check(path, "").expect_err(path);
+            assert!(e.0.contains(why), "{path}: {e}");
+        }
+        check("{state}/logs/a.conf", "").expect("inside it is fine");
         let e = check("{state}/a", "bind 0.0.0.0").expect_err("public");
         assert!(e.0.contains("every network interface"), "{e}");
+    }
+
+    #[test]
+    fn secrets_stay_out_of_plugin_text() {
+        let s = Secrets::new(
+            ["hunter", "hunter22", "*", "*", ""]
+                .map(str::to_owned)
+                .to_vec(),
+        );
+        assert_eq!(s.one_line(" hunter22\nor hunter ", 100), "*** or ***");
+        assert_eq!(s.one_line("a*b", 100), "a***b");
+        assert_eq!(s.one_line("a\u{1b}[31mb", 100), "a [31mb");
+        // Cut in the middle of a secret: nothing of it is left.
+        let long = format!("{}hunter22 end", "é".repeat(8));
+        assert_eq!(s.one_line(&long, 10), format!("{}***…", "é".repeat(8)));
+        assert_eq!(s.one_line(&long, 8), format!("{}…", "é".repeat(8)));
+        let users = MAILPIT.replace(
+            "[[services]]",
+            "[settings.key]\ntype = \"secret\"\ndefault = \"k1\"\n\n[[services]]",
+        );
+        let s = Secrets::of(&plugin(&users).expect("valid"));
+        assert_eq!(s.one_line("key k1, mode fast", 100), "key ***, mode fast");
     }
 
     #[test]

@@ -210,8 +210,8 @@ cp target/wasm32-wasip2/release/my_plugin.wasm ../plugin.wasm
 
 Use the world `renders-files`, `validates-settings` or `plugin` (both hooks). Good to know:
 
-- Files go to `{state}/...` paths of letters, digits, `.`, `_` and `-`. `{state}`, `{logs}`
-  and `{version}` in the text are filled in afterwards, as in templates. A file you returned
+- Files go to `{state}/...` paths of letters, digits, `.`, `_` and `-`, and not where a template or a
+  setup step writes. `{state}`, `{logs}` and `{version}` in the text are filled in afterwards, as in templates. A file you returned
   last time and not this time is deleted.
 - Each call starts fresh, with 64 MiB of memory and 5 seconds. It sees its settings, the
   clock and random numbers; there are no files, network, environment variables or programs.

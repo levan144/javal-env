@@ -8,11 +8,11 @@
 //! costs nothing while its hooks are not running; `<data>/cache/wasm` keeps
 //! the compiled form.
 
-use std::collections::BTreeSet;
 use std::path::Path;
 
 use javal_env_core::module::{CodeHook, Manifest, ServiceTemplate};
 use javal_env_core::paths::Paths;
+use javal_env_core::plugin::{self, Secrets};
 
 use crate::installer::InstallError;
 
@@ -40,44 +40,64 @@ pub fn check(paths: &Paths, dir: &Path, m: &Manifest) -> Result<()> {
 }
 
 /// Before settings are saved: the `validate-settings` hook accepts the
-/// values in `m`, and `render-files` makes usable files from them.
+/// values in `m`, and `render-files` makes usable files from them. All of it
+/// together gets the time of one call, since other changes wait for it.
 pub fn check_settings(paths: &Paths, dir: &Path, m: &Manifest) -> Result<()> {
-    if has_hook(m, CodeHook::ValidateSettings) {
-        sandbox::validate(paths, dir, m)?;
+    let render = has_hook(m, CodeHook::RenderFiles);
+    let validate = has_hook(m, CodeHook::ValidateSettings);
+    if !render && !validate {
+        return Ok(());
     }
-    for t in &m.services {
-        render(paths, dir, m, t, None)?;
+    let code = sandbox::Code::load(paths, dir, m)?;
+    if validate {
+        code.validate()?;
+    }
+    if render {
+        for t in &m.services {
+            check_files(m, t, &code.render(&t.name, None)?)?;
+        }
     }
     Ok(())
 }
 
 /// The config files the `render-files` hook makes for service `t`, none
-/// without the hook. What the code logs goes to `log`, or else to the
-/// daemon's own log.
+/// without the hook. What the code logs goes to `log`.
 pub fn render(
     paths: &Paths,
     dir: &Path,
     m: &Manifest,
     t: &ServiceTemplate,
-    log: Option<&Path>,
+    log: &Path,
 ) -> Result<Vec<Generated>> {
     if !has_hook(m, CodeHook::RenderFiles) {
         return Ok(Vec::new());
     }
-    let files = sandbox::render(paths, dir, m, &t.name, log)?;
-    // Windows and macOS ignore case, so the same name twice is refused there
-    // and here alike.
-    let mut seen = BTreeSet::new();
-    for f in &files {
-        javal_env_core::plugin::check_generated(t, &f.dest, &f.text)?;
-        if !seen.insert(f.dest.to_ascii_lowercase()) {
-            return Err(InstallError::Invalid(format!(
-                "{}: the plugin's code returned `{}` twice",
-                m.name, f.dest
-            )));
+    let files = sandbox::Code::load(paths, dir, m)?.render(&t.name, Some(log))?;
+    check_files(m, t, &files)?;
+    Ok(files)
+}
+
+fn check_files(m: &Manifest, t: &ServiceTemplate, files: &[Generated]) -> Result<()> {
+    // The messages quote paths and text the code made, maybe from secrets.
+    let refuse = |why: &str| {
+        let why = Secrets::of(m).one_line(why, 500);
+        Err(InstallError::Invalid(format!("{}: {why}", m.name)))
+    };
+    for (i, f) in files.iter().enumerate() {
+        if let Err(e) = plugin::check_generated(t, &f.dest, &f.text) {
+            return refuse(&e.0);
+        }
+        if let Some(other) = files[..i]
+            .iter()
+            .find(|o| plugin::paths_clash(&o.dest, &f.dest))
+        {
+            return refuse(&format!(
+                "the plugin's code returned both `{}` and `{}`, which cannot exist together",
+                other.dest, f.dest
+            ));
         }
     }
-    Ok(files)
+    Ok(())
 }
 
 #[cfg(feature = "wasm")]
@@ -85,10 +105,11 @@ mod sandbox {
     use std::fs;
     use std::io::Write;
     use std::path::Path;
+    use std::time::Instant;
 
     use javal_env_core::module::{CodeHook, Manifest};
     use javal_env_core::paths::Paths;
-    use javal_env_core::plugin::{CODE_FILE, MAX_CODE_BYTES, SettingKind, SettingValue};
+    use javal_env_core::plugin::{CODE_FILE, MAX_CODE_BYTES, Secrets, SettingValue};
     use javal_env_wasm::{Call, CodeError, LogLine, PluginCode};
     use tracing::{info, warn};
 
@@ -124,60 +145,55 @@ mod sandbox {
             .try_for_each(|h| code.check_hook(*h).map_err(error))
     }
 
-    pub fn validate(paths: &Paths, dir: &Path, m: &Manifest) -> Result<()> {
-        let call = load(paths, dir)?.validate_settings(&settings(m));
-        finish(m, call, None)
+    /// A plugin's code with its settings, for calls that share one deadline.
+    pub struct Code<'a> {
+        code: PluginCode,
+        m: &'a Manifest,
+        settings: Vec<(String, SettingValue)>,
+        deadline: Instant,
     }
 
-    pub fn render(
-        paths: &Paths,
-        dir: &Path,
-        m: &Manifest,
-        service: &str,
-        log: Option<&Path>,
-    ) -> Result<Vec<Generated>> {
-        let call = load(paths, dir)?.render_files(service, &settings(m));
-        let files = finish(m, call, log)?;
-        Ok(files
-            .into_iter()
-            .map(|f| Generated {
-                dest: f.path,
-                text: f.content,
+    impl<'a> Code<'a> {
+        /// The time starts here, after compiling.
+        pub fn load(paths: &Paths, dir: &Path, m: &'a Manifest) -> Result<Self> {
+            let code = load(paths, dir)?.hiding(Secrets::of(m));
+            let settings = m.values.iter().map(|(k, v)| (k.clone(), v.clone()));
+            Ok(Self {
+                code,
+                m,
+                settings: settings.collect(),
+                deadline: javal_env_wasm::deadline(),
             })
-            .collect())
+        }
+
+        pub fn validate(&self) -> Result<()> {
+            let call = self.code.validate_settings(&self.settings, self.deadline);
+            finish(self.m, call, None)
+        }
+
+        pub fn render(&self, service: &str, log: Option<&Path>) -> Result<Vec<Generated>> {
+            let call = self
+                .code
+                .render_files(service, &self.settings, self.deadline);
+            let files = finish(self.m, call, log)?;
+            Ok(files
+                .into_iter()
+                .map(|f| Generated {
+                    dest: f.path,
+                    text: f.content,
+                })
+                .collect())
+        }
     }
 
-    fn settings(m: &Manifest) -> Vec<(String, SettingValue)> {
-        m.values
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect()
-    }
-
-    /// Keep what the call logged and turn its error into ours. Both are read
-    /// by people and AI clients who may not see secrets, so those are blanked.
+    /// Keep what the call logged and turn its error into ours. Secrets are
+    /// already blanked in both: AI clients that may not see them read these.
     fn finish<T>(m: &Manifest, call: Call<T>, log: Option<&Path>) -> Result<T> {
-        let secrets = secrets(m);
-        let lines: Vec<LogLine> = call
-            .log
-            .into_iter()
-            .map(|l| LogLine {
-                text: blank(&l.text, &secrets),
-                ..l
-            })
-            .collect();
-        write_log(m, &lines, log);
-        call.result.map_err(|e| {
-            let e = match e {
-                CodeError::Refused(t) => CodeError::Refused(blank(&t, &secrets)),
-                CodeError::Failed(t) => CodeError::Failed(blank(&t, &secrets)),
-                CodeError::Invalid(t) => CodeError::Invalid(t),
-            };
-            match error(e) {
-                InstallError::Invalid(t) => InstallError::Invalid(format!("{}: {t}", m.name)),
-                InstallError::Failed(t) => InstallError::Failed(format!("{}: {t}", m.name)),
-                other => other,
-            }
+        write_log(m, &call.log, log);
+        call.result.map_err(|e| match error(e) {
+            InstallError::Invalid(t) => InstallError::Invalid(format!("{}: {t}", m.name)),
+            InstallError::Failed(t) => InstallError::Failed(format!("{}: {t}", m.name)),
+            other => other,
         })
     }
 
@@ -204,50 +220,6 @@ mod sandbox {
             warn!(plugin = %m.id, path = %path.display(), error = %e, "could not log what plugin code said");
         }
     }
-
-    /// Values of secret settings, also inside lists, longest first so that
-    /// one secret inside another does not leave a part behind.
-    fn secrets(m: &Manifest) -> Vec<String> {
-        let mut out = Vec::new();
-        for (key, def) in &m.settings {
-            match (def.kind, m.values.get(key)) {
-                (SettingKind::Secret, Some(SettingValue::Str(s))) => out.push(s.clone()),
-                (SettingKind::List, Some(SettingValue::List(items))) => {
-                    for (field, d) in &def.fields {
-                        if d.kind == SettingKind::Secret {
-                            out.extend(
-                                items
-                                    .iter()
-                                    .filter_map(|i| i.get(field))
-                                    .map(ToString::to_string),
-                            );
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        out.retain(|s| !s.is_empty());
-        out.sort_by_key(|s| std::cmp::Reverse(s.len()));
-        out
-    }
-
-    fn blank(text: &str, secrets: &[String]) -> String {
-        secrets
-            .iter()
-            .fold(text.to_owned(), |t, s| t.replace(s, "***"))
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn secrets_are_blanked() {
-            let secrets = ["hunter22".to_owned(), "hunter".to_owned()];
-            assert_eq!(blank("hunter22 is not hunter", &secrets), "*** is not ***");
-        }
-    }
 }
 
 #[cfg(not(feature = "wasm"))]
@@ -269,17 +241,20 @@ mod sandbox {
         missing()
     }
 
-    pub fn validate(_: &Paths, _: &Path, _: &Manifest) -> Result<()> {
-        missing()
-    }
+    /// Never made: loading always fails.
+    pub enum Code {}
 
-    pub fn render(
-        _: &Paths,
-        _: &Path,
-        _: &Manifest,
-        _: &str,
-        _: Option<&Path>,
-    ) -> Result<Vec<Generated>> {
-        missing()
+    impl Code {
+        pub fn load(_: &Paths, _: &Path, _: &Manifest) -> Result<Self> {
+            missing()
+        }
+
+        pub fn validate(&self) -> Result<()> {
+            match *self {}
+        }
+
+        pub fn render(&self, _: &str, _: Option<&Path>) -> Result<Vec<Generated>> {
+            match *self {}
+        }
     }
 }

@@ -4,6 +4,7 @@
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use javal_env_core::plugin::Secrets;
 use wasmtime::component::{HasSelf, Linker, ResourceTable};
 use wasmtime::{Engine, ResourceLimiter, Store, UpdateDeadline};
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
@@ -29,12 +30,13 @@ pub struct Sandbox {
     wasi: WasiCtx,
     table: ResourceTable,
     limits: Limits,
+    secrets: Secrets,
     log: Vec<LogLine>,
     dropped: usize,
 }
 
 impl Sandbox {
-    fn new(stderr: Tail) -> Self {
+    fn new(stderr: Tail, secrets: Secrets) -> Self {
         let mut table = ResourceTable::new();
         table.set_max_capacity(MAX_HANDLES);
         // The builder's defaults share nothing: no files, arguments,
@@ -50,6 +52,7 @@ impl Sandbox {
             wasi,
             table,
             limits: Limits::default(),
+            secrets,
             log: Vec::new(),
             dropped: 0,
         }
@@ -80,23 +83,9 @@ impl logging::Host for Sandbox {
                 logging::Level::Warn => Level::Warn,
                 logging::Level::Error => Level::Error,
             },
-            text: one_line(&text),
+            text: self.secrets.one_line(&text, MAX_TEXT),
         });
     }
-}
-
-/// Text from a plugin, made safe to print: one line, limited length.
-fn one_line(text: &str) -> String {
-    let mut out: String = text
-        .trim()
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(MAX_TEXT)
-        .collect();
-    if text.trim().chars().nth(MAX_TEXT).is_some() {
-        out.push('…');
-    }
-    out
 }
 
 /// Counts memory over every memory and table of the call, since a component
@@ -171,12 +160,14 @@ pub fn link(linker: &mut Linker<Sandbox>) -> wasmtime::Result<()> {
 /// daemon's own work.
 pub fn call<T: Send>(
     engine: &Engine,
+    secrets: &Secrets,
+    deadline: Instant,
     f: impl AsyncFnOnce(&mut Store<Sandbox>) -> wasmtime::Result<Result<T, String>> + Send,
 ) -> Call<T> {
     std::thread::scope(|scope| {
         let worker = std::thread::Builder::new()
             .name("plugin-code".to_owned())
-            .spawn_scoped(scope, || call_here(engine, f));
+            .spawn_scoped(scope, || call_here(engine, secrets, deadline, f));
         match worker.map(std::thread::ScopedJoinHandle::join) {
             Ok(Ok(call)) => call,
             Ok(Err(_)) => failed("the sandbox stopped unexpectedly".to_owned()),
@@ -194,6 +185,8 @@ fn failed<T>(message: String) -> Call<T> {
 
 fn call_here<T>(
     engine: &Engine,
+    secrets: &Secrets,
+    deadline: Instant,
     f: impl AsyncFnOnce(&mut Store<Sandbox>) -> wasmtime::Result<Result<T, String>>,
 ) -> Call<T> {
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -204,12 +197,11 @@ fn call_here<T>(
         Err(e) => return failed(format!("starting the event loop: {e}")),
     };
     let stderr = Tail::default();
-    let mut store = Store::new(engine, Sandbox::new(stderr.clone()));
+    let mut store = Store::new(engine, Sandbox::new(stderr.clone(), secrets.clone()));
     store.limiter(|s| &mut s.limits);
     store.set_hostcall_fuel(MAX_TRANSFER);
     // Two guards share one deadline: the ticks stop code that computes, the
     // timeout stops code that waits (sleeps) inside a host call.
-    let deadline = Instant::now() + TIME_LIMIT;
     store.set_epoch_deadline(1);
     store.epoch_deadline_callback(move |_| {
         Ok(if Instant::now() >= deadline {
@@ -219,7 +211,7 @@ fn call_here<T>(
         })
     });
     let result = with_ticks(engine, || {
-        runtime.block_on(async { tokio::time::timeout(TIME_LIMIT, f(&mut store)).await })
+        runtime.block_on(async { tokio::time::timeout_at(deadline.into(), f(&mut store)).await })
     });
     let late = Instant::now() >= deadline;
     let sandbox = store.into_data();
@@ -232,16 +224,19 @@ fn call_here<T>(
     }
     let result = match result {
         Ok(Ok(Ok(value))) => Ok(value),
-        Ok(Ok(Err(message))) => Err(CodeError::Refused(match one_line(&message) {
-            m if m.is_empty() => "the plugin gave no reason".to_owned(),
-            m => m,
-        })),
+        Ok(Ok(Err(message))) => Err(CodeError::Refused(
+            match secrets.one_line(&message, MAX_TEXT) {
+                m if m.is_empty() => "the plugin gave no reason".to_owned(),
+                m => m,
+            },
+        )),
         Err(_) => Err(CodeError::Failed(too_slow())),
         Ok(Err(_)) if late => Err(CodeError::Failed(too_slow())),
         Ok(Err(e)) => Err(CodeError::Failed(crash_text(
             &e,
             sandbox.limits.refused,
-            &stderr.text(),
+            &stderr,
+            secrets,
         ))),
     };
     Call { result, log }
@@ -253,16 +248,21 @@ fn too_slow() -> String {
 
 /// Why the code crashed: the memory limit, else what it printed (a Rust
 /// panic message, say), else Wasmtime's reason.
-fn crash_text(e: &wasmtime::Error, out_of_memory: bool, stderr: &str) -> String {
+fn crash_text(
+    e: &wasmtime::Error,
+    out_of_memory: bool,
+    stderr: &Tail,
+    secrets: &Secrets,
+) -> String {
     if out_of_memory {
         return format!(
             "it needed more than {} MiB of memory",
             MAX_MEMORY / (1024 * 1024)
         );
     }
-    let printed = one_line(stderr);
+    let printed = secrets.one_line(&stderr.text(secrets), MAX_TEXT);
     if printed.is_empty() {
-        one_line(&format!("{e:#}"))
+        secrets.one_line(&format!("{e:#}"), MAX_TEXT)
     } else {
         printed
     }
@@ -298,11 +298,5 @@ mod tests {
         assert!(l.refused);
         assert!(l.memory_growing(0, MAX_MEMORY / 2, None).expect("ok"));
         assert!(!l.table_growing(0, 1, None).expect("ok"));
-    }
-
-    #[test]
-    fn plugin_text_becomes_one_short_line() {
-        assert_eq!(one_line(" a\n\u{1b}[31mb "), "a  [31mb");
-        assert_eq!(one_line(&"é".repeat(2000)).chars().count(), MAX_TEXT + 1);
     }
 }

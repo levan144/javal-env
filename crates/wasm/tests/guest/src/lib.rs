@@ -126,6 +126,16 @@ impl Render for Plugin {
             "large" => Ok(vec![file("{state}/large", "x".repeat(5 * 1024 * 1024))]),
             "escape" => Ok(vec![file("{state}/../../outside", "x".to_owned())]),
             "public" => Ok(vec![file("{state}/a.conf", "bind 0.0.0.0\n".to_owned())]),
+            "secret-path" => Ok(vec![file(
+                &format!("{{state}}/{}", users(&settings)),
+                String::new(),
+            )]),
+            "clash" => Ok(vec![
+                file("{state}/users", String::new()),
+                file("{state}/users/ann.conf", String::new()),
+            ]),
+            // Takes the name of the folder the other modes write to.
+            "folder" => Ok(vec![file("{state}/conf", "a file now\n".to_owned())]),
             "fewer" => Ok(vec![file("{state}/conf/main.conf", "fewer\n".to_owned())]),
             "probe" => Ok(vec![file("{state}/probe", probe())]),
             _ => Ok(vec![

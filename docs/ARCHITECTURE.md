@@ -307,12 +307,13 @@ out. The file is part of the package, so its hash is signed like the templates.
   1000 open handles, 200 files with 4 MiB of text, 200 log lines.
 - **`render-files`** runs for one service before its start. It returns `{state}/...` paths
   and text; the daemon applies the checks templates get (plain path inside the state folder,
-  no listen-everywhere address, nothing a template writes), fills in the path placeholders
+  no listen-everywhere address, no clash with templates, setup outputs or each other), fills in the path placeholders
   and writes them. `<state>/.generated-files` lists them, so files that are no longer
   returned are deleted, also after an update that drops the hook.
 - **`validate-settings`** runs in `modules.set_settings` after the type checks.
   `render-files` is then tried for every service, so settings that would stop a start are
-  refused before they are saved.
+  refused before they are saved. The whole check shares one 5 s limit, since other changes
+  wait for it.
 - **Install** (and `plugins.inspect_local`) compiles the code without running it and checks
   that it exports its hooks and imports only what the sandbox offers.
 - **Cost:** compiled code is cached in `<data>/cache/wasm` by Wasmtime's own cache, which
@@ -320,7 +321,7 @@ out. The file is part of the package, so its hash is signed like the templates.
   dropped after each use, so nothing stays in memory. The daemon's cargo feature `wasm` (on
   by default) leaves all of it out; such a build refuses plugins with code.
 - **Logs and errors** from the code are cut to one line, and values of secret settings are
-  blanked in them, since AI clients below full access can read both.
+  blanked in them before anything is cut, since AI clients below full access can read both.
 
 ### Plugin registries
 

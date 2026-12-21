@@ -920,6 +920,22 @@ async fn install_plugin(
     state: &State,
     from: PluginFrom,
 ) -> Result<javal_env_core::rpc::PluginInfo, RpcError> {
+    // Compiling can take seconds: done before other changes have to wait.
+    let paths = state.paths.clone();
+    let from = blocking(move || {
+        match &from {
+            PluginFrom::Local(src, _) if src.is_absolute() => {
+                plugins::compile_code(&paths, src, false)?;
+            }
+            // Refused below.
+            PluginFrom::Local(..) => {}
+            PluginFrom::Registry(pkg) => {
+                plugins::compile_code(&paths, &pkg.dir, pkg.meta.is_official())?;
+            }
+        }
+        Ok(from)
+    })
+    .await?;
     let guard = state.changes.lock().await;
     let pages_before = web_pages(state).await;
     let paths = state.paths.clone();

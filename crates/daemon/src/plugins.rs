@@ -110,6 +110,12 @@ fn local_meta(src: &Path) -> Meta {
     }
 }
 
+/// Compile the code of a plugin that is about to be installed, so that the
+/// checks made while nothing else can change find it in the cache.
+pub fn compile_code(paths: &Paths, src: &Path, official: bool) -> Result<()> {
+    crate::plugin_code::check(paths, src, &plugin::lint(src, official)?)
+}
+
 /// [`check_local`] for a folder that will be installed with `meta`.
 pub fn check_dir(paths: &Paths, src: &Path, meta: &Meta) -> Result<(Manifest, bool)> {
     let official = meta.is_official();
