@@ -104,14 +104,15 @@ enum Cmd {
     Stop { service: String },
     /// Restart a service.
     Restart { service: String },
-    /// Let a web server or a service with a web page start on its first
-    /// request and stop after idle time: `jve on-demand nginx on --idle 15`.
+    /// Let a web server, database or other service start on its first
+    /// request or connection and stop after idle time:
+    /// `jve on-demand mariadb on --idle 15`.
     /// Without on/off, show the setting.
     OnDemand {
         service: String,
         #[arg(value_name = "on|off", value_parser = parse_on_off)]
         state: Option<bool>,
-        /// Minutes without requests before it stops (1-1440, default 15).
+        /// Minutes without use before it stops (1-1440, default 15).
         #[arg(long, value_name = "MINUTES")]
         idle: Option<u16>,
     },
@@ -1724,15 +1725,19 @@ fn on_demand_text(s: &ServiceInfo) -> String {
     match &s.on_demand {
         None => format!("{} starts and stops only when you say so", s.name),
         Some(d) if d.active => format!(
-            "{} starts on its first request and stops after {} without requests",
+            "{} starts on its first request or connection and stops after {} without use",
             s.name,
             minutes(d.idle_minutes)
         ),
         Some(d) => format!(
-            "{} is set to run on demand (stops after {} idle), but no request can wake it \
-             now: it needs the front proxy, its module on, and a web page with its name",
+            "{} is set to run on demand (stops after {} idle), but nothing can wake it \
+             now: {}",
             s.name,
-            minutes(d.idle_minutes)
+            minutes(d.idle_minutes),
+            s.message.as_deref().unwrap_or(
+                "its module must be on and a version installed; web servers also need the \
+                 front proxy"
+            )
         ),
     }
 }
@@ -2199,12 +2204,12 @@ mod tests {
             idle_minutes: 15,
             active: true,
         });
-        assert!(on_demand_text(&s).contains("after 15 minutes without requests"));
+        assert!(on_demand_text(&s).contains("after 15 minutes without use"));
         s.on_demand = Some(javal_env_core::rpc::OnDemandInfo {
             idle_minutes: 15,
             active: false,
         });
-        assert!(on_demand_text(&s).contains("no request can wake it"));
+        assert!(on_demand_text(&s).contains("nothing can wake it"));
         assert_eq!(minutes(1), "1 minute");
     }
 

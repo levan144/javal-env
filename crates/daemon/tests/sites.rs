@@ -218,15 +218,10 @@ async fn on_demand_through_rpc() {
     let r = call(
         &state,
         method::SERVICES_SET_ON_DEMAND,
-        json!({"service": "mariadb", "enabled": true}),
+        json!({"service": "php-8.3", "enabled": true}),
     )
     .await;
-    assert!(
-        r.error
-            .expect("no web page")
-            .message
-            .contains("cannot run on demand")
-    );
+    assert!(r.error.expect("a pool").message.contains("PHP pool"));
     let r = call(
         &state,
         method::SERVICES_SET_ON_DEMAND,
@@ -268,5 +263,5 @@ async fn on_demand_through_rpc() {
         .iter()
         .find(|s| s.name == "mariadb")
         .expect("mariadb");
-    assert!(!maria.on_demand_capable && maria.on_demand.is_none());
+    assert!(maria.on_demand.is_none(), "off unless asked for");
 }

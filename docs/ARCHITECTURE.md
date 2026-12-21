@@ -219,6 +219,8 @@ Plugin fields on top of the module format:
   case). Values are up to 4096 bytes, no control characters, and may use `{version}`,
   `{state}`, `{logs}` and `{settings.<key>}`; in plugins they may not hold `0.0.0.0`,
   `[::]` or `*:`.
+- `on_demand = "allowed" | "never"` (default `allowed`): whether the user may let the service
+  sleep until someone connects (see "On-demand services").
 - `port_ranges = [[low, high]]`: inclusive, at most 100 ports each, at most 256 ports per
   service in all; bounds may be port settings. Merged into `ports` when loaded, so they are
   checked free before start, listed in the install permissions, and follow the plugin
@@ -686,24 +688,40 @@ between the two layouts, and changing it restarts running web servers.
 
 ### On-demand services
 
-A web server or a service with a web page can **run on demand** (`ondemand.rs`): it sleeps
-until a request for one of its names reaches the front proxy, and stops after
-`idle_minutes` (1-1440, default 15) without requests. The setting is
+Any service with a port can **run on demand** (`ondemand.rs`): it sleeps until something
+needs it, and stops after `idle_minutes` (1-1440, default 15) without use. The setting is
 `[on_demand.<service>] idle_minutes = 15` in `config.toml`; nothing else changes, so the
-user can still start and stop it by hand (a stopped one sleeps again).
+user can still start and stop it by hand (a stopped one sleeps again). It is off by default
+for every service.
 
-- **Which services.** Site servers (`site::SERVERS`) and services whose every port is a
-  module's `[[web]]` page port (`ondemand::capable`, reported as
-  `ServiceInfo.on_demand_capable`). A service with another port (Mailpit's SMTP) is left
-  out: that port would be refused while it sleeps and would not count as use. PHP pools
-  follow their web server; databases, other TCP ports and such services come with TCP
-  waking in Phase 6d.
-  Turning it on needs the front proxy, which does the waking. A service can wake only
-  while the front proxy is on, its module is on and (for a page) the page has its name;
-  otherwise the setting is kept but inactive (`OnDemandInfo.active = false`).
+- **Which services, and what wakes them.** `ondemand::capable`, reported as
+  `ServiceInfo.on_demand_capable`:
+  - Site servers (`site::SERVERS`) wake on a request through the front proxy, which they
+    therefore need. Their own ports are internal.
+  - Every other service with a port wakes on a connection to it, which needs no proxy. If it
+    also has a `[[web]]` page with a name, a request for the page wakes it too.
+  - Not PHP pools (they follow their web server), services without a port, and services
+    whose manifest says `on_demand = "never"`, for ones that work without connections.
+  - The setting is kept but inactive (`OnDemandInfo.active = false`) while nothing can wake
+    the service: module off, nothing installed to start, a port another program has (the
+    service's `message` says so), or no front proxy for a site server.
 - **Sleeping.** A stopped service whose setting is active reports status `sleeping`. The
   proxy keeps running for it, and its routes carry the ports it will listen on with
   `Demand::Asleep` (`ProxyRoute.sleeping`).
+- **Held ports** (`held.rs`). While a service that wakes on connections sleeps, the daemon
+  itself listens on its `ports` on 127.0.0.1 (not on `port_ranges`): on all of them or, when
+  one is taken, on none. The first connection wakes the service. The daemon lets go of the
+  ports at the last moment before the program starts, takes the connections still in the
+  queue along, and passes these waiting connections on (a plain two-way copy) once the
+  service listens, for at most 60 s. From then on clients reach the service directly, so
+  the daemon adds nothing to a query. Connections made in the short gap between letting go
+  and the program listening are refused, as with any start. A failed start closes the
+  waiting connections; the log says why. Held ports are lined up again
+  (`ondemand::sync_ports`, under the change lock) after every start and stop, setting,
+  module, plugin and version change, at daemon start, and by the idle watch when a service
+  ended by itself. Status is `sleeping` only once they are held (a `services` event says so);
+  until then it is `stopped`. Starting another service on a held port fails with `PORT_IN_USE` naming
+  the sleeping one. `db.create` and `db.set_password` start a sleeping database first.
 - **Waking.** A request for a sleeping service asks the daemon's `DaemonWaker` to start
   it, through the same path as `services.start` (pools, ports, routes), one start per
   service at a time; requests that arrive meanwhile join that start, also once the routes
@@ -713,13 +731,20 @@ user can still start and stop it by hand (a stopped one sleeps again).
   (`Retry-After: 2`). A failed start is reported on the page for 30 s before the next
   request tries again, so a broken service is not restarted on every request. Path rules
   never wake anything, since they go to other ports.
-- **Idle stop.** The proxy counts requests per awake on-demand service: open requests,
+- **Idle stop.** For services with held ports the daemon is not in the path, so once a
+  minute it reads the system's TCP connection table (`conns.rs`: `GetTcpTable` on Windows,
+  `/proc/net/tcp` and `tcp6` on Linux). A loopback connection to one of the ports counts as
+  use while open; a closed one the system still lists counts once, so short connections
+  between two looks are seen too. If the table cannot be read, nothing is stopped. An app
+  with a connection pool keeps its database awake. Requests for its page count as well.
+  Platforms without a readable table (macOS for now) offer on demand for site servers only.
+  For web requests, the proxy counts requests per awake on-demand service: open requests,
   responses still streaming and upgraded connections (WebSocket) keep it busy; the last
   one to end sets the idle clock. A service counts as used from the moment it woke (or was
   started by hand). The idle watch runs only while some on-demand service is awake, checks
   once a minute, and stops the ones idle for their `idle_minutes` through `services.stop`,
-  checking again once it holds the change lock so a request that came meanwhile keeps the
-  service up; it ends itself when none is awake, so an idle daemon still does no periodic
+  checking again once it holds the change lock so a request or connection that came
+  meanwhile keeps the service up; it ends itself when none is awake, so an idle daemon still does no periodic
   work. A start task that ended without a result does not block later wakes.
 - **API.** `services.set_on_demand` (`OnDemandParams`: `service`, `enabled`,
   `idle_minutes`; returns `ServiceInfo` with `on_demand`); `services.list` shows

@@ -225,6 +225,8 @@ pub struct Supervisor {
     stop_timeout: Duration,
     /// Names of services whose status changed.
     events: broadcast::Sender<String>,
+    /// Set by [`Supervisor::stop_all`]: nothing starts any more.
+    closed: std::sync::atomic::AtomicBool,
 }
 
 impl Default for Supervisor {
@@ -253,12 +255,19 @@ impl Supervisor {
             backoff_base,
             stop_timeout,
             events: broadcast::channel(256).0,
+            closed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     /// Names of services as their status changes (each change once).
     pub fn subscribe(&self) -> broadcast::Receiver<String> {
         self.events.subscribe()
+    }
+
+    /// Tell subscribers that `name` looks different to clients, although
+    /// its process did not change (its ports are held now).
+    pub fn notify(&self, name: &str) {
+        let _ = self.events.send(name.to_owned());
     }
 
     /// CPU and memory of every service with live processes.
@@ -294,6 +303,14 @@ impl Supervisor {
     /// failed to spawn). Starting a running service does nothing.
     pub async fn start(&self, spec: ServiceSpec) -> Result<Status, SuperviseError> {
         let mut entries = self.entries.lock().await;
+        // Checked under the lock `stop_all` lists the services with, so none
+        // slips in behind it.
+        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(SuperviseError::Spawn {
+                service: spec.name,
+                message: "the daemon is stopping".into(),
+            });
+        }
         if let Some(e) = entries.get(&spec.name) {
             let current = e.shared.get();
             if matches!(
@@ -456,16 +473,17 @@ impl Supervisor {
             .collect()
     }
 
-    /// Daemon shutdown: stop every service. With `keep_outliving`,
+    /// Daemon shutdown: stop every service and start none from now on. With `keep_outliving`,
     /// services with `outlive` are only let go of and keep running.
     pub async fn stop_all(&self, keep_outliving: bool) {
-        let entries: Vec<(String, bool)> = self
-            .entries
-            .lock()
-            .await
-            .iter()
-            .map(|(n, e)| (n.clone(), keep_outliving && e.spec.outlive.is_some()))
-            .collect();
+        let entries: Vec<(String, bool)> = {
+            let entries = self.entries.lock().await;
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+            entries
+                .iter()
+                .map(|(n, e)| (n.clone(), keep_outliving && e.spec.outlive.is_some()))
+                .collect()
+        };
         for (name, outlive) in entries {
             if outlive {
                 self.release(&name).await;

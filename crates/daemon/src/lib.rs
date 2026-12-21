@@ -5,9 +5,11 @@
 #![deny(unsafe_code)]
 
 pub mod actions;
+pub mod conns;
 pub mod dbadmin;
 pub mod dbauth;
 pub mod events;
+pub mod held;
 pub mod hosts;
 pub mod installer;
 pub mod metrics;
@@ -70,6 +72,8 @@ pub struct State {
     helper: std::sync::Mutex<hosts::Helper>,
     /// Front proxy on 80/443; listens only while a site server runs behind it.
     proxy: proxy::FrontProxy,
+    /// Ports of sleeping on-demand services, held to wake them.
+    held: held::HeldPorts,
     /// This state, for tasks that outlive a request (the idle watch).
     me: std::sync::Weak<State>,
     /// Whether the on-demand idle watch runs.
@@ -83,7 +87,9 @@ impl State {
         let (shutdown, _) = watch::channel(false);
         Arc::new_cyclic(|me| {
             let proxy = proxy::FrontProxy::default();
-            proxy.set_waker(Arc::new(ondemand::DaemonWaker::new(me.clone())));
+            // One waker, so a request and a connection share a start.
+            let waker = Arc::new(ondemand::DaemonWaker::new(me.clone()));
+            proxy.set_waker(waker.clone());
             Self {
                 started: Instant::now(),
                 endpoint,
@@ -95,6 +101,7 @@ impl State {
                 metrics: Arc::new(metrics::Metrics::default()),
                 helper: std::sync::Mutex::new(hosts::Helper::system()),
                 proxy,
+                held: held::HeldPorts::new(waker),
                 me: me.clone(),
                 idle_watch: std::sync::atomic::AtomicBool::new(false),
                 idle_minute: std::sync::Mutex::new(Duration::from_secs(60)),
@@ -166,6 +173,9 @@ pub async fn serve(mut listener: Listener, state: Arc<State>) -> Result<(), IpcE
         for p in sync_proxy(&startup).await {
             warn!(problem = %p, "front proxy at startup");
         }
+        for p in ondemand::sync_ports(&startup).await {
+            warn!(problem = %p, "on-demand services at startup");
+        }
     });
     loop {
         tokio::select! {
@@ -193,6 +203,8 @@ pub async fn serve(mut listener: Listener, state: Arc<State>) -> Result<(), IpcE
     if drained.is_err() {
         connections.shutdown().await;
     }
+    // Nothing may wake a service that is about to stop for good.
+    state.held.close().await;
     let keep = settings::keep_databases_running(&state.paths);
     state.supervisor.stop_all(keep).await;
     state.proxy.stop().await;
@@ -325,8 +337,38 @@ async fn subscribe(
     }
 }
 
+/// Methods after which other services may be on demand, or other ports
+/// theirs (starts, stops and `services.set_on_demand` see to it themselves).
+fn may_change_ports(method: &str) -> bool {
+    matches!(
+        method,
+        method::MODULES_ENABLE
+            | method::MODULES_DISABLE
+            | method::MODULES_SET_SETTINGS
+            | method::PLUGINS_INSTALL
+            | method::PLUGINS_INSTALL_LOCAL
+            | method::PLUGINS_UPDATE
+            | method::PLUGINS_REMOVE
+            | method::VERSIONS_INSTALL
+            | method::VERSIONS_REMOVE
+    )
+}
+
 /// Route one request to its handler.
 pub async fn dispatch(req: Request, state: &State) -> Response {
+    let sync = may_change_ports(&req.method);
+    let resp = handle(req, state).await;
+    // Also after a failure, which may have stopped a service first.
+    if sync {
+        let _guard = state.changes.lock().await;
+        for p in ondemand::sync_ports(state).await {
+            warn!(problem = %p, "on-demand services after a change");
+        }
+    }
+    resp
+}
+
+async fn handle(req: Request, state: &State) -> Response {
     if req.jsonrpc != "2.0" {
         return Response::err(
             Some(req.id),
@@ -473,7 +515,12 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
         method::SERVICES_LIST => services::list(&state.paths, &state.supervisor)
             .await
             .map_err(rpc_err)
-            .and_then(|services| to_value(ServicesResult { services })),
+            .and_then(|mut services| {
+                for s in &mut services {
+                    ondemand::note_held(state, s);
+                }
+                to_value(ServicesResult { services })
+            }),
         method::SERVICES_START | method::SERVICES_STOP | method::SERVICES_RESTART => {
             match params::<ServiceParams>(req.params) {
                 Ok(p) => service_action(state, &req.method, &p.service)
@@ -597,21 +644,36 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
         // data folder (and choosing its password) never races a change.
         method::DB_SET_PASSWORD => match params::<DbPasswordParams>(req.params) {
             Ok(p) => {
-                let _guard = state.changes.lock().await;
-                dbadmin::set_password(&state.paths, &state.supervisor, p)
-                    .await
-                    .map_err(rpc_err)
-                    .and_then(to_value)
+                let guard = state.changes.lock().await;
+                // Before the first start the password is only kept.
+                let has_data = services::state_dir(&state.paths, &p.service)
+                    .join("data")
+                    .exists();
+                let woken = if has_data {
+                    wake_database(state, &guard, &p.service).await
+                } else {
+                    Ok(())
+                };
+                match woken {
+                    Ok(()) => dbadmin::set_password(&state.paths, &state.supervisor, p)
+                        .await
+                        .map_err(rpc_err)
+                        .and_then(to_value),
+                    Err(e) => Err(e),
+                }
             }
             Err(e) => Err(e),
         },
         method::DB_CREATE => match params::<DbCreateParams>(req.params) {
             Ok(p) => {
-                let _guard = state.changes.lock().await;
-                dbadmin::create(&state.paths, &state.supervisor, p)
-                    .await
-                    .map_err(rpc_err)
-                    .and_then(to_value)
+                let guard = state.changes.lock().await;
+                match wake_database(state, &guard, &p.service).await {
+                    Ok(()) => dbadmin::create(&state.paths, &state.supervisor, p)
+                        .await
+                        .map_err(rpc_err)
+                        .and_then(to_value),
+                    Err(e) => Err(e),
+                }
             }
             Err(e) => Err(e),
         },
@@ -960,6 +1022,53 @@ async fn service_action_locked(
     action: &str,
     name: &str,
 ) -> Result<javal_env_core::rpc::ServiceInfo, RpcError> {
+    let mut done = run_service_action(state, action, name).await;
+    // Whatever came of it, the ports of what sleeps now are held.
+    if !services::is_pool(name) {
+        for p in ondemand::sync_ports(state).await {
+            warn!(problem = %p, "on-demand services after {action} {name}");
+        }
+    }
+    if let Ok(info) = &mut done {
+        ondemand::note_held(state, info);
+    }
+    done
+}
+
+/// Start database `name` if it sleeps, for a command that needs it.
+async fn wake_database(
+    state: &State,
+    held: &tokio::sync::MutexGuard<'_, ()>,
+    name: &str,
+) -> Result<(), RpcError> {
+    // The command itself reports unknown services and ones not running.
+    let asleep = service_info(state, name)
+        .await
+        .is_ok_and(|i| i.status == "sleeping");
+    if asleep {
+        service_action_locked(state, held, method::SERVICES_START, name).await?;
+    }
+    Ok(())
+}
+
+/// One service as clients see it.
+async fn service_info(
+    state: &State,
+    name: &str,
+) -> Result<javal_env_core::rpc::ServiceInfo, RpcError> {
+    let mut info = services::get(&state.paths, &state.supervisor, name)
+        .await
+        .map_err(rpc_err)?;
+    ondemand::note_held(state, &mut info);
+    Ok(info)
+}
+
+/// The work of [`service_action_locked`].
+async fn run_service_action(
+    state: &State,
+    action: &str,
+    name: &str,
+) -> Result<javal_env_core::rpc::ServiceInfo, RpcError> {
     // Validate the name before touching the supervisor.
     services::get(&state.paths, &state.supervisor, name)
         .await
@@ -1031,6 +1140,20 @@ async fn service_action_locked(
                     .filter(|p| !spec.idle_ports.contains(p))
                     .map(|p| (spec.name.clone(), *p))
                     .collect();
+                // The daemon may hold its ports; let go at the last moment,
+                // so that connections wait instead of being refused.
+                state.held.release(name).await;
+                for port in &spec.ports {
+                    if let Some(other) = state.held.holder_of(*port) {
+                        return Err(RpcError::new(
+                            code::PORT_IN_USE,
+                            format!(
+                                "port {port} is kept for {other}, which sleeps until someone \
+                                 connects; turn that off with `jve on-demand {other} off`"
+                            ),
+                        ));
+                    }
+                }
                 state
                     .supervisor
                     .start(spec)
@@ -1390,7 +1513,8 @@ async fn sync_proxy(state: &State) -> Vec<String> {
             .collect();
         let on_demand: Vec<String> = ondemand::wakeable(&paths)?
             .into_iter()
-            .map(|(name, _)| name)
+            .filter(|w| w.proxy)
+            .map(|w| w.name)
             .collect();
         Ok((apps, pages, on_demand))
     })
@@ -1451,10 +1575,9 @@ async fn set_on_demand(
     let paths = state.paths.clone();
     let service = p.service.clone();
     blocking(move || ondemand::set(&paths, &p)).await?;
-    let problems = sync_proxy(state).await;
-    let mut info = services::get(&state.paths, &state.supervisor, &service)
-        .await
-        .map_err(rpc_err)?;
+    let mut problems = sync_proxy(state).await;
+    problems.extend(ondemand::sync_ports(state).await);
+    let mut info = service_info(state, &service).await?;
     if !problems.is_empty() {
         info.message = Some(format!("saved, but {}", problems.join("; ")));
     }

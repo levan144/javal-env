@@ -78,16 +78,20 @@ jve restart nginx
 jve stop nginx
 ```
 
-Web servers (and plugin services that only serve a web page) can run **on demand**: they
-sleep until a browser asks for one of their sites, start within a moment, and stop again
-after some idle time. It needs the front proxy (on by default). Services with other ports,
-such as Mailpit's SMTP port, cannot yet, since a sleeping one would refuse that port.
+Services can run **on demand**: they sleep until something needs them, start within a
+moment, and stop again after some idle time. Web servers wake when a browser asks for one of
+their sites (this needs the front proxy, on by default); databases, caches, mail catchers and
+other services wake on the first connection to their port. It is off until you turn it on:
 
 ```sh
 jve on-demand nginx on --idle 15   # sleep until the first request, stop after 15 idle minutes
-jve on-demand nginx                # show the setting
-jve on-demand nginx off
+jve on-demand mariadb on           # sleep until the first connection
+jve on-demand mariadb              # show the setting
+jve on-demand mariadb off
 ```
+
+An open connection counts as use, so an app that keeps one open (a connection pool, a
+database tool) keeps its database running.
 
 Quitting Javal Env (tray Quit or `jve daemon stop`) stops every service. To keep MariaDB and
 PostgreSQL running between restarts, turn on "Keep databases running after exit" in

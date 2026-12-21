@@ -27,8 +27,8 @@
   <header>
     <h1 class="text-lg font-semibold">Services</h1>
     <p class="text-[13px] text-muted">
-      Start, stop and watch each service. Web servers and services with a web page can run on
-      demand: they sleep until a browser asks for them, and stop again when nobody uses them.
+      Start, stop and watch each service. Any service with a port can run on
+      demand: it sleeps until something asks for it, and stops again when nobody uses it.
       {#if hidden}{hidden} more belong to modules that are off.{/if}
     </p>
   </header>
@@ -61,7 +61,7 @@
             <td class="px-4 py-2.5">
               {#if s.on_demand_capable || s.on_demand}
                 <div class="flex items-center gap-2">
-                  <label class="flex cursor-pointer items-center" title="Start on the first request, stop when idle">
+                  <label class="flex cursor-pointer items-center" title="Start on the first request or connection, stop when idle">
                     <input
                       type="checkbox"
                       role="switch"
@@ -89,7 +89,7 @@
                       disabled={!!busy[s.name]}
                       onchange={(e) => void onDemand(s.name, true, Number(e.currentTarget.value))}
                       aria-label="Idle time before {serviceLabel(s.name)} stops"
-                      title="Stops after this long without requests"
+                      title="Stops after this long without requests or connections"
                     >
                       {#each idleChoices(s.on_demand.idle_minutes) as m (m)}
                         <option value={m}>{idleLabel(m)} idle</option>
@@ -98,7 +98,8 @@
                     {#if !s.on_demand.active}
                       <span
                         class="text-warn"
-                        title="No request can wake it now: it needs the front proxy, its module on, and a web page with its name."
+                        title={s.message ??
+                          "Nothing can wake it now: a version must be installed, and web servers need the front proxy."}
                       >
                         <TriangleAlert class="size-4" aria-label="Cannot wake now" />
                       </span>

@@ -1,23 +1,27 @@
-//! On-demand web services: a site server (Nginx, Apache) or a service with
-//! a web page that sleeps until the front proxy gets a request for it, and
-//! stops again after `idle_minutes` without requests.
+//! On-demand services: they sleep until someone needs them and stop again
+//! after `idle_minutes` without use.
 //!
-//! The setting lives in `config.toml` as `[on_demand.<service>]`. The proxy
-//! wakes a service through [`DaemonWaker`] and counts its requests; the
-//! idle watch ([`watch_idle`]) runs only while an on-demand service is
-//! awake, once a minute, and stops the ones nobody used.
+//! The setting lives in `config.toml` as `[on_demand.<service>]`. Two things
+//! wake a service, both through [`DaemonWaker`]: a request to the front
+//! proxy (web servers and web pages), and a connection to one of its ports,
+//! which the daemon holds while it sleeps ([`crate::held`]; every service
+//! but the web servers, whose ports only the proxy uses). The idle watch
+//! ([`watch_idle`]) runs only while an on-demand service is awake, once a
+//! minute, and stops the ones nobody used.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use javal_env_core::config::{Config, MAX_IDLE_MINUTES};
+use javal_env_core::module::{OnDemand, ServiceTemplate};
 use javal_env_core::paths::Paths;
-use javal_env_core::rpc::{OnDemandInfo, OnDemandParams, method};
+use javal_env_core::rpc::{OnDemandInfo, OnDemandParams, ServiceInfo, method};
 use javal_env_core::site;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
+use crate::conns;
 use crate::installer::InstallError;
 use crate::proxy::{Wake, Waker};
 
@@ -31,27 +35,25 @@ fn load(paths: &Paths) -> Result<Config> {
     Config::load(&paths.config_file()).map_err(|e| InstallError::Invalid(e.to_string()))
 }
 
-/// Whether service `name` of module `m` can run on demand: a site server,
-/// or a service with a web page whose every port is a web page port. A
-/// port that is not (Mailpit's SMTP) would be refused while it sleeps and
-/// would not count as use, so such services wait for TCP waking.
-pub fn capable(m: &javal_env_core::module::Manifest, name: &str) -> bool {
-    if site::SERVERS.contains(&name) {
-        return true;
+/// The ports of `t` the daemon holds while the service sleeps. Range ports
+/// (FTP passive ports) are opened by the service itself when needed.
+fn held_ports(t: &ServiceTemplate) -> Vec<u16> {
+    if site::SERVERS.contains(&t.name.as_str()) || !conns::SUPPORTED {
+        return Vec::new();
     }
-    let Some(t) = m.services.iter().find(|t| t.name == name) else {
-        return false;
-    };
-    let web: Vec<u16> = crate::web::pages_of(m)
-        .iter()
-        .filter(|p| p.service == name)
-        .map(|p| p.port)
-        .collect();
-    !web.is_empty() && t.ports.iter().all(|p| web.contains(p))
+    let mut ports = t.ports.clone();
+    ports.retain(|p| !t.range_ports.contains(p));
+    ports
 }
 
-/// Whether `service` can run on demand at all: a site server, or a service
-/// whose module has a web page. Says why not otherwise.
+/// Whether `t` can run on demand: a web server or a service with a port,
+/// unless its manifest says `on_demand = "never"`.
+pub fn capable(t: &ServiceTemplate) -> bool {
+    t.on_demand == OnDemand::Allowed
+        && (site::SERVERS.contains(&t.name.as_str()) || !held_ports(t).is_empty())
+}
+
+/// Whether `service` can run on demand at all. Says why not otherwise.
 fn check_kind(paths: &Paths, service: &str) -> Result<()> {
     if crate::services::is_pool(service) {
         return Err(InstallError::Invalid(format!(
@@ -60,20 +62,22 @@ fn check_kind(paths: &Paths, service: &str) -> Result<()> {
         )));
     }
     let catalog = crate::modules::catalog(paths)?;
-    let Some((m, _)) = catalog.service(service) else {
+    let Some((_, t)) = catalog.service(service) else {
         return Err(InstallError::NotFound(format!(
             "unknown service `{service}`"
         )));
     };
-    if capable(m, service) {
-        Ok(())
-    } else {
-        Err(InstallError::Invalid(format!(
-            "{service} cannot run on demand: only web servers and services whose ports are \
-             all web pages can, since a request through the front proxy is what wakes them \
-             and keeps them awake"
-        )))
+    if capable(t) {
+        return Ok(());
     }
+    let why = if t.on_demand == OnDemand::Never {
+        "its plugin says it must not sleep"
+    } else {
+        "it has no port, so nothing would wake it"
+    };
+    Err(InstallError::Invalid(format!(
+        "{service} cannot run on demand: {why}"
+    )))
 }
 
 /// Turn on-demand on or off for a service, as `services.set_on_demand`.
@@ -101,9 +105,9 @@ pub fn set(paths: &Paths, p: &OnDemandParams) -> Result<()> {
         info!(service = %p.service, "on demand off");
         return Ok(());
     }
-    if !config.front_proxy() {
+    if site::SERVERS.contains(&p.service.as_str()) && !config.front_proxy() {
         return Err(InstallError::Invalid(
-            "on-demand services need the front proxy, which wakes them; turn it on with \
+            "on-demand web servers need the front proxy, which wakes them; turn it on with \
              `jve settings --front-proxy on`"
                 .into(),
         ));
@@ -140,30 +144,62 @@ pub fn set(paths: &Paths, p: &OnDemandParams) -> Result<()> {
     Ok(())
 }
 
-/// On-demand services a request can wake now, with their idle minutes:
-/// the front proxy is on, the module is on, and a web page has its name.
-pub fn wakeable(paths: &Paths) -> Result<Vec<(String, u16)>> {
+/// An on-demand service that something can wake now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wakeable {
+    pub name: String,
+    pub idle_minutes: u16,
+    /// Requests through the front proxy wake it.
+    pub proxy: bool,
+    /// Connections to these ports wake it; empty when it is only reachable
+    /// through the front proxy.
+    pub ports: Vec<u16>,
+}
+
+/// On-demand services that something can wake now. Their module is on, and
+/// either the front proxy serves a name of theirs or they have ports to
+/// hold and an installed version to start.
+pub fn wakeable(paths: &Paths) -> Result<Vec<Wakeable>> {
     let config = load(paths)?;
-    if config.on_demand.is_empty() || !config.front_proxy() {
+    if config.on_demand.is_empty() {
         return Ok(Vec::new());
     }
     let enabled = config.enabled_modules();
     let catalog = crate::modules::catalog(paths)?;
-    let pages = crate::web::pages(paths)?;
+    let pages = if config.front_proxy() {
+        crate::web::pages(paths)?
+    } else {
+        Vec::new()
+    };
     let mut out = Vec::new();
     for name in config.on_demand.keys() {
-        let Some((m, _)) = catalog.service(name) else {
+        let Some((m, t)) = catalog.service(name) else {
             continue;
         };
-        if !enabled.contains(&m.id) {
+        let Some(idle_minutes) = config.on_demand(name) else {
+            continue;
+        };
+        if !enabled.contains(&m.id) || !capable(t) {
             continue;
         }
-        let reachable = site::SERVERS.contains(&name.as_str())
-            || pages
-                .iter()
-                .any(|p| &p.service == name && p.problem.is_none());
-        if reachable && let Some(minutes) = config.on_demand(name) {
-            out.push((name.clone(), minutes));
+        let proxy = config.front_proxy()
+            && (site::SERVERS.contains(&name.as_str())
+                || pages
+                    .iter()
+                    .any(|p| &p.service == name && p.problem.is_none()));
+        let mut ports = held_ports(t);
+        // Without a version to start, a refused connection is more honest
+        // than one that is accepted and then closed.
+        if !ports.is_empty() && crate::services::check_startable(paths, name).is_err() {
+            ports.clear();
+        }
+        if proxy || !ports.is_empty() {
+            out.push(Wakeable {
+                name: name.clone(),
+                idle_minutes,
+                proxy,
+                ports,
+            });
         }
     }
     Ok(out)
@@ -187,7 +223,7 @@ pub fn infos(paths: &Paths) -> HashMap<String, OnDemandInfo> {
                 name.clone(),
                 OnDemandInfo {
                     idle_minutes: config.on_demand(name)?,
-                    active: active.iter().any(|(n, _)| n == name),
+                    active: active.iter().any(|w| &w.name == name),
                 },
             ))
         })
@@ -201,7 +237,8 @@ struct Waking {
     ended: Arc<Mutex<Option<Instant>>>,
 }
 
-/// Starts sleeping services for the proxy, through the same path as
+/// Starts sleeping services for the proxy and for connections to held
+/// ports, through the same path as
 /// `services.start`, one start per service at a time.
 #[derive(Debug)]
 pub struct DaemonWaker {
@@ -246,7 +283,8 @@ impl Waker for DaemonWaker {
             }
         }
         let (tx, rx) = watch::channel(Wake::Starting);
-        let Some(state) = self.state.upgrade() else {
+        let state = self.state.upgrade().filter(|s| !*s.shutdown.borrow());
+        let Some(state) = state else {
             let _ = tx.send(Wake::Failed("the daemon is stopping".into()));
             return rx;
         };
@@ -260,7 +298,7 @@ impl Waker for DaemonWaker {
         );
         let name = service.to_owned();
         tokio::spawn(async move {
-            info!(service = %name, "starting on-demand service for a request");
+            info!(service = %name, "starting on-demand service");
             let outcome = match crate::service_action(&state, method::SERVICES_START, &name).await {
                 Err(e) => Wake::Failed(e.message),
                 Ok(i) if i.status == "failed" => Wake::Failed(
@@ -303,27 +341,102 @@ pub fn watch_idle(state: &crate::State) {
     tokio::spawn(idle_loop(state));
 }
 
-/// Whether any on-demand service runs; the services and their minutes.
-async fn awake(state: &crate::State) -> Vec<(String, u16)> {
+/// Read which on-demand services something can wake; problems are logged.
+async fn load_wakeable(state: &crate::State) -> Option<Vec<Wakeable>> {
     let paths = state.paths.clone();
-    let list = match tokio::task::spawn_blocking(move || wakeable(&paths)).await {
-        Ok(Ok(l)) => l,
+    match tokio::task::spawn_blocking(move || wakeable(&paths)).await {
+        Ok(Ok(l)) => Some(l),
         Ok(Err(e)) => {
-            warn!(error = %e, "idle watch cannot read the on-demand services");
-            Vec::new()
+            warn!(error = %e, "cannot read the on-demand services");
+            None
         }
         Err(e) => {
-            warn!(error = %e, "idle watch task failed");
-            Vec::new()
+            warn!(error = %e, "reading the on-demand services failed");
+            None
         }
-    };
+    }
+}
+
+/// On-demand services that run now.
+async fn awake(state: &crate::State) -> Vec<Wakeable> {
     let mut out = Vec::new();
-    for (name, minutes) in list {
-        if state.supervisor.active_spec(&name).await.is_some() {
-            out.push((name, minutes));
+    for w in load_wakeable(state).await.unwrap_or_default() {
+        if state.supervisor.active_spec(&w.name).await.is_some() {
+            out.push(w);
         }
     }
     out
+}
+
+/// Hold the ports of sleeping services and track the awake ones, after
+/// anything that may have changed either: starts and stops, settings,
+/// modules, plugins and versions. The caller holds the change lock.
+/// Returns problems (a port that another program has).
+pub async fn sync_ports(state: &crate::State) -> Vec<String> {
+    // On a broken config, what is held stays as it is.
+    let Some(list) = load_wakeable(state).await else {
+        return Vec::new();
+    };
+    let (mut sleeping, mut awake) = (Vec::new(), Vec::new());
+    for w in list.into_iter().filter(|w| !w.ports.is_empty()) {
+        if state.supervisor.active_spec(&w.name).await.is_some() {
+            awake.push((w.name, w.ports));
+        } else {
+            sleeping.push((w.name, w.ports));
+        }
+    }
+    let watch = !awake.is_empty();
+    let (changed, problems) = state.held.sync(sleeping, awake).await;
+    // They sleep only from now on (see `note_held`).
+    for name in changed {
+        state.supervisor.notify(&name);
+    }
+    if watch {
+        watch_idle(state);
+    }
+    problems
+}
+
+/// Correct `info` of a sleeping service whose ports are not held: another
+/// program has one, or it stopped a moment ago and they are taken next.
+pub fn note_held(state: &crate::State, info: &mut ServiceInfo) {
+    if info.status != "sleeping"
+        || site::SERVERS.contains(&info.name.as_str())
+        || state.held.holds(&info.name)
+    {
+        return;
+    }
+    "stopped".clone_into(&mut info.status);
+    if let (Some(d), Some(why)) = (info.on_demand.as_mut(), state.held.problem(&info.name)) {
+        d.active = false;
+        info.message = Some(format!("nothing can wake it: {why}"));
+    }
+}
+
+/// Look at the connection table once, for all awake services.
+async fn look(state: &crate::State) -> bool {
+    if state.held.tracked().is_empty() {
+        return true;
+    }
+    match tokio::task::spawn_blocking(conns::table).await {
+        Ok(Ok(table)) => {
+            state.held.look(&table);
+            true
+        }
+        Ok(Err(e)) => {
+            warn!(error = %e, "cannot read the TCP connections, so no idle service is stopped");
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+/// How long nobody used `name`, through the proxy or directly.
+fn idle_for(state: &crate::State, name: &str) -> Option<Duration> {
+    match (state.proxy.idle_for(name), state.held.idle_for(name)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 async fn idle_loop(state: Arc<crate::State>) {
@@ -332,6 +445,12 @@ async fn idle_loop(state: Arc<crate::State>) {
         let minute = state.idle_minute();
         tokio::time::sleep(minute).await;
         let running = awake(&state).await;
+        // One that ended by itself (it crashed) sleeps from now on.
+        let ended = |n: &String| !running.iter().any(|w| &w.name == n);
+        if state.held.tracked().iter().any(ended) {
+            let _guard = state.changes.lock().await;
+            sync_ports(&state).await;
+        }
         if running.is_empty() {
             state.idle_watch.store(false, Ordering::SeqCst);
             // A service may have started between the check and the store;
@@ -346,22 +465,24 @@ async fn idle_loop(state: Arc<crate::State>) {
             }
             continue;
         }
-        for (name, minutes) in running {
-            stop_if_idle(&state, &name, minute * u32::from(minutes)).await;
+        if look(&state).await {
+            for w in running {
+                stop_if_idle(&state, &w.name, minute * u32::from(w.idle_minutes)).await;
+            }
         }
     }
 }
 
 /// Stop `name` when nobody used it for `limit`; returns whether it did.
 async fn stop_if_idle(state: &crate::State, name: &str, limit: Duration) -> bool {
-    let idle = || state.proxy.idle_for(name).is_some_and(|i| i >= limit);
+    let idle = || idle_for(state, name).is_some_and(|i| i >= limit);
     if !idle() {
         return false;
     }
     // Waiting for the lock can take as long as an install does, and a
-    // request may have come in meanwhile: look again once it is held.
+    // request or connection may have come in: look again once it is held.
     let guard = state.changes.lock().await;
-    if !idle() {
+    if !look(state).await || !idle() {
         return false;
     }
     info!(service = %name, "stopping on-demand service after idle time");
@@ -425,7 +546,6 @@ mod tests {
         let dir = tempfile::tempdir().expect("tmp");
         let paths = Paths::under(dir.path());
         let msg = |r: Result<()>| r.expect_err("refused").to_string();
-        assert!(msg(set(&paths, &params("mariadb", true, None))).contains("cannot run on demand"));
         assert!(msg(set(&paths, &params("nope", true, None))).contains("unknown service"));
         assert!(msg(set(&paths, &params("php-8.3", true, None))).contains("PHP pool"));
         assert!(msg(set(&paths, &params("nginx", true, Some(0)))).contains("1-1440"));
@@ -436,32 +556,41 @@ mod tests {
         std::fs::create_dir_all(file.parent().expect("dir")).expect("mkdir");
         std::fs::write(&file, "[services]\nfront_proxy = false\n").expect("write");
         assert!(msg(set(&paths, &params("nginx", true, None))).contains("front proxy"));
+        // Databases are woken by connections, not by the proxy.
+        if conns::SUPPORTED {
+            set(&paths, &params("mariadb", true, None)).expect("no proxy needed");
+        }
         // Turning it off always works.
         set(&paths, &params("nginx", false, None)).expect("off");
     }
 
     #[test]
-    fn only_services_with_web_ports_alone_are_capable() {
-        let m = |ports: &str| {
+    fn services_with_a_port_are_capable_unless_told_never() {
+        let service = |lines: &str| {
             javal_env_core::module::Manifest::parse(
                 "inbox.toml",
                 &format!(
                     "id = \"ge.javal.env.inbox\"\nname = \"Inbox\"\ntool = \"inbox\"\n\
                      category = \"mail\"\nbinaries = [\"inbox\"]\n[[services]]\n\
-                     name = \"inbox\"\nbinary = \"inbox\"\nports = [{ports}]\n\
-                     [[web]]\nport = 8025\n"
+                     name = \"inbox\"\nbinary = \"inbox\"\n{lines}\n"
                 ),
             )
             .expect("manifest")
+            .services
+            .remove(0)
         };
-        assert!(capable(&m("8025"), "inbox"));
-        // SMTP on 1025 would be refused while it sleeps.
-        assert!(!capable(&m("1025, 8025"), "inbox"));
-        assert!(!capable(&m("8025"), "other"));
-        let nginx = crate::modules::catalog(&Paths::under(std::path::Path::new("/nonexistent")))
+        let both = service("ports = [1025, 8025]\nport_ranges = [[2000, 2002]]");
+        assert_eq!(capable(&both), conns::SUPPORTED);
+        if conns::SUPPORTED {
+            assert_eq!(held_ports(&both), vec![1025, 8025]);
+        }
+        assert!(!capable(&service("ports = []")));
+        assert!(!capable(&service("ports = [1025]\non_demand = \"never\"")));
+        let catalog = crate::modules::catalog(&Paths::under(std::path::Path::new("/nonexistent")))
             .expect("catalog");
-        let (m, _) = nginx.service("nginx").expect("nginx");
-        assert!(capable(m, "nginx"));
+        let (_, nginx) = catalog.service("nginx").expect("nginx");
+        assert!(capable(nginx));
+        assert!(held_ports(nginx).is_empty(), "only the proxy uses its port");
     }
 
     #[tokio::test]
@@ -527,7 +656,15 @@ mod tests {
         )
         .expect("write");
         // Apache's module is off; `ghost` is no service.
-        assert_eq!(wakeable(&paths).expect("list"), vec![("nginx".into(), 3)]);
+        assert_eq!(
+            wakeable(&paths).expect("list"),
+            vec![Wakeable {
+                name: "nginx".into(),
+                idle_minutes: 3,
+                proxy: true,
+                ports: Vec::new(),
+            }]
+        );
         let got = infos(&paths);
         assert!(got["nginx"].active);
         assert!(!got["apache"].active);

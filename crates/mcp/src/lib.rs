@@ -1354,7 +1354,7 @@ impl JavalEnvMcp {
     }
 
     #[tool(
-        description = "Make a web server (nginx, apache) or a service with a web page run on demand: it sleeps until the first request through the front proxy starts it, and stops after idle_minutes without requests. Off: it runs only when started.",
+        description = "Make a service run on demand: it sleeps until the first request (web servers nginx and apache, through the front proxy) or connection to its port (databases, caches, mail and others) starts it, and stops after idle_minutes without use. Off: it runs only when started.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
