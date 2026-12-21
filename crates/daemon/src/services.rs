@@ -190,7 +190,7 @@ async fn info(
         message,
         log: log_path(paths, &t.name).display().to_string(),
         on_demand,
-        on_demand_capable: crate::ondemand::capable(m, &t.name),
+        on_demand_capable: crate::ondemand::capable(t),
     })
 }
 

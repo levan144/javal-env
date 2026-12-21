@@ -294,6 +294,28 @@ async fn first_start_creates_data_and_waits_for_port() {
     let r = call(&state, method::SERVICES_STOP).await;
     assert!(r.error.is_none(), "{r:?}");
 
+    // A command for a sleeping server starts it, or says why it cannot.
+    let r = admin(
+        &state,
+        method::SERVICES_SET_ON_DEMAND,
+        json!({"enabled": true}),
+    )
+    .await;
+    let info: ServiceInfo = serde_json::from_value(r.result.expect("set")).expect("info");
+    assert_eq!(info.status, "sleeping");
+    let r = admin(&state, method::DB_CREATE, json!({"database": "naptime"})).await;
+    assert!(r.error.is_none(), "{r:?}");
+    let r = call(&state, method::SERVICES_STOP).await;
+    let info: ServiceInfo = serde_json::from_value(r.result.expect("stopped")).expect("info");
+    assert_eq!(info.status, "sleeping");
+    let r = admin(
+        &state,
+        method::SERVICES_SET_ON_DEMAND,
+        json!({"enabled": false}),
+    )
+    .await;
+    assert!(r.error.is_none(), "{r:?}");
+
     // A server that dies at once does not hold the call for the full wait.
     std::fs::write(svc.join("crash-server"), "").expect("marker");
     let t = Instant::now();

@@ -675,11 +675,13 @@ pub struct ServiceInfo {
 /// A service's on-demand setting.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OnDemandInfo {
-    /// Minutes without requests before it stops.
+    /// Minutes without use (requests or connections) before it stops.
     pub idle_minutes: u16,
-    /// Whether a request can wake it now: false while the front proxy is
-    /// off, its module is off or its web page has no name. A stopped
-    /// service whose setting is active has status `sleeping`.
+    /// Whether a request or connection can wake it now: false while its
+    /// module is off, no version is installed or another program has its
+    /// port (`ServiceInfo.message` says so); for web servers also while the
+    /// front proxy is off. A stopped service whose setting is active has
+    /// status `sleeping`.
     pub active: bool,
 }
 

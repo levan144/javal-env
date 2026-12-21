@@ -91,6 +91,7 @@ port_ranges = [[50000, 50010]]       # e.g. FTP passive ports (not waited on)
 stop_args = ["shutdown"]             # optional clean stop; else the tree is ended
 stop_timeout_secs = 30
 outlive = false                      # true only for databases kept across exits
+on_demand = "allowed"                # "never": may not sleep until someone connects
 
 [services.env]
 MYTHING_OPTS = "-Xmx{settings.heap_mb}m"
@@ -134,11 +135,19 @@ plugins and other plugins. A page that loses its name still works on its port. U
 the names on the review screen before install (`permissions.web`), and a registry entry
 must list them too.
 
-A service whose every port is a web page port can also **run on demand**
-(`jve on-demand <service> on`): it sleeps until the first request for its page and stops
-after its idle time. Nothing in the manifest is needed for that; the service only has to
-listen on the page's port soon after it starts (the first request waits up to 10 seconds, then the browser gets a page that
-reloads itself).
+### On demand
+
+Users can let any service with a port **run on demand** (`jve on-demand <service> on`): it
+sleeps until the first connection to one of its `ports`, or request for its page, and stops
+after its idle time without connections. The manifest needs nothing for that, but the
+service should:
+
+- listen on its ports soon after it starts. The first connection waits up to 60 seconds;
+  a browser asking for the page gets one that reloads itself after 10;
+- not do its work without connections. A queue runner or scheduler would sleep through it:
+  set `on_demand = "never"`, and users cannot turn it on.
+
+`port_ranges` are not held while it sleeps, so they wake nothing.
 
 ### Templates
 

@@ -435,6 +435,20 @@ pub struct ServiceTemplate {
     /// Ports that only `port_ranges` brought in, filled when loaded.
     #[serde(skip)]
     pub range_ports: Vec<u16>,
+    /// Whether the user may let it sleep until someone connects. `never` is
+    /// for services that work on their own (a queue runner) or that must
+    /// not stop while nobody is connected.
+    #[serde(default)]
+    pub on_demand: OnDemand,
+}
+
+/// Whether a service may run on demand (the user turns it on).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnDemand {
+    #[default]
+    Allowed,
+    Never,
 }
 
 /// How a service's program is started.

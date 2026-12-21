@@ -36,7 +36,7 @@ function service(
     version,
     ports,
     log: `C:\\Users\\dev\\AppData\\Local\\Javal\\Env\\logs\\${name}.log`,
-    ...(name === "nginx" || name === "apache" ? { on_demand_capable: true } : {}),
+    ...(name.startsWith("php-") ? {} : { on_demand_capable: true }),
     ...(status === "running" ? { pid: 4000 + name.length * 7, since: now() - 3 * 3600 } : {}),
   };
 }
@@ -362,11 +362,11 @@ export function mockTransport(): Transport {
       const cur = services.find((s) => s.name === p.service);
       if (!cur) throw new DaemonError({ code: -32002, message: `unknown service \`${p.service}\`` });
       if (!cur.on_demand_capable) {
-        throw new DaemonError({ code: -32602, message: `${p.service} has no web page, so no request can wake it` });
+        throw new DaemonError({ code: -32602, message: `${p.service} is a PHP pool; it starts and stops with the web server` });
       }
       const m = p.idle_minutes ?? cur.on_demand?.idle_minutes ?? 15;
       if (m < 1 || m > 1440) throw new DaemonError({ code: -32602, message: `idle_minutes must be 1-1440, not ${m}` });
-      if (p.enabled) cur.on_demand = { idle_minutes: m, active: settings.front_proxy };
+      if (p.enabled) cur.on_demand = { idle_minutes: m, active: settings.front_proxy || !["nginx", "apache"].includes(cur.name) };
       else delete cur.on_demand;
       const running = cur.status === "running" || cur.status === "restarting";
       return setStatus(p.service, running ? cur.status : "stopped");

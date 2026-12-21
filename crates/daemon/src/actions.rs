@@ -27,7 +27,7 @@ use crate::installer::InstallError;
 
 type Result<T> = std::result::Result<T, InstallError>;
 use crate::process::{Group, prepare_service};
-use crate::supervisor::{ServiceSpec, Supervisor};
+use crate::supervisor::ServiceSpec;
 
 /// Most output kept from an action (the end of it).
 pub const MAX_OUTPUT: usize = 64 * 1024;
@@ -276,12 +276,19 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 }
 
 /// Run an action and wait for it (bounded by its timeout).
-pub async fn run(paths: &Paths, sup: &Supervisor, p: RunActionParams) -> Result<ActionResult> {
+pub(crate) async fn run(state: &crate::State, p: RunActionParams) -> Result<ActionResult> {
+    let (paths, sup) = (&state.paths, &state.supervisor);
     let found = {
         let paths = paths.clone();
         blocking(move || find(&paths, &p)).await?
     };
     let (m, a, inputs) = found;
+    // A connection must not wake the service while the action needs it
+    // stopped. Held until the action is done.
+    let _asleep = match a.service_of(&m) {
+        Some(s) if a.requires_stopped => Some(crate::ondemand::keep_asleep(state, &s.name).await),
+        _ => None,
+    };
     let running = match a.service_of(&m) {
         Some(s) => sup.active_spec(&s.name).await,
         None => None,

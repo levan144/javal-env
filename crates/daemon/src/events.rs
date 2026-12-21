@@ -188,7 +188,7 @@ async fn forward_services(
         };
         // A PHP pool is reported as one service, not per worker.
         let service = pool_of_worker(&name).unwrap_or(&name).to_string();
-        let ev = match services::get(&state.paths, &state.supervisor, &service).await {
+        let ev = match crate::service_info(&state, &service).await {
             Ok(info) => Event::Service { service: info },
             // Gone from the catalog (say, its PHP version was just
             // removed): the client should list services again.
