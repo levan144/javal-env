@@ -716,10 +716,13 @@ for every service.
   service listens, for at most 60 s. From then on clients reach the service directly, so
   the daemon adds nothing to a query. Connections made in the short gap between letting go
   and the program listening are refused, as with any start. A failed start closes the
-  waiting connections; the log says why. Held ports are lined up again
+  waiting connections and is not tried again for 30 s; the log says why. A service that
+  keeps crashing ends up `failed` and its ports are not held again until the user starts or
+  stops it. An action with `requires_stopped` keeps its service from being woken while it
+  runs. Held ports are lined up again
   (`ondemand::sync_ports`, under the change lock) after every start and stop, setting,
-  module, plugin and version change, at daemon start, and by the idle watch when a service
-  ended by itself. Status is `sleeping` only once they are held (a `services` event says so);
+  module, plugin and version change, at daemon start, and by the idle watch: when a service
+  ended by itself, and once a minute while a port is taken by another program. Status is `sleeping` only once they are held (a `services` event says so);
   until then it is `stopped`. Starting another service on a held port fails with `PORT_IN_USE` naming
   the sleeping one. `db.create` and `db.set_password` start a sleeping database first.
 - **Waking.** A request for a sleeping service asks the daemon's `DaemonWaker` to start
@@ -735,7 +738,8 @@ for every service.
   minute it reads the system's TCP connection table (`conns.rs`: `GetTcpTable` on Windows,
   `/proc/net/tcp` and `tcp6` on Linux). A loopback connection to one of the ports counts as
   use while open; a closed one the system still lists counts once, so short connections
-  between two looks are seen too. If the table cannot be read, nothing is stopped. An app
+  between two looks are seen too. On Linux, open connections to a Unix socket in the
+  service's data folder count as well (they cannot wake it). If the table cannot be read, nothing is stopped. An app
   with a connection pool keeps its database awake. Requests for its page count as well.
   Platforms without a readable table (macOS for now) offer on demand for site servers only.
   For web requests, the proxy counts requests per awake on-demand service: open requests,

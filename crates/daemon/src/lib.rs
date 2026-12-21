@@ -74,6 +74,8 @@ pub struct State {
     proxy: proxy::FrontProxy,
     /// Ports of sleeping on-demand services, held to wake them.
     held: held::HeldPorts,
+    /// Services that nothing may wake for now (an action needs them stopped).
+    kept_asleep: std::sync::Mutex<Vec<String>>,
     /// This state, for tasks that outlive a request (the idle watch).
     me: std::sync::Weak<State>,
     /// Whether the on-demand idle watch runs.
@@ -102,6 +104,7 @@ impl State {
                 helper: std::sync::Mutex::new(hosts::Helper::system()),
                 proxy,
                 held: held::HeldPorts::new(waker),
+                kept_asleep: std::sync::Mutex::default(),
                 me: me.clone(),
                 idle_watch: std::sync::atomic::AtomicBool::new(false),
                 idle_minute: std::sync::Mutex::new(Duration::from_secs(60)),
@@ -838,7 +841,7 @@ async fn handle(req: Request, state: &State) -> Response {
             Err(e) => Err(e),
         },
         method::MODULES_RUN_ACTION => match params::<RunActionParams>(req.params) {
-            Ok(p) => actions::run(&state.paths, &state.supervisor, p)
+            Ok(p) => actions::run(state, p)
                 .await
                 .map_err(rpc_err)
                 .and_then(to_value),

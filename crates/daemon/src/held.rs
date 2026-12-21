@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::Ipv4Addr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -15,12 +16,15 @@ use tokio::sync::{Mutex, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
-use crate::conns::{Conn, Seen};
+use crate::conns::{Seen, Table};
 use crate::proxy::{Wake, Waker};
 
 /// How long a waking connection waits for a service that runs but does not
 /// listen yet (Elasticsearch takes a while).
 const LISTEN_WAIT: Duration = Duration::from_secs(60);
+
+/// More connections than a listener's queue holds.
+const MAX_QUEUE: usize = 4096;
 
 fn lock<T>(m: &StdMutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -56,6 +60,8 @@ impl Held {
 #[derive(Debug)]
 struct Use {
     ports: Vec<u16>,
+    /// Its data folder, where its Unix sockets are.
+    dir: PathBuf,
     last: Instant,
     seen: Seen,
 }
@@ -93,15 +99,16 @@ impl HeldPorts {
     pub async fn sync(
         &self,
         sleeping: Vec<(String, Vec<u16>)>,
-        awake: Vec<(String, Vec<u16>)>,
+        awake: Vec<(String, Vec<u16>, PathBuf)>,
     ) -> (Vec<String>, Vec<String>) {
         {
             let mut uses = lock(&self.shared.uses);
-            uses.retain(|n, u| awake.iter().any(|(a, p)| a == n && *p == u.ports));
-            for (name, ports) in awake {
+            uses.retain(|n, u| awake.iter().any(|(a, p, _)| a == n && *p == u.ports));
+            for (name, ports, dir) in awake {
                 // It counts as used from the moment it woke.
                 uses.entry(name).or_insert_with(|| Use {
                     ports,
+                    dir,
                     last: Instant::now(),
                     seen: Seen::default(),
                 });
@@ -205,6 +212,7 @@ impl HeldPorts {
             }
         }
         lock(&self.shared.names).clear();
+        lock(&self.shared.problems).clear();
     }
 
     /// Whether the ports of `name` are held now.
@@ -225,15 +233,20 @@ impl HeldPorts {
         lock(&self.shared.problems).get(name).cloned()
     }
 
+    /// Whether ports of a sleeping service could not be held.
+    pub fn has_problems(&self) -> bool {
+        !lock(&self.shared.problems).is_empty()
+    }
+
     /// Awake services tracked now.
     pub fn tracked(&self) -> Vec<String> {
         lock(&self.shared.uses).keys().cloned().collect()
     }
 
     /// Note which awake services `table` shows in use.
-    pub fn look(&self, table: &[Conn]) {
+    pub fn look(&self, table: &Table) {
         for u in lock(&self.shared.uses).values_mut() {
-            if u.seen.used(table, &u.ports) {
+            if u.seen.used(&table.tcp, &u.ports) || table.unix_under(&u.dir) {
                 u.last = Instant::now();
             }
         }
@@ -267,11 +280,18 @@ async fn accept(listener: TcpListener, mut ctl: watch::Receiver<Ctl>, relay: Rel
         // Closing the listener would reset connections still in its queue.
         match listener.into_std() {
             Ok(l) => {
-                while let Ok((client, _)) = l.accept() {
-                    match client
-                        .set_nonblocking(true)
-                        .and_then(|()| TcpStream::from_std(client))
-                    {
+                // Bounded, in case an error that is not about one connection
+                // comes back every time.
+                for _ in 0..MAX_QUEUE {
+                    let client = match l.accept() {
+                        Ok((client, _)) => client
+                            .set_nonblocking(true)
+                            .and_then(|()| TcpStream::from_std(client)),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        // This client gave up; others may wait behind it.
+                        Err(e) => Err(e),
+                    };
+                    match client {
                         Ok(client) => relay.spawn(client),
                         Err(e) => debug!(error = %e, "a waiting connection was lost"),
                     }
@@ -346,6 +366,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+    use crate::conns::Conn;
 
     /// Reports what the test sends on its channel.
     #[derive(Debug)]
@@ -454,15 +475,25 @@ mod tests {
     #[tokio::test]
     async fn use_is_tracked_only_while_awake() {
         let (held, _wake) = held();
-        held.sync(vec![], db(3307)).await;
+        held.sync(vec![], vec![("db".into(), vec![3307], "/data/db".into())])
+            .await;
         tokio::time::sleep(Duration::from_millis(60)).await;
-        held.look(&[]);
+        held.look(&Table::default());
         assert!(held.idle_for("db").expect("tracked") >= Duration::from_millis(50));
-        held.look(&[Conn {
-            local: "127.0.0.1:3307".parse().expect("addr"),
-            remote: "127.0.0.1:50000".parse().expect("addr"),
-            open: true,
-        }]);
+        held.look(&Table {
+            tcp: vec![Conn {
+                local: "127.0.0.1:3307".parse().expect("addr"),
+                remote: "127.0.0.1:50000".parse().expect("addr"),
+                open: true,
+            }],
+            unix: vec![],
+        });
+        assert!(held.idle_for("db").expect("tracked") < Duration::from_millis(50));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        held.look(&Table {
+            tcp: vec![],
+            unix: vec!["/data/db/mysqld.sock".into()],
+        });
         assert!(held.idle_for("db").expect("tracked") < Duration::from_millis(50));
         held.sync(vec![], vec![]).await;
         assert_eq!(held.idle_for("db"), None);

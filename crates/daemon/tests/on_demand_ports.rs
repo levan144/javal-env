@@ -5,7 +5,8 @@
 //! This file has its own `main` (no libtest harness) so the same binary can
 //! be copied in as the service's program: `--serve <addr>` greets every
 //! connection and then echoes what it gets. `--exclusive` binds like Java
-//! does on Windows, `--late` binds only after a while.
+//! does on Windows, `--late` binds only after a while, `--crash` exits at
+//! once and `--nap` takes a moment (an action).
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -19,6 +20,13 @@ use serde_json::{Value, json};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--crash") {
+        std::process::exit(7);
+    }
+    if args.iter().any(|a| a == "--nap") {
+        std::thread::sleep(Duration::from_secs(2));
+        return;
+    }
     if let Some(i) = args.iter().position(|a| a == "--serve") {
         let addr = args.get(i + 1).expect("address after --serve");
         if args.iter().any(|a| a == "--late") {
@@ -43,7 +51,9 @@ fn main() {
     rt.block_on(wakes_sleeps_and_wakes_again());
     rt.block_on(other_ways_of_binding());
     rt.block_on(held_ports_follow_changes());
-    println!("on_demand_ports: 3 tests passed");
+    rt.block_on(what_must_not_wake_a_service());
+    rt.block_on(trouble_elsewhere());
+    println!("on_demand_ports: 5 tests passed");
 }
 
 #[cfg(windows)]
@@ -333,4 +343,107 @@ async fn held_ports_follow_changes() {
     )
     .await);
     assert!(is_free(moved));
+}
+
+/// Connect and expect to be turned away without a greeting.
+async fn turned_away(port: u16) {
+    let got = tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut s = TcpStream::connect(("127.0.0.1", port)).expect("held");
+        s.set_read_timeout(Some(Duration::from_secs(20)))
+            .expect("timeout");
+        let mut out = Vec::new();
+        // A reset is as good as an end here.
+        let _ = s.read_to_end(&mut out);
+        out
+    })
+    .await
+    .expect("join");
+    assert!(got.is_empty(), "{got:?}");
+}
+
+async fn what_must_not_wake_a_service() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let paths = Paths::under(tmp.path().join("home"));
+    let state = State::new("test".into(), paths.clone(), None);
+
+    // An action that needs it stopped is running.
+    let port = free_port();
+    let with_action = format!(
+        "{SERVE}\n[[actions]]\nid = \"nap\"\nlabel = \"Nap\"\nbinary = \"fakedb\"\n\
+         args = [\"--nap\"]\nrequires_stopped = true\n"
+    );
+    install(&state, &paths, tmp.path(), "fakedb", port, &with_action).await;
+    let _: ServiceInfo = ok(set_on_demand(&state, "fakedb", true).await);
+    let nap = json!({"module": "dev.example.fakedb", "action": "nap"});
+    let action = {
+        let (state, nap) = (state.clone(), nap.clone());
+        tokio::spawn(async move { call(&state, method::MODULES_RUN_ACTION, nap).await })
+    };
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    turned_away(port).await;
+    assert_eq!(service(&state, "fakedb").await.status, "sleeping");
+    let r = action.await.expect("join");
+    assert!(r.error.is_none(), "{r:?}");
+    // Right after it, a connection wakes the service again.
+    drop(talk(port).await);
+    let r = call(&state, method::MODULES_RUN_ACTION, nap).await;
+    assert!(r.error.expect("it runs").message.contains("stopped"));
+
+    // It keeps crashing: the client is turned away, the service ends up
+    // failed, and its port is not held for the next round.
+    let port = free_port();
+    let args = r#"args = ["--crash"]"#;
+    install(&state, &paths, tmp.path(), "broken", port, args).await;
+    let _: ServiceInfo = ok(set_on_demand(&state, "broken", true).await);
+    state.set_idle_minute(Duration::from_millis(200));
+    turned_away(port).await;
+    for _ in 0..600 {
+        if service(&state, "broken").await.status == "failed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let info = service(&state, "broken").await;
+    assert_eq!(info.status, "failed", "{info:?}");
+    assert!(is_free(port), "not held");
+    let info: ServiceInfo =
+        ok(call(&state, method::SERVICES_STOP, json!({"service": "broken"})).await);
+    assert_eq!(info.status, "sleeping", "the user said so");
+    state.supervisor().stop_all(false).await;
+}
+
+async fn trouble_elsewhere() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let paths = Paths::under(tmp.path().join("home"));
+    let state = State::new("test".into(), paths.clone(), None);
+    state.set_idle_minute(Duration::from_millis(200));
+    let port = free_port();
+    install(&state, &paths, tmp.path(), "fakedb", port, SERVE).await;
+
+    // The program that has the port goes away: noticed without a change.
+    let other = TcpListener::bind(("127.0.0.1", port)).expect("bind");
+    let info: ServiceInfo = ok(set_on_demand(&state, "fakedb", true).await);
+    assert_eq!(info.status, "stopped");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    drop(other);
+    wait_status(&state, "fakedb", "sleeping").await;
+
+    // A site file that does not load is no reason to stay down, and on
+    // demand can still be turned off.
+    let sites = paths.config_dir().join("sites");
+    std::fs::create_dir_all(&sites).expect("mkdir");
+    std::fs::write(sites.join("shop.toml"), "oops = [").expect("site");
+    let info: ServiceInfo =
+        ok(call(&state, method::SERVICES_START, json!({"service": "fakedb"})).await);
+    assert_eq!(info.status, "running");
+    let _: ServiceInfo =
+        ok(call(&state, method::SERVICES_STOP, json!({"service": "fakedb"})).await);
+    assert_eq!(service(&state, "fakedb").await.status, "sleeping");
+    drop(talk(port).await);
+    wait_status(&state, "fakedb", "sleeping").await;
+    let _: ServiceInfo = ok(set_on_demand(&state, "fakedb", false).await);
+    assert!(is_free(port));
+    state.supervisor().stop_all(false).await;
 }

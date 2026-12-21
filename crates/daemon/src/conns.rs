@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::io;
 use std::net::SocketAddrV4;
+use std::path::{Path, PathBuf};
 
 /// Whether this platform's table can be read. Without it nobody could tell
 /// that a service is idle, so only web servers run on demand there.
@@ -30,8 +31,46 @@ impl Conn {
     }
 }
 
-/// Every TCP connection of this machine; listening sockets left out.
-pub fn table() -> io::Result<Vec<Conn>> {
+/// The connections of this machine; listening sockets left out.
+#[derive(Debug, Default)]
+pub struct Table {
+    pub tcp: Vec<Conn>,
+    /// Server ends of open Unix socket connections, by the socket's path
+    /// (MariaDB on Linux also listens on one).
+    pub unix: Vec<PathBuf>,
+}
+
+impl Table {
+    /// Whether anyone is connected to a Unix socket in `dir`.
+    pub fn unix_under(&self, dir: &Path) -> bool {
+        self.unix.iter().any(|p| p.starts_with(dir))
+    }
+}
+
+/// Read the connection table.
+pub fn table() -> io::Result<Table> {
+    #[cfg(target_os = "linux")]
+    let unix = parse_unix(&std::fs::read_to_string("/proc/net/unix").unwrap_or_default());
+    #[cfg(not(target_os = "linux"))]
+    let unix = Vec::new();
+    Ok(Table { tcp: tcp()?, unix })
+}
+
+/// Parse `/proc/net/unix`: connected sockets (state 03) that have a path.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_unix(text: &str) -> Vec<PathBuf> {
+    text.lines()
+        .skip(1)
+        .filter_map(|l| {
+            // Num RefCount Protocol Flags Type St Inode Path
+            let state = l.split_whitespace().nth(5)?;
+            let path = &l[l.find('/')?..];
+            (state == "03").then(|| PathBuf::from(path))
+        })
+        .collect()
+}
+
+fn tcp() -> io::Result<Vec<Conn>> {
     #[cfg(target_os = "linux")]
     {
         let mut out = parse_proc(&std::fs::read_to_string("/proc/net/tcp")?);
@@ -215,6 +254,22 @@ mod tests {
     }
 
     #[test]
+    fn parses_unix_sockets() {
+        let text = "Num       RefCount Protocol Flags    Type St Inode Path\n\
+             0000: 00000002 00000000 00010000 0001 01 100 /data/my db/mysqld.sock\n\
+             0000: 00000003 00000000 00000000 0001 03 101 /data/my db/mysqld.sock\n\
+             0000: 00000003 00000000 00000000 0001 03 102\n\
+             0000: 00000003 00000000 00000000 0001 03 103 @abstract\n";
+        let t = Table {
+            tcp: vec![],
+            unix: parse_unix(text),
+        };
+        assert_eq!(t.unix, vec![PathBuf::from("/data/my db/mysqld.sock")]);
+        assert!(t.unix_under(Path::new("/data/my db")));
+        assert!(!t.unix_under(Path::new("/data/my")));
+    }
+
+    #[test]
     #[cfg(target_endian = "little")]
     fn parses_windows_rows() {
         let lo = 0x0100_007F;
@@ -271,21 +326,33 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn the_real_table_lists_a_unix_socket_connection() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("db.sock");
+        let l = std::os::unix::net::UnixListener::bind(&path).expect("bind");
+        assert!(!table().expect("table").unix_under(dir.path()), "listening");
+        let _client = std::os::unix::net::UnixStream::connect(&path).expect("connect");
+        let _server = l.accept().expect("accept");
+        assert!(table().expect("table").unix_under(dir.path()));
+    }
+
+    #[test]
     #[cfg(any(windows, target_os = "linux"))]
     fn the_real_table_lists_a_connection() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = l.local_addr().expect("addr").port();
         let mut seen = Seen::default();
         assert!(
-            !seen.used(&table().expect("table"), &[port]),
+            !seen.used(&tcp().expect("table"), &[port]),
             "listening only"
         );
         let client = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
         let (server, _) = l.accept().expect("accept");
-        assert!(seen.used(&table().expect("table"), &[port]));
+        assert!(seen.used(&tcp().expect("table"), &[port]));
         drop((client, server));
         assert!(
-            seen.used(&table().expect("table"), &[port]),
+            seen.used(&tcp().expect("table"), &[port]),
             "a closed connection is still listed"
         );
     }

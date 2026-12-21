@@ -19,7 +19,7 @@ use javal_env_core::paths::Paths;
 use javal_env_core::rpc::{OnDemandInfo, OnDemandParams, ServiceInfo, method};
 use javal_env_core::site;
 use tokio::sync::watch;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::conns;
 use crate::installer::InstallError;
@@ -82,8 +82,12 @@ fn check_kind(paths: &Paths, service: &str) -> Result<()> {
 
 /// Turn on-demand on or off for a service, as `services.set_on_demand`.
 pub fn set(paths: &Paths, p: &OnDemandParams) -> Result<()> {
-    check_kind(paths, &p.service)?;
     let config = load(paths)?;
+    // Turning it off always works, also for a service that lost the ability
+    // (a plugin update said `never`) or is gone.
+    if p.enabled || !config.on_demand.contains_key(&p.service) {
+        check_kind(paths, &p.service)?;
+    }
     if !p.enabled {
         if p.idle_minutes.is_some() {
             return Err(InstallError::Invalid(
@@ -166,8 +170,13 @@ pub fn wakeable(paths: &Paths) -> Result<Vec<Wakeable>> {
     }
     let enabled = config.enabled_modules();
     let catalog = crate::modules::catalog(paths)?;
+    // A site file that does not load must not keep databases from waking;
+    // the proxy's own update reports it.
     let pages = if config.front_proxy() {
-        crate::web::pages(paths)?
+        crate::web::pages(paths).unwrap_or_else(|e| {
+            debug!(error = %e, "web pages of on-demand services are unknown");
+            Vec::new()
+        })
     } else {
         Vec::new()
     };
@@ -264,6 +273,14 @@ impl Waker for DaemonWaker {
     }
 
     fn wake(&self, service: &str) -> watch::Receiver<Wake> {
+        // Not remembered as a failed start, so it can wake right after.
+        if self
+            .state
+            .upgrade()
+            .is_some_and(|s| is_kept_asleep(&s, service))
+        {
+            return watch::channel(Wake::Failed(KEPT_ASLEEP.into())).1;
+        }
         let mut wakes = self.wakes.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(w) = wakes.get(service) {
             let ended = *w.ended.lock().unwrap_or_else(|e| e.into_inner());
@@ -299,13 +316,9 @@ impl Waker for DaemonWaker {
         let name = service.to_owned();
         tokio::spawn(async move {
             info!(service = %name, "starting on-demand service");
-            let outcome = match crate::service_action(&state, method::SERVICES_START, &name).await {
-                Err(e) => Wake::Failed(e.message),
-                Ok(i) if i.status == "failed" => Wake::Failed(
-                    i.message
-                        .unwrap_or_else(|| "it stopped right after starting".into()),
-                ),
-                Ok(_) => Wake::Ready,
+            let outcome = match start(&state, &name).await {
+                Ok(()) => Wake::Ready,
+                Err(why) => Wake::Failed(why),
             };
             if let Wake::Failed(why) = &outcome {
                 warn!(service = %name, error = %why, "on-demand service did not start");
@@ -317,8 +330,86 @@ impl Waker for DaemonWaker {
     }
 }
 
+/// Start `name` because something needs it; says why not on failure.
+async fn start(state: &crate::State, name: &str) -> std::result::Result<(), String> {
+    let guard = state.changes.lock().await;
+    if state.supervisor.active_spec(name).await.is_none() {
+        // The wait for the lock may have been for the change that turned on
+        // demand off, or for an action that needs the service stopped.
+        let list = load_wakeable(state).await.unwrap_or_default();
+        if !list.iter().any(|w| w.name == name) {
+            return Err("it is no longer on demand".into());
+        }
+        if is_kept_asleep(state, name) {
+            return Err(KEPT_ASLEEP.into());
+        }
+    }
+    let info = crate::service_action_locked(state, &guard, method::SERVICES_START, name)
+        .await
+        .map_err(|e| e.message)?;
+    // `restarting`: it crashed and the supervisor tries again. That is a
+    // failure here, so that retrying clients do not start it over and over.
+    if info.status == "running" {
+        Ok(())
+    } else {
+        Err(info
+            .message
+            .unwrap_or_else(|| "it stopped right after starting".into()))
+    }
+}
+
+const KEPT_ASLEEP: &str = "an action that needs it stopped is running";
+
+fn is_kept_asleep(state: &crate::State, name: &str) -> bool {
+    let kept = state.kept_asleep.lock().unwrap_or_else(|e| e.into_inner());
+    kept.iter().any(|n| n == name)
+}
+
+/// While this lives, no request or connection wakes the service.
+pub struct KeptAsleep<'a> {
+    state: &'a crate::State,
+    name: String,
+}
+
+impl std::fmt::Debug for KeptAsleep<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("KeptAsleep").field(&self.name).finish()
+    }
+}
+
+/// Keep `name` from being woken; a start by hand still works.
+pub async fn keep_asleep<'a>(state: &'a crate::State, name: &str) -> KeptAsleep<'a> {
+    state
+        .kept_asleep
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(name.to_owned());
+    let guard = KeptAsleep {
+        state,
+        name: name.to_owned(),
+    };
+    // A wake that already passed the check has the lock; see it through, so
+    // the caller sees that the service runs.
+    drop(state.changes.lock().await);
+    guard
+}
+
+impl Drop for KeptAsleep<'_> {
+    fn drop(&mut self) {
+        let mut kept = self
+            .state
+            .kept_asleep
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = kept.iter().position(|n| *n == self.name) {
+            kept.swap_remove(i);
+        }
+    }
+}
+
 /// Start the idle watch unless it runs. Call after an on-demand service
-/// started; the watch ends by itself once none is awake.
+/// started, or when a port could not be held; the watch ends by itself once
+/// none is awake and every port is held.
 pub fn watch_idle(state: &crate::State) {
     if state
         .idle_watch
@@ -380,8 +471,14 @@ pub async fn sync_ports(state: &crate::State) -> Vec<String> {
     let (mut sleeping, mut awake) = (Vec::new(), Vec::new());
     for w in list.into_iter().filter(|w| !w.ports.is_empty()) {
         if state.supervisor.active_spec(&w.name).await.is_some() {
-            awake.push((w.name, w.ports));
-        } else {
+            let dir = crate::services::state_dir(&state.paths, &w.name);
+            awake.push((w.name, w.ports, dir));
+        } else if !matches!(
+            state.supervisor.status(&w.name).await,
+            crate::supervisor::Status::Failed { .. }
+        ) {
+            // One that keeps crashing stays failed until the user starts or
+            // stops it; clients that retry would start it all over again.
             sleeping.push((w.name, w.ports));
         }
     }
@@ -391,7 +488,7 @@ pub async fn sync_ports(state: &crate::State) -> Vec<String> {
     for name in changed {
         state.supervisor.notify(&name);
     }
-    if watch {
+    if watch || state.held.has_problems() {
         watch_idle(state);
     }
     problems
@@ -445,17 +542,18 @@ async fn idle_loop(state: Arc<crate::State>) {
         let minute = state.idle_minute();
         tokio::time::sleep(minute).await;
         let running = awake(&state).await;
-        // One that ended by itself (it crashed) sleeps from now on.
+        // One ended by itself (it crashed), or a port was taken by another
+        // program that may be gone now.
         let ended = |n: &String| !running.iter().any(|w| &w.name == n);
-        if state.held.tracked().iter().any(ended) {
+        if state.held.has_problems() || state.held.tracked().iter().any(ended) {
             let _guard = state.changes.lock().await;
             sync_ports(&state).await;
         }
-        if running.is_empty() {
+        if running.is_empty() && !state.held.has_problems() {
             state.idle_watch.store(false, Ordering::SeqCst);
             // A service may have started between the check and the store;
             // its watch_idle call saw the flag still set.
-            if awake(&state).await.is_empty()
+            if (awake(&state).await.is_empty() && !state.held.has_problems())
                 || state
                     .idle_watch
                     .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -641,6 +739,39 @@ mod tests {
         tokio::time::sleep(limit * 3).await;
         assert!(stop_if_idle(&state, "nginx", limit).await);
         state.proxy.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_wake_that_waited_for_the_switch_off_does_nothing() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let state = crate::State::new("test".into(), Paths::under(dir.path()), None);
+        set(&state.paths, &params("nginx", true, None)).expect("on");
+        let change = state.changes.lock().await;
+        let mut wake = DaemonWaker::new(state.me.clone()).wake("nginx");
+        set(&state.paths, &params("nginx", false, None)).expect("off");
+        drop(change);
+        let got = wake
+            .wait_for(|w| *w != Wake::Starting)
+            .await
+            .expect("answer")
+            .clone();
+        assert_eq!(got, Wake::Failed("it is no longer on demand".into()));
+    }
+
+    #[test]
+    fn off_works_for_a_service_that_lost_the_ability() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let paths = Paths::under(dir.path());
+        let file = paths.config_file();
+        std::fs::create_dir_all(file.parent().expect("dir")).expect("mkdir");
+        // A pool never had it and `ghost` is gone: both stand for that.
+        std::fs::write(&file, "[on_demand.ghost]\n[on_demand.\"php-8.3\"]\n").expect("write");
+        for name in ["ghost", "php-8.3"] {
+            assert!(set(&paths, &params(name, true, None)).is_err());
+            set(&paths, &params(name, false, None)).expect("off");
+        }
+        assert!(load(&paths).expect("load").on_demand.is_empty());
+        assert!(set(&paths, &params("ghost", false, None)).is_err(), "typo");
     }
 
     #[test]
