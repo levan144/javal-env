@@ -918,7 +918,7 @@ Only administrators may write the hosts file, so a small Windows service does it
   is (a partial list would drop names). A helper that answers with an error still counts
   as running. A declined admin prompt is reported as cancelled. If the helper is missing, adding a `.test` site
   returns a warning; `.localhost` names need no helper in most browsers.
-- **Tested on real Windows:** CI job `windows-e2e` (`scripts/windows-e2e.ps1`) installs the
+- **Tested on real Windows:** CI job `release` (`scripts/windows-e2e.ps1`) installs the
   service through `jve helper install`, checks resolution, re-installs while running, runs a
   second daemon as a standard non-admin user, sends forbidden requests and a
   connect-and-close storm, then uninstalls and compares the hosts file.
