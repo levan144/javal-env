@@ -64,6 +64,8 @@ export function mockTransport(): Transport {
       server: "nginx",
       url: "http://shop.test/",
       https_url: "https://shop.test/",
+      folder: "C:\\www\\shop",
+      project: "Laravel",
     },
     {
       name: "blog",
@@ -72,6 +74,7 @@ export function mockTransport(): Transport {
       server: "nginx",
       url: "http://blog.test/",
       https_url: "https://blog.test/",
+      folder: "C:\\www\\blog",
       routes: [{ path: "/socket", port: 6001 }],
     },
     {
@@ -381,6 +384,12 @@ export function mockTransport(): Transport {
     "services.restart": (p) => setStatus(p.service, "running"),
     "services.logs": (p) => ({ lines: fakeLog(p.service, p.lines ?? 100) }),
     "sites.list": () => ({ sites: structuredClone(sites) }),
+    "sites.detect": (p: { folder: string }) => {
+      const folder = p.folder.replace(/[\\/]public[\\/]?$/, "");
+      const name = folder.split(/[\\/]/).pop()?.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+      if (/next/.test(folder)) return { folder, root: folder, kind: "nextjs", label: "Next.js", php: false, port: 3000, name };
+      return { folder, root: `${folder}\\public`, kind: "laravel", label: "Laravel", php: true, name };
+    },
     "sites.add": (p: SiteAddParams) => {
       if (sites.some((s) => s.name === p.name)) {
         throw new DaemonError({ code: -32602, message: `site \`${p.name}\` already exists` });
@@ -390,7 +399,7 @@ export function mockTransport(): Transport {
         name: p.name,
         domain,
         root: p.root,
-        ...(p.proxy ? { proxy: p.proxy } : {}),
+        ...(p.proxy ? { proxy: p.proxy } : { folder: p.root.replace(/[\\/]public$/, "") }),
         ...(p.routes?.length ? { routes: p.routes } : {}),
         server: p.proxy ? "app" : (p.server ?? "nginx"),
         url: `http://${domain}/`,
@@ -410,7 +419,7 @@ export function mockTransport(): Transport {
         }
         Object.assign(site, { domain, url: `http://${domain}/`, https_url: `https://${domain}/` });
       }
-      if (p.root !== undefined) site.root = p.root;
+      if (p.root !== undefined) Object.assign(site, { root: p.root, folder: p.root, project: undefined });
       if (p.server !== undefined) site.server = p.server;
       if (p.proxy !== undefined) site.proxy = p.proxy;
       if (p.php) Object.assign(site, { php: p.php, php_version: `${p.php}.14`, pool: `php-${p.php}` });
@@ -594,6 +603,15 @@ export function mockTransport(): Transport {
     async openUrl(url: string) {
       window.open(url, "_blank", "noreferrer");
     },
+    async desktopTools() {
+      return [
+        { id: "folder", label: "Folder" },
+        { id: "terminal", label: "Terminal" },
+        { id: "vscode", label: "VS Code" },
+        { id: "phpstorm", label: "PhpStorm" },
+      ];
+    },
+    async openSite() {},
     async startDaemon() {},
     async onNotice() {
       return () => {};

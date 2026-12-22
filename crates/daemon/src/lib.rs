@@ -41,8 +41,9 @@ use javal_env_core::rpc::{
     PluginInstallLocalParams, PluginInstallParams, PluginRemoveParams, PluginSourceAddParams,
     PluginSourceRemoveParams, PluginSourcesResult, PluginsResult, ProxyStatus, RemoveParams,
     Request, Response, RpcError, RunActionParams, ServiceParams, ServicesResult, SettingsPatch,
-    SiteAddParams, SiteInfo, SiteParams, SiteRemoved, SiteRoutesParams, SiteUpdateParams,
-    SitesResult, StatusResult, ToolFilter, TopicsParams, TopicsResult, code, method,
+    SiteAddParams, SiteDetectParams, SiteInfo, SiteParams, SiteRemoved, SiteRoutesParams,
+    SiteUpdateParams, SitesResult, StatusResult, ToolFilter, TopicsParams, TopicsResult, code,
+    method,
 };
 use javal_env_core::site;
 use plugin_code::Preparation;
@@ -558,6 +559,12 @@ async fn handle(req: Request, state: &State) -> Response {
                 .await
                 .and_then(|sites| to_value(SitesResult { sites }))
         }
+        method::SITES_DETECT => match params::<SiteDetectParams>(req.params) {
+            Ok(p) => blocking(move || sites::detect(&p.folder))
+                .await
+                .and_then(to_value),
+            Err(e) => Err(e),
+        },
         method::SITES_ADD => match params::<SiteAddParams>(req.params) {
             Ok(p) => save_site(state, move |paths| sites::add(paths, p))
                 .await

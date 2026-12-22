@@ -6,7 +6,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use javal_env_core::paths::Paths;
-use javal_env_core::rpc::{Request, Response, ServicesResult, SiteInfo, SitesResult, code, method};
+use javal_env_core::rpc::{
+    Request, Response, ServicesResult, SiteDetected, SiteInfo, SitesResult, code, method,
+};
 use javal_env_daemon::supervisor::ServiceSpec;
 use javal_env_daemon::{State, dispatch};
 use serde_json::{Value, json};
@@ -285,4 +287,37 @@ async fn on_demand_through_rpc() {
         .find(|s| s.name == "mariadb")
         .expect("mariadb");
     assert!(maria.on_demand.is_none(), "off unless asked for");
+}
+
+#[tokio::test]
+async fn detect_a_project_then_add_it() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let paths = Paths::under(dir.path());
+    let state = State::new("test".into(), paths, None);
+    let shop = dir.path().join("My Shop");
+    std::fs::create_dir_all(shop.join("public")).expect("public");
+    std::fs::write(shop.join("artisan"), "").expect("artisan");
+    std::fs::write(shop.join("public/index.php"), "").expect("index");
+
+    let r = call(&state, method::SITES_DETECT, json!({"folder": shop})).await;
+    let d: SiteDetected = serde_json::from_value(r.result.expect("found")).expect("detected");
+    assert_eq!((d.label.as_deref(), d.php), (Some("Laravel"), true));
+    assert_eq!(d.root, shop.join("public").display().to_string());
+
+    let add = json!({"name": d.name, "root": d.root});
+    let r = call(&state, method::SITES_ADD, add).await;
+    let info: SiteInfo = serde_json::from_value(r.result.expect("added")).expect("info");
+    assert_eq!(
+        (info.name.as_str(), info.project.as_deref()),
+        ("my-shop", Some("Laravel"))
+    );
+    assert_eq!(info.folder, shop.display().to_string());
+
+    for bad in [
+        json!({"folder": "public"}),
+        json!({"folder": shop.join("gone")}),
+    ] {
+        let r = call(&state, method::SITES_DETECT, bad).await;
+        assert_eq!(r.error.expect("refused").code, code::INVALID_PARAMS);
+    }
 }

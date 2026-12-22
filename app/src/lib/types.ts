@@ -58,6 +58,30 @@ export interface SiteInfo {
   https_url: string;
   warnings?: string[];
   module?: string;
+  /** The project's own folder; left out for an app site. */
+  folder?: string;
+  /** What the project is ("Laravel"), if recognised. */
+  project?: string;
+}
+
+/** What `sites.detect` finds in a folder. */
+export interface SiteDetected {
+  folder: string;
+  /** Folder to serve. */
+  root: string;
+  kind?: string;
+  label?: string;
+  php: boolean;
+  /** It runs its own dev server on this port. */
+  port?: number;
+  /** A site name made from the folder's. */
+  name?: string;
+}
+
+/** A program that opens a site's folder: the file manager, a terminal, an editor. */
+export interface DesktopTool {
+  id: string;
+  label: string;
 }
 
 export interface SiteAddParams {

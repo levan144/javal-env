@@ -1,15 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { isSiteName, minors, nameFromFolder, parsePort, withRoute } from "./sites";
+import { isSiteName, minors, parsePort, withRoute } from "./sites";
 
 describe("site forms", () => {
-  it("names a site after its project folder", () => {
-    expect(nameFromFolder("C:\\www\\My Shop\\public")).toBe("my-shop");
-    expect(nameFromFolder("/srv/blog/")).toBe("blog");
-    expect(nameFromFolder("/srv/api_v2")).toBe("api-v2");
-    expect(nameFromFolder("C:\\www")).toBe("c");
-    expect(nameFromFolder("/მაღაზია")).toBe("");
-    expect(isSiteName("+")).toBe(false);
-    expect(isSiteName("-a")).toBe(false);
+  it("knows site names", () => {
+    for (const ok of ["shop", "my-shop", "a", "0"]) expect(isSiteName(ok)).toBe(true);
+    // `+` opens the New site dialog.
+    for (const bad of ["", "+", "-a", "a-", "Shop", "a b"]) expect(isSiteName(bad)).toBe(false);
   });
 
   it("reads ports", () => {

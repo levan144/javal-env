@@ -75,12 +75,13 @@ impl std::str::FromStr for Level {
 
 /// Level each tool needs. A tool missing here needs [`Level::Full`], so a
 /// new tool is never offered at a lower level by mistake.
-const NEEDS: [(&str, Level); 43] = [
+const NEEDS: [(&str, Level); 44] = [
     ("status", Level::Read),
     ("list_services", Level::Read),
     ("service_logs", Level::Read),
     ("metrics", Level::Read),
     ("list_sites", Level::Read),
+    ("detect_project", Level::Read),
     ("list_modules", Level::Read),
     ("list_versions", Level::Read),
     ("database_info", Level::Read),
@@ -181,6 +182,12 @@ pub struct AddSiteArg {
     /// or Python dev server) instead of serving a folder. Leave out `root`,
     /// `php` and `server`. Needs the front proxy.
     pub proxy: Option<u16>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DetectArg {
+    /// Absolute path of the project folder.
+    pub folder: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -897,6 +904,19 @@ impl JavalEnvMcp {
     )]
     async fn list_sites(&self) -> Result<CallToolResult, McpError> {
         self.simple("list_sites", method::SITES_LIST, Value::Null)
+            .await
+    }
+
+    #[tool(
+        description = "Look at a project folder before add_site: its framework, the folder to serve (Laravel's is `public`), whether it needs PHP, the port of its own dev server, and a site name.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn detect_project(
+        &self,
+        Parameters(a): Parameters<DetectArg>,
+    ) -> Result<CallToolResult, McpError> {
+        let params = json!({ "folder": a.folder });
+        self.simple("detect_project", method::SITES_DETECT, params)
             .await
     }
 

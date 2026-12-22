@@ -8,7 +8,7 @@
   import { ownSites, siteState } from "../lib/services";
   import { minors } from "../lib/sites";
   import { app } from "../lib/state.svelte";
-  import type { InstalledVersion } from "../lib/types";
+  import type { DesktopTool, InstalledVersion } from "../lib/types";
 
   let { route }: { route: Route } = $props();
 
@@ -16,6 +16,13 @@
   const sites = $derived([...ownSites(app), ...app.sites.filter((s) => s.module)]);
   const open = $derived(sites.find((s) => s.name === route.detail) ?? sites[0]);
   let php = $state<string[]>([]);
+  let tools = $state<DesktopTool[]>([]);
+
+  void daemon()
+    .then((d) => d.desktopTools())
+    .then((t) => (tools = t))
+    // The page works without the buttons.
+    .catch(() => {});
 
   $effect(() => {
     if (!app.connected) return;
@@ -51,7 +58,7 @@
           </a>
         {/each}
       </nav>
-      {#key open.name}<SiteDetail site={open} {php} />{/key}
+      {#key open.name}<SiteDetail site={open} {php} {tools} />{/key}
     </div>
   {:else}
     <div class="mx-auto flex max-w-md flex-col items-center pt-24 text-center">

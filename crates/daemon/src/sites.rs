@@ -11,9 +11,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use javal_env_core::config::Config;
+use javal_env_core::framework;
 use javal_env_core::paths::Paths;
 use javal_env_core::resolve::find_executable;
-use javal_env_core::rpc::{SiteAddParams, SiteInfo, SiteUpdateParams};
+use javal_env_core::rpc::{SiteAddParams, SiteDetected, SiteInfo, SiteUpdateParams};
 use javal_env_core::site::{
     self, Layout, Listen, Site, SiteError, TlsFiles, apache_balancer, apache_vhost, nginx_server,
     nginx_upstream, pool_name, pool_port, slashes,
@@ -240,7 +241,13 @@ fn info(site: &Site, installed: &[String], paths: &Paths, n: u16, layout: Layout
     {
         warnings.push(w);
     }
+    let project = site.root.as_deref().map(framework::detect);
     SiteInfo {
+        folder: project
+            .as_ref()
+            .map(|p| p.folder.display().to_string())
+            .unwrap_or_default(),
+        project: project.and_then(|p| p.framework()).map(str::to_owned),
         name: site.name.clone(),
         server: if site.is_app() {
             "app".to_owned()
@@ -322,6 +329,27 @@ pub fn add(paths: &Paths, p: SiteAddParams) -> Result<SiteInfo> {
         routes,
     };
     check_and_save(paths, &existing, None, &site)
+}
+
+/// What `folder` holds and how to add it as a site.
+pub fn detect(folder: &str) -> Result<SiteDetected> {
+    let dir = Path::new(folder.trim());
+    if !dir.is_absolute() || !dir.is_dir() {
+        return Err(InstallError::Invalid(format!(
+            "folder {} does not exist or is not a full path",
+            dir.display()
+        )));
+    }
+    let p = framework::detect(dir);
+    Ok(SiteDetected {
+        name: framework::site_name(&p.folder),
+        folder: p.folder.display().to_string(),
+        root: p.root.display().to_string(),
+        kind: p.kind.map(str::to_owned),
+        label: p.label.map(str::to_owned),
+        php: p.php,
+        port: p.port,
+    })
 }
 
 /// Change the given fields of one of the user's sites.

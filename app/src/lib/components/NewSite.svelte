@@ -1,9 +1,9 @@
 <script lang="ts">
   import { FolderOpen } from "@lucide/svelte";
   import { daemon } from "../daemon";
-  import { isSiteName, nameFromFolder, parsePort } from "../sites";
+  import { isSiteName, parsePort } from "../sites";
   import { app, errorText, refreshServices, refreshSites, toast } from "../state.svelte";
-  import type { SiteAddParams, SiteInfo } from "../types";
+  import type { SiteAddParams, SiteDetected, SiteInfo } from "../types";
   import Segmented from "./Segmented.svelte";
 
   /** Dialog that adds a site. `onclose` gets the new site's name, or null. */
@@ -14,9 +14,16 @@
   let saving = $state(false);
   let error = $state<string | null>(null);
   let added: string | null = null;
-  /** The newest PHP is chosen until the user picks something. */
+  /** What the chosen folder holds. */
+  let found = $state<SiteDetected | null>(null);
+  /** Counts looks, so a slow answer about an older folder is dropped. */
+  let look = 0;
+  let looking: Promise<void> = Promise.resolve();
+  /** The name we suggested; replaced with the folder unless the user edits it. */
+  let suggested = "";
+  /** Until the user picks: the newest PHP, or off for a project without any. */
   let phpPicked = $state(false);
-  const phpChoice = $derived(phpPicked ? form.php : (php[0] ?? ""));
+  const phpChoice = $derived(phpPicked ? form.php : found?.kind && !found.php ? "" : (php[0] ?? ""));
 
   const nameOk = $derived(form.name === "" || isSiteName(form.name));
   // Adding a name again would replace that site without a word.
@@ -34,10 +41,31 @@
       const dir = await (await daemon()).pickFolder();
       if (!dir) return;
       form.root = dir;
-      if (!form.name) form.name = nameFromFolder(dir);
+      await (looking = detect());
     } catch (e) {
       error = errorText(e);
     }
+  }
+
+  async function detect() {
+    const folder = form.root.trim();
+    const mine = ++look;
+    found = null;
+    if (!folder) return;
+    try {
+      const d = await (await daemon()).call<SiteDetected>("sites.detect", { folder });
+      if (mine !== look) return;
+      found = d;
+      form.root = d.root;
+      if (d.name && (!form.name || form.name === suggested)) form.name = suggested = d.name;
+    } catch {
+      // A help, not a check: adding says what is wrong with the folder.
+    }
+  }
+
+  function useApp(port: number) {
+    form.kind = "app";
+    form.port = `${port}`;
   }
 
   async function save(e: SubmitEvent) {
@@ -45,6 +73,8 @@
     if (!ready || saving) return;
     saving = true;
     error = null;
+    // A folder typed just now: serve its public part, not the whole project.
+    await looking;
     const params: SiteAddParams =
       form.kind === "app"
         ? { name: form.name, root: "", proxy: parsePort(form.port) ?? undefined }
@@ -85,10 +115,20 @@
       <div>
         <label class="label" for="ns-root">Folder</label>
         <div class="flex gap-2">
-          <input id="ns-root" class="field" bind:value={form.root} placeholder="C:\www\shop\public" required />
+          <input id="ns-root" class="field" bind:value={form.root} placeholder="C:\www\shop" required onchange={() => (looking = detect())} />
           <button type="button" class="btn shrink-0" onclick={pick}><FolderOpen class="size-4" /> Browse</button>
         </div>
-        <p class="mt-1.5 text-[13px] text-muted">For Laravel and Symfony, choose the public folder.</p>
+        <div class="mt-1.5 flex min-h-5 flex-wrap items-center gap-x-3 gap-y-1 text-[13px] text-muted" role="status">
+          {#if found?.port}
+            {@const port = found.port}
+            <span>{found.label} project. It runs its own server.</span>
+            <button type="button" class="link" onclick={() => useApp(port)}>Use port {port}</button>
+          {:else if found?.label}
+            <span>{found.label}{found.php ? " project" : ""}.{found.root === found.folder ? "" : ` Only its ${found.root.split(/[\\/]/).pop()} folder is served.`}</span>
+          {:else}
+            <span>Choose the project folder. Javal Env finds the part to serve.</span>
+          {/if}
+        </div>
       </div>
     {:else}
       <div>

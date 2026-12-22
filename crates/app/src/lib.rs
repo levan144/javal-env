@@ -8,6 +8,8 @@
 //!   `unfollow_log {service, id}` ends that follow (and no newer one).
 //! - command `start_daemon` starts the daemon after it was stopped.
 //! - command `open_url {url}` opens a local site in the default browser.
+//! - commands `desktop_tools` and `open_site {name, tool}` open a site's
+//!   folder in the file manager, a terminal or an editor.
 //! - event `daemon://event`: service status and metrics, as pushed.
 //! - event `daemon://connection`: `{connected, error}` when it changes;
 //!   command `connection_state` returns the current one (or null before the
@@ -19,14 +21,15 @@ pub mod bridge;
 pub mod tray;
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use bridge::{Bridge, NOT_CONNECTED, StreamEnd, Target, UiError, backoff, forward};
 use javal_env_core::ipc::Endpoint;
-use javal_env_core::launch;
 use javal_env_core::paths::Paths;
-use javal_env_core::rpc::{Event, topic};
+use javal_env_core::rpc::{Event, SitesResult, method, topic};
+use javal_env_core::{desktop, launch};
 use serde::Serialize;
 use serde_json::Value;
 use tauri::async_runtime::JoinHandle;
@@ -222,6 +225,39 @@ fn open_url(app: AppHandle, url: String) -> Result<(), UiError> {
             code: NOT_CONNECTED,
             message: format!("opening {url} in the browser: {e}"),
         })
+}
+
+/// Programs that can open a site's folder (see [`desktop`]).
+#[tauri::command(async)]
+fn desktop_tools() -> Vec<desktop::Tool> {
+    desktop::tools()
+}
+
+/// Open the folder of the site `name` with a tool from [`desktop_tools`].
+/// The page names a site, never a path, so it can only open folders the
+/// user added.
+#[tauri::command]
+async fn open_site(
+    bridge: tauri::State<'_, Arc<Bridge>>,
+    name: String,
+    tool: String,
+) -> Result<(), UiError> {
+    let fail = |message: String| UiError {
+        code: javal_env_core::rpc::code::INVALID_PARAMS,
+        message,
+    };
+    let sites = bridge.call(method::SITES_LIST, Value::Null).await?;
+    let sites: SitesResult =
+        serde_json::from_value(sites).map_err(|e| fail(format!("reading the sites: {e}")))?;
+    let site = sites
+        .sites
+        .into_iter()
+        .find(|s| s.name == name && !s.folder.is_empty())
+        .ok_or_else(|| fail(format!("no site with a folder named `{name}`")))?;
+    tauri::async_runtime::spawn_blocking(move || desktop::open(&tool, Path::new(&site.folder)))
+        .await
+        .map_err(|e| fail(e.to_string()))?
+        .map_err(|e| fail(e.to_string()))
 }
 
 /// The connection state the window shows, kept so a window that loads
@@ -602,7 +638,9 @@ pub fn run() {
             unfollow_log,
             connection_state,
             start_daemon,
-            open_url
+            open_url,
+            desktop_tools,
+            open_site
         ])
         .setup(move |app| {
             has_tray.store(create_tray(app), Ordering::Relaxed);
