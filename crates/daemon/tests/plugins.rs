@@ -22,6 +22,10 @@ use javal_env_daemon::{State, dispatch};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+#[cfg(feature = "wasm")]
+#[path = "../../wasm/tests/common/mod.rs"]
+mod guest;
+
 const ID: &str = "dev.example.fakesvc";
 
 fn main() {
@@ -79,7 +83,9 @@ fn main() {
     rt.block_on(registry_plugins());
     rt.block_on(script_launcher_env_and_ranges());
     rt.block_on(actions_run());
-    println!("plugins: 5 tests passed");
+    #[cfg(feature = "wasm")]
+    rt.block_on(plugin_code());
+    println!("plugins: all tests passed");
 }
 
 fn free_port() -> u16 {
@@ -1170,5 +1176,168 @@ requires_stopped = true
         json!({ "id": "dev.example.actsvc", "purge": true }),
     )
     .await;
+    assert!(r.error.is_none(), "{r:?}");
+}
+
+/// A plugin with its own code: checked at install, asked before settings are
+/// saved, and writing the service's config files.
+#[cfg(feature = "wasm")]
+async fn plugin_code() {
+    const ID: &str = "dev.example.codesvc";
+    let tmp = tempfile::tempdir().expect("tmp");
+    let paths = Paths::under(tmp.path().join("home"));
+    let src = tmp.path().join("src");
+    let port = free_port();
+    let text = |hooks: &str| {
+        format!(
+            r#"api = 1
+id = "{ID}"
+name = "Code service"
+version = "0.1.0"
+tool = "fakesvc"
+category = "other"
+
+[code]
+hooks = [{hooks}]
+
+[settings.mode]
+type = "string"
+default = ""
+
+[settings.users]
+type = "list"
+default = []
+
+[settings.users.fields.name]
+type = "string"
+default = ""
+
+[settings.users.fields.password]
+type = "secret"
+default = ""
+
+[[services]]
+name = "codesvc"
+binary = "fakesvc"
+args = ["--listen", "127.0.0.1:{port}"]
+ports = [{port}]
+"#
+        )
+    };
+    let both = text(r#""render-files", "validate-settings""#);
+    std::fs::create_dir_all(&src).expect("mkdir");
+    std::fs::write(src.join("plugin.toml"), &both).expect("manifest");
+    let state = State::new("test".into(), paths.clone(), None);
+    let install = || {
+        call(
+            &state,
+            method::PLUGINS_INSTALL_LOCAL,
+            json!({ "path": src.display().to_string() }),
+        )
+    };
+    let refused = |r: Response, why: &str| {
+        let e = r.error.expect("an error");
+        assert!(e.message.contains(why), "{}", e.message);
+    };
+    let wasm = src.join("plugin.wasm");
+    refused(install().await, "there is no plugin.wasm");
+    std::fs::write(&wasm, b"\0asm\x0d\0\x01\0 and then nonsense").expect("wasm");
+    refused(install().await, "not a WebAssembly component");
+    let tmp_dir = env!("CARGO_TARGET_TMPDIR");
+    std::fs::write(&wasm, guest::build_guest(tmp_dir, "render-only")).expect("wasm");
+    refused(install().await, "does not export the `validate-settings`");
+    assert!(!paths.plugins_dir().join(ID).exists());
+
+    std::fs::write(&wasm, guest::build_guest(tmp_dir, "")).expect("wasm");
+    let p: PluginInfo = ok(install().await);
+    assert_eq!(p.permissions.code, ["render-files", "validate-settings"]);
+
+    install_fake_version(&paths);
+    let start = || {
+        call(
+            &state,
+            method::SERVICES_START,
+            json!({"service": "codesvc"}),
+        )
+    };
+    let _: ServiceInfo = ok(start().await);
+    wait_for_port(port).await;
+    let svc = paths.data_dir().join("services").join("codesvc");
+    let read = |rel: &str| std::fs::read_to_string(svc.join("conf").join(rel)).expect("conf");
+    let main = read("main.conf");
+    assert!(main.contains("for codesvc"), "{main}");
+    let root = svc.display().to_string().replace('\\', "/");
+    assert!(main.contains(&format!("root {root}/www")), "{main}");
+    let log = std::fs::read_to_string(paths.logs_dir().join("codesvc.log")).expect("log");
+    assert!(
+        log.contains("[plugin] info: rendering for codesvc"),
+        "{log}"
+    );
+
+    let set = |values: Value| {
+        call(
+            &state,
+            method::MODULES_SET_SETTINGS,
+            json!({ "module": ID, "values": values }),
+        )
+    };
+    let st: ModuleSettings =
+        ok(set(json!({ "users": [{ "name": "ann", "password": "pw-1234" }] })).await);
+    assert_eq!(st.restarted, ["codesvc"]);
+    assert_eq!(read("users.conf"), "name=ann password=pw-1234 \n");
+
+    // Refused settings are not saved, whichever hook says no.
+    refused(
+        set(json!({ "mode": "invalid" })).await,
+        "Code service: mode cannot be `invalid`",
+    );
+    refused(
+        set(json!({ "mode": "refuse" })).await,
+        "no users yet: add one",
+    );
+    refused(
+        set(json!({ "mode": "panic" })).await,
+        "the users file is broken",
+    );
+    refused(set(json!({ "mode": "escape" })).await, "paths must be like");
+    refused(
+        set(json!({ "mode": "public" })).await,
+        "every network interface",
+    );
+    // Secrets the code repeats do not come out.
+    refused(
+        set(json!({ "mode": "tell" })).await,
+        "name=ann password=***",
+    );
+    refused(
+        set(json!({ "mode": "secret-path" })).await,
+        "`{state}/name=ann password=***",
+    );
+    refused(
+        set(json!({ "mode": "clash" })).await,
+        "cannot exist together",
+    );
+    let config = std::fs::read_to_string(paths.config_file()).expect("config");
+    assert!(!config.contains("mode"), "{config}");
+
+    // A file the code no longer makes goes away.
+    let _: ModuleSettings = ok(set(json!({ "mode": "fewer" })).await);
+    assert_eq!(read("main.conf"), "fewer\n");
+    assert!(!svc.join("conf").join("users.conf").exists());
+
+    let _: ModuleSettings = ok(set(json!({ "mode": "folder" })).await);
+    wait_for_port(port).await;
+    assert!(svc.join("conf").is_file());
+    let st: ModuleSettings = ok(set(json!({ "mode": "" })).await);
+    assert!(st.problems.is_empty(), "{:?}", st.problems);
+    wait_for_port(port).await;
+    assert!(read("main.conf").contains("for codesvc"));
+
+    // Also when an update drops the hook.
+    std::fs::write(src.join("plugin.toml"), text(r#""validate-settings""#)).expect("manifest");
+    let _: PluginInfo = ok(install().await);
+    wait_for_port(port).await;
+    assert!(!svc.join("conf").join("main.conf").exists());
+    let r = call(&state, method::SERVICES_STOP, json!({"service": "codesvc"})).await;
     assert!(r.error.is_none(), "{r:?}");
 }

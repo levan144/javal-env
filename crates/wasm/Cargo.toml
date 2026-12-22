@@ -1,0 +1,25 @@
+[package]
+name = "javal-env-wasm"
+description = "Sandbox for the code Javal Env plugins ship as WebAssembly components."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[dependencies]
+bytes.workspace = true
+javal-env-core.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+wasmtime.workspace = true
+wasmtime-wasi.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+wat = "1"
+
+[lints]
+workspace = true

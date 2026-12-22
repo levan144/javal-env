@@ -1,0 +1,91 @@
+/// What a Javal Env plugin's own code (`plugin.wasm`) can do.
+///
+/// A plugin exports only the interfaces for the hooks its `plugin.toml` lists
+/// in `[code]`. Every call runs in a fresh sandbox: nothing is kept between
+/// calls, memory is capped at 64 MiB and a call may take 5 seconds.
+///
+/// Version 1 only grows: new interfaces and worlds may be added, existing ones
+/// never change. A breaking change would be a new major version beside it.
+package javal-env:plugin@1.0.0;
+
+interface types {
+    /// A field of a list item.
+    variant scalar {
+        text(string),
+        number(s64),
+        flag(bool),
+    }
+
+    /// The value of a setting. Ports are numbers; choices and secrets are text.
+    variant value {
+        text(string),
+        number(s64),
+        flag(bool),
+        /// A `list` setting: its items, each a list of field names and values.
+        items(list<list<tuple<string, scalar>>>),
+    }
+
+    record setting {
+        key: string,
+        value: value,
+    }
+
+    /// A config file to write before the service starts.
+    record file {
+        /// Where it goes: `{state}/...`, like `dest` in `[[services.files]]`.
+        /// Letters, digits, `.`, `_`, `-` and `/` only.
+        path: string,
+        /// Its text. `{state}`, `{logs}` and `{version}` are replaced with the
+        /// service's folders.
+        content: string,
+    }
+}
+
+/// Messages for the log. Never log a secret.
+interface logging {
+    enum level {
+        debug,
+        info,
+        warn,
+        error,
+    }
+
+    log: func(level: level, text: string);
+}
+
+/// Hook `render-files`: write a service's config files.
+interface render {
+    use types.{file, setting};
+
+    /// Called before `service` starts, and when settings change, to check that
+    /// they work. The files replace the ones an earlier call returned. An error
+    /// stops the start and is shown to the user.
+    render-files: func(service: string, settings: list<setting>) -> result<list<file>, string>;
+}
+
+/// Hook `validate-settings`: refuse settings that do not fit together.
+interface validate {
+    use types.{setting};
+
+    /// Called with every setting before a change is saved. An error is shown to
+    /// the user, and nothing is saved.
+    validate-settings: func(settings: list<setting>) -> result<_, string>;
+}
+
+/// For plugins with the `render-files` hook.
+world renders-files {
+    import logging;
+    export render;
+}
+
+/// For plugins with the `validate-settings` hook.
+world validates-settings {
+    import logging;
+    export validate;
+}
+
+/// Everything version 1 has.
+world plugin {
+    include renders-files;
+    include validates-settings;
+}

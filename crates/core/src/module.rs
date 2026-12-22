@@ -202,11 +202,44 @@ pub struct Manifest {
     /// reached through the front proxy at a `.test` name of their own.
     #[serde(default)]
     pub web: Vec<WebDef>,
+    /// Hooks the plugin implements in its own sandboxed code (`[code]`).
+    #[serde(default)]
+    pub code: Option<CodeDef>,
     #[serde(skip)]
     pub origin: Origin,
     /// Setting values in effect (defaults plus the user's choices).
     #[serde(skip)]
     pub values: BTreeMap<String, SettingValue>,
+}
+
+/// A plugin's own code (`[code]`): a WebAssembly component in `plugin.wasm`
+/// that the daemon runs in a sandbox. For what templates cannot express.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodeDef {
+    /// The hooks it implements. Nothing else in it is ever called, so the
+    /// manifest alone says what the code is used for.
+    pub hooks: Vec<CodeHook>,
+}
+
+/// A point where the daemon calls plugin code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CodeHook {
+    /// Writes a service's config files before it starts.
+    RenderFiles,
+    /// Accepts or refuses settings before they are saved.
+    ValidateSettings,
+}
+
+impl CodeHook {
+    /// Its name in `plugin.toml` and in the review before install.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::RenderFiles => "render-files",
+            Self::ValidateSettings => "validate-settings",
+        }
+    }
 }
 
 /// Most `[[web]]` pages one module may declare.
@@ -927,6 +960,8 @@ impl Manifest {
         check_web(&m).map_err(bad)?;
         if let Origin::Plugin { .. } = m.origin {
             plugin::check_plugin_rules(&m).map_err(bad)?;
+        } else if m.code.is_some() {
+            return Err(bad("only plugins may have a [code] block".to_owned()));
         }
         Ok(m)
     }

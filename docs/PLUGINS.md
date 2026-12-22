@@ -33,6 +33,7 @@ my-plugin/
   LICENSE            optional
   icon.svg           optional
   templates/         optional config templates (text, UTF-8)
+  plugin.wasm        optional code of your own (see Code)
 ```
 
 Nothing else is allowed in a package, and no symbolic links. Programs are never inside the
@@ -163,6 +164,62 @@ Templates are plain text with:
 
 Any other text in braces is left alone, so `{` in your config format is fine.
 
+### Code
+
+When templates are not enough (hashing passwords, one file per user, settings that must fit
+together), a plugin can bring its own code: a WebAssembly component named `plugin.wasm`
+beside `plugin.toml`, and the hooks it implements:
+
+```toml
+[code]
+hooks = ["render-files", "validate-settings"]
+```
+
+| Hook | Called | Returns |
+| --- | --- | --- |
+| `render-files` | before a service starts, and to try out changed settings | config files for that service, or an error |
+| `validate-settings` | before changed settings are saved | nothing, or the reason they are refused |
+
+The interface is [`plugin.wit`](../crates/wasm/wit/plugin.wit) (`javal-env:plugin@1.0.0`).
+In Rust, with the `wit-bindgen` crate, `crate-type = ["cdylib"]` and a copy of that file in
+`wit/`:
+
+```rust
+wit_bindgen::generate!({ path: "wit", world: "renders-files" });
+
+use exports::javal_env::plugin::render::{File, Guest, Setting};
+
+struct Plugin;
+export!(Plugin);
+
+impl Guest for Plugin {
+    fn render_files(service: String, settings: Vec<Setting>) -> Result<Vec<File>, String> {
+        Ok(vec![File {
+            path: "{state}/conf/users.conf".to_owned(),
+            content: format!("# {} settings for {service}\n", settings.len()),
+        }])
+    }
+}
+```
+
+```sh
+rustup target add wasm32-wasip2
+cargo build --release --target wasm32-wasip2
+cp target/wasm32-wasip2/release/my_plugin.wasm ../plugin.wasm
+```
+
+Use the world `renders-files`, `validates-settings` or `plugin` (both hooks). Good to know:
+
+- Files go to `{state}/...` paths of letters, digits, `.`, `_` and `-`, and not where a template or a
+  setup step writes. `{state}`, `{logs}` and `{version}` in the text are filled in afterwards, as in templates. A file you returned
+  last time and not this time is deleted.
+- Each call starts fresh, with 64 MiB of memory and 5 seconds. It sees its settings, the
+  clock and random numbers; there are no files, network, environment variables or programs.
+- An error you return is shown to the user as is. `logging.log` lines go to the service's
+  log. Secret settings are blanked in both, but do not rely on it: a hash or a part of a
+  secret is not recognised.
+- At most 200 files with 4 MiB of text in all; `plugin.wasm` may be 8 MiB.
+
 ### Actions
 
 Actions are buttons (and `jve action`, and the `run_module_action` MCP tool) that run one
@@ -197,10 +254,12 @@ default = 0
 - Script launchers: arguments and input values may not contain `% ! " ^ & | < > ( )`.
 - Environment names that change how programs load (`PATH`, `LD_PRELOAD`, ...) are refused.
 - `ge.javal.env.*` ids are only accepted from the official registry.
+- `[code]` and `plugin.wasm` come together, with at least one hook. Installing also compiles
+  the code and checks that it exports the hooks and asks for nothing the sandbox lacks.
 - At most 32 actions; templates and settings must refer to settings that exist.
 
 Before install, users see what the plugin will do: ports, added commands, setup steps,
-actions, web page names, and whether it keeps running after exit. A registry entry must declare the same.
+actions, web page names, hooks run by its own code, and whether it keeps running after exit. A registry entry must declare the same.
 
 ## Programs
 
@@ -226,6 +285,5 @@ Official plugins live in this repository under `plugins/` and are checked by
 
 ## Not possible yet
 
-Plugins cannot run their own code. Anything that needs logic beyond templates and
-commands (for example managing FTP users in a custom format) waits for sandboxed WASM
-plugins in v0.3, or becomes a built-in module.
+A plugin's code cannot yet read or write files itself, open connections, run the plugin's
+programs, prepare data before a start, check a service's health or implement actions.

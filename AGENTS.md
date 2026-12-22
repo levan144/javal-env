@@ -10,13 +10,15 @@ pnpm --dir app install && pnpm --dir app build
 pnpm --dir app check && pnpm --dir app test
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
+# The tests compile a plugin's code to WebAssembly:
+rustup target add wasm32-wasip2
 cargo test --workspace
 # Windows code compiles on Linux too:
 rustup target add x86_64-pc-windows-gnu
 cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
 ```
 
-All four must pass before a pull request. CI also runs `cargo-deny` and an MSRV (1.89)
+All four must pass before a pull request. CI also runs `cargo-deny` and an MSRV (1.95)
 check.
 
 ## Naming (strict)
@@ -44,6 +46,8 @@ Javal is a parent brand with other products. Never use bare `javal` as an identi
 - Idle cost matters: no polling loops, no background work without a subscriber.
 - Security: bind services to `127.0.0.1`; local API access is current-user only; verify
   every download; never shell out with user-controlled strings.
+- Plugin code runs only in the `javal-env-wasm` sandbox. `crates/wasm/wit/plugin.wit` is a
+  public API: add interfaces, never change version 1's.
 - `unsafe` only for OS APIs, in small modules with `#[allow(unsafe_code)]` and a
   `// SAFETY:` comment on every block.
 

@@ -8,6 +8,7 @@
 //! templates/...        config files rendered by `[[services.files]]`
 //! README.md, LICENSE   optional, shown in the marketplace
 //! icon.svg             optional
+//! plugin.wasm          the plugin's own code, only with a `[code]` block
 //! ```
 //!
 //! ```toml
@@ -34,9 +35,11 @@
 //! A `list` setting holds records (FTP users, say) that only templates use,
 //! through `{#each settings.<key>}` (see [`crate::template`]).
 //!
-//! No plugin code runs inside Javal Env: the daemon reads the manifest,
-//! renders the templates and runs the program from the plugin's tool, like it
-//! does for built-in modules. Installed plugins live in
+//! The daemon reads the manifest, renders the templates and runs the program
+//! from the plugin's tool, like it does for built-in modules. What templates
+//! cannot express, a plugin does in `plugin.wasm`, which the daemon runs in a
+//! sandbox for the hooks `[code]` lists ([`crate::module::CodeHook`]).
+//! Installed plugins live in
 //! `<data>/plugins/<id>/`; the user's setting values in `config.toml` under
 //! `[module_settings."<id>"]`.
 
@@ -48,7 +51,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::module::{
-    BUILTIN_PREFIX, Catalog, LocalText, Manifest, ModuleError, Origin, binds_everywhere,
+    BUILTIN_PREFIX, Catalog, CodeHook, LocalText, Manifest, ModuleError, Origin, ServiceTemplate,
+    binds_everywhere,
 };
 use crate::paths::Paths;
 use crate::registry::current_platform;
@@ -67,6 +71,8 @@ impl From<String> for PluginError {
 
 /// Manifest file name inside a plugin folder.
 pub const PLUGIN_FILE: &str = "plugin.toml";
+/// The plugin's own code, a WebAssembly component.
+pub const CODE_FILE: &str = "plugin.wasm";
 /// The plugin format this build reads.
 pub const API_VERSION: u32 = 1;
 /// Lowest port a plugin may listen on.
@@ -76,7 +82,9 @@ pub const MIN_PLUGIN_PORT: u16 = 1024;
 pub const MAX_FILES: usize = 200;
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 pub const MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
-const TOP_LEVEL_FILES: &[&str] = &[PLUGIN_FILE, "README.md", "LICENSE", "icon.svg"];
+/// Largest `plugin.wasm`, on top of [`MAX_TOTAL_BYTES`].
+pub const MAX_CODE_BYTES: u64 = 8 * 1024 * 1024;
+const TOP_LEVEL_FILES: &[&str] = &[PLUGIN_FILE, "README.md", "LICENSE", "icon.svg", CODE_FILE];
 const TEMPLATES_DIR: &str = "templates";
 const MAX_DEPTH: usize = 4;
 
@@ -97,8 +105,9 @@ pub enum SettingKind {
     /// clients below full access.
     Secret,
     /// A list of records, each with the `fields` the manifest defines
-    /// (such as FTP users). Only templates can use it, through
-    /// `{#each settings.<key>}` or `{settings.<key>|json}`.
+    /// (such as FTP users). Only templates (through
+    /// `{#each settings.<key>}` or `{settings.<key>|json}`) and the plugin's
+    /// own code can use it.
     List,
 }
 
@@ -636,6 +645,145 @@ pub fn check_plugin_rules(m: &Manifest) -> Result<(), String> {
             ));
         }
     }
+    check_code(m)
+}
+
+/// Rules for a `[code]` block: hooks named once, each with something to do.
+fn check_code(m: &Manifest) -> Result<(), String> {
+    let Some(code) = &m.code else {
+        return Ok(());
+    };
+    if code.hooks.is_empty() {
+        return Err("[code] lists no `hooks`, so the code would never run".to_owned());
+    }
+    for (i, h) in code.hooks.iter().enumerate() {
+        if code.hooks[..i].contains(h) {
+            return Err(format!("[code] lists the hook `{}` twice", h.name()));
+        }
+        let missing = match h {
+            CodeHook::RenderFiles if m.services.is_empty() => "services",
+            CodeHook::ValidateSettings if m.settings.is_empty() => "settings",
+            _ => continue,
+        };
+        return Err(format!(
+            "[code] lists the hook `{}`, but the plugin has no {missing}",
+            h.name()
+        ));
+    }
+    Ok(())
+}
+
+/// A plugin's secret setting values, to keep them out of text its code says.
+#[derive(Clone, Default)]
+pub struct Secrets(Vec<String>);
+
+impl std::fmt::Debug for Secrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Secrets({})", self.0.len())
+    }
+}
+
+impl Secrets {
+    /// The values in effect in `m`, also those inside lists.
+    pub fn of(m: &Manifest) -> Self {
+        let mut out = Vec::new();
+        for (key, def) in &m.settings {
+            match (def.kind, m.values.get(key)) {
+                (SettingKind::Secret, Some(SettingValue::Str(s))) => out.push(s.clone()),
+                (SettingKind::List, Some(SettingValue::List(items))) => {
+                    for (field, d) in &def.fields {
+                        if d.kind == SettingKind::Secret {
+                            let values = items.iter().filter_map(|i| i.get(field));
+                            out.extend(values.map(ToString::to_string));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self::new(out)
+    }
+
+    pub fn new(mut values: Vec<String>) -> Self {
+        values.retain(|s| !s.is_empty());
+        // Longest first: one secret may begin with another.
+        values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        values.dedup();
+        Self(values)
+    }
+
+    /// Text from a plugin made safe to show: secrets as `***`, one line, at
+    /// most `max` characters. Secrets are found before anything is cut, so no
+    /// half of one is left at the end.
+    pub fn one_line(&self, text: &str, max: usize) -> String {
+        let mut rest = text.trim();
+        let mut out = String::new();
+        let mut len = 0;
+        while let Some(c) = rest.chars().next() {
+            if len >= max {
+                out.push('…');
+                break;
+            }
+            if let Some(s) = self.0.iter().find(|s| rest.starts_with(s.as_str())) {
+                out.push_str("***");
+                len += 3;
+                rest = &rest[s.len()..];
+            } else {
+                out.push(if c.is_control() { ' ' } else { c });
+                len += 1;
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+        out
+    }
+}
+
+/// Whether two `{state}/...` files cannot both exist: the same path, or one
+/// is a folder on the way to the other. Case is ignored, as on Windows.
+pub fn paths_clash(a: &str, b: &str) -> bool {
+    let (a, b) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
+    let inside = |x: &str, y: &str| x.strip_prefix(y).is_some_and(|r| r.starts_with('/'));
+    a == b || inside(&a, &b) || inside(&b, &a)
+}
+
+/// Folders in every service's state folder that the daemon makes.
+pub const STATE_FOLDERS: &[&str] = &["{state}/logs", "{state}/temp"];
+
+/// Check a config file the plugin's code made for service `s` before it is
+/// written, like a rendered template: a plain path inside the state folder
+/// that nothing else uses, and no address that listens on every interface.
+/// The message may quote secrets: pass it through [`Secrets::one_line`].
+pub fn check_generated(s: &ServiceTemplate, path: &str, content: &str) -> Result<(), PluginError> {
+    let ok = path
+        .strip_prefix("{state}/")
+        .is_some_and(is_valid_package_path);
+    if !ok {
+        return Err(PluginError(format!(
+            "the plugin's code wants to write `{path}`; paths must be like {{state}}/conf/a.conf, \
+             with letters, digits, `.`, `_` and `-`"
+        )));
+    }
+    let clash = if s.files.iter().any(|f| paths_clash(&f.dest, path)) {
+        Some("a template already writes")
+    } else if s.init.iter().any(|i| paths_clash(&i.creates, path)) {
+        // Its existence would make the first start skip that step.
+        Some("a setup step creates")
+    } else if STATE_FOLDERS.iter().any(|f| f.eq_ignore_ascii_case(path)) {
+        Some("is a folder of the service")
+    } else {
+        None
+    };
+    if let Some(why) = clash {
+        return Err(PluginError(format!(
+            "the plugin's code wants to write `{path}`, which {why}"
+        )));
+    }
+    if let Some(found) = template_binds_everywhere(content) {
+        return Err(PluginError(format!(
+            "`{path}` from the plugin's code contains `{found}`, which would listen on every \
+             network interface; services must use 127.0.0.1"
+        )));
+    }
     Ok(())
 }
 
@@ -723,6 +871,15 @@ fn walk(
     Ok(())
 }
 
+/// Largest a package file may be, by its path in the package.
+pub fn max_bytes(rel: &str) -> u64 {
+    if rel == CODE_FILE {
+        MAX_CODE_BYTES
+    } else {
+        MAX_FILE_BYTES
+    }
+}
+
 fn add_file(
     path: &Path,
     rel: String,
@@ -730,10 +887,17 @@ fn add_file(
     files: &mut Vec<String>,
     total: &mut u64,
 ) -> Result<(), String> {
-    if meta.len() > MAX_FILE_BYTES {
-        return Err(format!("{} is larger than 1 MiB", path.display()));
+    let limit = max_bytes(&rel);
+    if meta.len() > limit {
+        return Err(format!(
+            "{} is larger than {} MiB",
+            path.display(),
+            limit / (1024 * 1024)
+        ));
     }
-    *total += meta.len();
+    if rel != CODE_FILE {
+        *total += meta.len();
+    }
     if *total > MAX_TOTAL_BYTES {
         return Err("the plugin is larger than 4 MiB".to_owned());
     }
@@ -856,7 +1020,40 @@ fn lint_inner(dir: &Path, official: bool) -> Result<Manifest, String> {
             check_rendered_inner(&f.template, &text, &m)?;
         }
     }
+    let has_code = files.iter().any(|f| f == CODE_FILE);
+    match (&m.code, has_code) {
+        (Some(_), false) => {
+            return Err(format!(
+                "plugin.toml has a [code] block, but there is no {CODE_FILE}"
+            ));
+        }
+        (None, true) => {
+            return Err(format!(
+                "{CODE_FILE} would never run: plugin.toml has no [code] block with its hooks"
+            ));
+        }
+        (Some(_), true) => check_code_file(&dir.join(CODE_FILE))?,
+        (None, false) => {}
+    }
     Ok(m)
+}
+
+/// Whether the file starts like a WebAssembly component. The daemon checks
+/// the rest when it compiles it.
+fn check_code_file(path: &Path) -> Result<(), String> {
+    use std::io::Read;
+    let mut head = [0u8; 8];
+    fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .map_err(|e| format!("reading {}: {e}", path.display()))?;
+    match &head {
+        b"\0asm\x0d\0\x01\0" => Ok(()),
+        b"\0asm\x01\0\0\0" => Err(format!(
+            "{CODE_FILE} is a plain WebAssembly module, not a component; build it for \
+             wasm32-wasip2"
+        )),
+        _ => Err(format!("{CODE_FILE} is not a WebAssembly component")),
+    }
 }
 
 /// Render a template with the manifest's current settings and refuse output
@@ -909,6 +1106,12 @@ pub fn permissions(m: &Manifest) -> crate::rpc::PluginPermissions {
         setup_steps: m.services.iter().map(|s| s.init.len()).sum(),
         actions: m.actions.iter().map(|a| a.id.clone()).collect(),
         web: m.web.iter().map(|w| w.domain_of(m)).collect(),
+        code: m
+            .code
+            .iter()
+            .flat_map(|c| &c.hooks)
+            .map(|h| h.name().to_owned())
+            .collect(),
     }
 }
 
@@ -1330,6 +1533,129 @@ choices = ["read", "write"]
             .replace("api = 1\n", "")
             .replace("version = \"0.1.0\"\n", "");
         assert!(Manifest::parse("b", &builtin).is_ok());
+    }
+
+    #[test]
+    fn code_needs_hooks_with_something_to_do() {
+        let with = |code: &str| {
+            plugin(&MAILPIT.replace("[description]", &format!("{code}\n[description]")))
+        };
+        let m = with("[code]\nhooks = [\"render-files\", \"validate-settings\"]").expect("valid");
+        assert_eq!(permissions(&m).code, ["render-files", "validate-settings"]);
+        for (code, why) in [
+            ("[code]\nhooks = []", "never run"),
+            (
+                "[code]\nhooks = [\"render-files\", \"render-files\"]",
+                "twice",
+            ),
+            ("[code]\nhooks = [\"mine-bitcoin\"]", "mine-bitcoin"),
+            ("[code]\nhooks = [\"render-files\"]\nshell = true", "shell"),
+        ] {
+            let e = with(code).expect_err(code).to_string();
+            assert!(e.contains(why), "{e}");
+        }
+        let bare = "api = 1\nid = \"dev.example.a\"\nname = \"A\"\nversion = \"1.0.0\"\n\
+                    tool = \"a\"\ncategory = \"other\"\n[code]\nhooks = [\"render-files\"]\n";
+        let e = plugin(bare).expect_err("no services").to_string();
+        assert!(e.contains("has no services"), "{e}");
+        let e =
+            plugin(&bare.replace("render-files", "validate-settings")).expect_err("no settings");
+        assert!(e.to_string().contains("has no settings"), "{e}");
+    }
+
+    #[test]
+    fn generated_files_are_checked() {
+        let m = plugin(MAILPIT).expect("valid");
+        let check = |path: &str, text: &str| check_generated(&m.services[0], path, text);
+        check("{state}/conf/users.conf", "listen 127.0.0.1:80").expect("fine");
+        for path in [
+            "conf/a",
+            "/etc/passwd",
+            "{state}",
+            "{state}/",
+            "{state}/../a",
+            "{state}/a\\..\\b",
+            "{state}/c:x",
+            "{state}/.hidden",
+            "{logs}/a",
+        ] {
+            let e = check(path, "").expect_err(path);
+            assert!(e.0.contains("paths must be like"), "{e}");
+        }
+        let e = check("{state}/conf/EXTRA.conf", "").expect_err("template's file");
+        assert!(e.0.contains("template already writes"), "{e}");
+        for (path, why) in [
+            ("{state}/conf", "template already writes"),
+            ("{state}/conf/extra.conf/a", "template already writes"),
+            ("{state}/data", "setup step creates"),
+            ("{state}/data/a.conf", "setup step creates"),
+            ("{state}/Logs", "folder of the service"),
+        ] {
+            let e = check(path, "").expect_err(path);
+            assert!(e.0.contains(why), "{path}: {e}");
+        }
+        check("{state}/logs/a.conf", "").expect("inside it is fine");
+        let e = check("{state}/a", "bind 0.0.0.0").expect_err("public");
+        assert!(e.0.contains("every network interface"), "{e}");
+    }
+
+    #[test]
+    fn secrets_stay_out_of_plugin_text() {
+        let s = Secrets::new(
+            ["hunter", "hunter22", "*", "*", ""]
+                .map(str::to_owned)
+                .to_vec(),
+        );
+        assert_eq!(s.one_line(" hunter22\nor hunter ", 100), "*** or ***");
+        assert_eq!(s.one_line("a*b", 100), "a***b");
+        assert_eq!(s.one_line("a\u{1b}[31mb", 100), "a [31mb");
+        // Cut in the middle of a secret: nothing of it is left.
+        let long = format!("{}hunter22 end", "é".repeat(8));
+        assert_eq!(s.one_line(&long, 10), format!("{}***…", "é".repeat(8)));
+        assert_eq!(s.one_line(&long, 8), format!("{}…", "é".repeat(8)));
+        let users = MAILPIT.replace(
+            "[[services]]",
+            "[settings.key]\ntype = \"secret\"\ndefault = \"k1\"\n\n[[services]]",
+        );
+        let s = Secrets::of(&plugin(&users).expect("valid"));
+        assert_eq!(s.one_line("key k1, mode fast", 100), "key ***, mode fast");
+    }
+
+    #[test]
+    fn code_files_must_match_the_manifest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let write = |name: &str, bytes: &[u8]| {
+            fs::write(dir.path().join(name), bytes).expect("write");
+        };
+        let refused = |why: &str| {
+            let e = lint(dir.path(), false).expect_err(why);
+            assert!(e.0.contains(why), "{e}");
+        };
+        fs::create_dir(dir.path().join("templates")).expect("mkdir");
+        write("templates/extra.conf", b"x");
+        write(PLUGIN_FILE, MAILPIT.as_bytes());
+        write(CODE_FILE, b"\0asm\x0d\0\x01\0");
+        refused("would never run");
+        let code = MAILPIT.replace(
+            "[description]",
+            "[code]\nhooks = [\"render-files\"]\n[description]",
+        );
+        write(PLUGIN_FILE, code.as_bytes());
+        lint(dir.path(), false).expect("valid");
+        // Larger than other files may be, up to its own limit.
+        let mut big = b"\0asm\x0d\0\x01\0".to_vec();
+        big.resize(MAX_CODE_BYTES as usize, 0);
+        write(CODE_FILE, &big);
+        lint(dir.path(), false).expect("at the limit");
+        big.push(0);
+        write(CODE_FILE, &big);
+        refused("larger than 8 MiB");
+        write(CODE_FILE, b"\0asm\x01\0\0\0");
+        refused("plain WebAssembly module");
+        write(CODE_FILE, b"MZ, honestly");
+        refused("not a WebAssembly component");
+        fs::remove_file(dir.path().join(CODE_FILE)).expect("remove");
+        refused("there is no plugin.wasm");
     }
 
     #[test]

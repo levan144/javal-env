@@ -110,10 +110,17 @@ fn local_meta(src: &Path) -> Meta {
     }
 }
 
+/// Compile the code of a plugin that is about to be installed, so that the
+/// checks made while nothing else can change find it in the cache.
+pub fn compile_code(paths: &Paths, src: &Path, official: bool) -> Result<()> {
+    crate::plugin_code::check(paths, src, &plugin::lint(src, official)?)
+}
+
 /// [`check_local`] for a folder that will be installed with `meta`.
 pub fn check_dir(paths: &Paths, src: &Path, meta: &Meta) -> Result<(Manifest, bool)> {
     let official = meta.is_official();
     let m = plugin::lint(src, official)?;
+    crate::plugin_code::check(paths, src, &m)?;
     // A plugin from a registry replaces only a copy from the same place:
     // switching sources would hand updates to someone else silently.
     let installed_dir = plugin::plugin_dir(paths, &m.id);
@@ -223,7 +230,7 @@ pub fn install_dir(
         // into the copy as a link, and sizes are checked again.
         let meta = fs::symlink_metadata(&from)
             .map_err(|e| InstallError::Failed(format!("reading {}: {e}", from.display())))?;
-        if !meta.is_file() || meta.len() > plugin::MAX_FILE_BYTES {
+        if !meta.is_file() || meta.len() > plugin::max_bytes(rel) {
             return Err(InstallError::Invalid(format!(
                 "{} changed while it was being copied",
                 from.display()
@@ -258,6 +265,7 @@ pub fn install_dir(
             permissions: permissions(&m),
         },
     )?;
+    crate::plugin_code::check(paths, staging.path(), &staged)?;
 
     let target = plugin::plugin_dir(paths, &m.id);
     fs::create_dir_all(paths.plugins_dir()).map_err(|e| {
@@ -590,6 +598,7 @@ pub fn set_settings(
     );
     let updated = plugin::load_dir(&dir, &chosen, official)?;
     plugin::check_templates(&dir, &updated)?;
+    crate::plugin_code::check_settings(paths, &dir, &updated)?;
     write_settings(&paths.config_file(), &m.id, &chosen)?;
     info!(module = %m.id, "settings changed");
     let services = m.services.iter().map(|s| s.name.clone()).collect();
