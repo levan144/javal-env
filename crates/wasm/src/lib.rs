@@ -124,7 +124,10 @@ pub enum CodeError {
     /// The plugin answered with an error; the text is the plugin's own.
     #[error("{0}")]
     Refused(String),
-    /// It crashed, ran out of time or memory, or returned too much.
+    /// It did not finish within its [`Budget`].
+    #[error("the plugin's code failed: it took longer than {0:?}")]
+    TimedOut(Duration),
+    /// It crashed, ran out of memory, or returned too much.
     #[error("the plugin's code failed: {0}")]
     Failed(String),
 }

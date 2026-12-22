@@ -67,30 +67,28 @@ pub struct ServiceSpec {
     /// Keep running when the daemon exits, with the run record at this
     /// path so the next daemon can [`Supervisor::adopt`] it.
     pub outlive: Option<PathBuf>,
-    /// Call the [`AfterStop`] hook once the service ended for good.
-    pub after_stop: bool,
+    /// Work to do once the service ended for good. Not part of a run record.
+    #[serde(skip)]
+    pub after_stop: Option<AfterStop>,
 }
 
-/// Longest the [`AfterStop`] hook is waited for.
-const AFTER_STOP_LIMIT: Duration = Duration::from_secs(15);
+/// Extra time a stop with an [`AfterStop`] may take before supervision is
+/// aborted. The work has its own, shorter limit.
+const AFTER_STOP_BACKSTOP: Duration = Duration::from_secs(60);
 
-/// Called with the spec of a service that ended for good, before it counts
-/// as stopped, so a restart waits for it.
+/// Blocking work to do when a service ended for good, before it counts as
+/// stopped, so that a restart waits for all of it.
 #[derive(Clone)]
-pub struct AfterStop(Arc<dyn Fn(ServiceSpec) -> JoinHandle<()> + Send + Sync>);
+pub struct AfterStop(Arc<dyn Fn() + Send + Sync>);
 
 impl AfterStop {
-    pub fn new(f: impl Fn(ServiceSpec) -> JoinHandle<()> + Send + Sync + 'static) -> Self {
-        Self(Arc::new(f))
+    pub fn new(work: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Arc::new(work))
     }
 
-    async fn call(hook: Option<&Self>, spec: &ServiceSpec) {
-        let Some(hook) = hook.filter(|_| spec.after_stop) else {
-            return;
-        };
-        let work = (hook.0)(spec.clone());
-        if tokio::time::timeout(AFTER_STOP_LIMIT, work).await.is_err() {
-            warn!(service = %spec.name, "cleaning up after the stop did not finish");
+    async fn run(self) {
+        if let Err(e) = tokio::task::spawn_blocking(move || (self.0)()).await {
+            warn!(error = %e, "the work after a stop failed");
         }
     }
 }
@@ -100,6 +98,14 @@ impl std::fmt::Debug for AfterStop {
         f.write_str("AfterStop")
     }
 }
+
+impl PartialEq for AfterStop {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for AfterStop {}
 
 /// What a daemon leaves behind for a service that outlives it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,7 +265,6 @@ pub struct Supervisor {
     events: broadcast::Sender<String>,
     /// Set by [`Supervisor::stop_all`]: nothing starts any more.
     closed: std::sync::atomic::AtomicBool,
-    after_stop: Option<AfterStop>,
 }
 
 impl Default for Supervisor {
@@ -289,14 +294,7 @@ impl Supervisor {
             stop_timeout,
             events: broadcast::channel(256).0,
             closed: std::sync::atomic::AtomicBool::new(false),
-            after_stop: None,
         }
-    }
-
-    /// Call `hook` for services with [`ServiceSpec::after_stop`].
-    pub fn after_stop(mut self, hook: AfterStop) -> Self {
-        self.after_stop = Some(hook);
-        self
     }
 
     /// Names of services as their status changes (each change once).
@@ -360,22 +358,7 @@ impl Supervisor {
                 return Ok(current);
             }
         }
-        for port in &spec.ports {
-            if let Err(e) = std::net::TcpListener::bind(("127.0.0.1", *port)) {
-                return Err(if e.kind() == std::io::ErrorKind::AddrInUse {
-                    SuperviseError::PortInUse {
-                        service: spec.name.clone(),
-                        port: *port,
-                    }
-                } else {
-                    SuperviseError::PortDenied {
-                        service: spec.name.clone(),
-                        port: *port,
-                        message: e.to_string(),
-                    }
-                });
-            }
-        }
+        check_ports(&spec)?;
         let first = spawn_once(&spec).map_err(|message| SuperviseError::Spawn {
             service: spec.name.clone(),
             message,
@@ -403,14 +386,7 @@ impl Supervisor {
         let (ctl_tx, ctl_rx) = watch::channel(Ctl::Run);
         let name = spec.name.clone();
         let timings = (self.backoff_base, self.stop_timeout);
-        let task = tokio::spawn(run(
-            spec.clone(),
-            first,
-            shared.clone(),
-            ctl_rx,
-            timings,
-            self.after_stop.clone(),
-        ));
+        let task = tokio::spawn(run(spec.clone(), first, shared.clone(), ctl_rx, timings));
         let now = shared.get();
         entries.insert(
             name,
@@ -470,8 +446,8 @@ impl Supervisor {
             if let Some(t) = e.spec.stop_timeout {
                 backstop = backstop.max(t * 3);
             }
-            if e.spec.after_stop {
-                backstop += AFTER_STOP_LIMIT;
+            if e.spec.after_stop.is_some() {
+                backstop += AFTER_STOP_BACKSTOP;
             }
             if !matches!(e.shared.get(), Status::Failed { .. } | Status::Stopped) {
                 e.shared.set(Status::Stopping);
@@ -652,6 +628,36 @@ fn spawn_once(spec: &ServiceSpec) -> Result<Spawned, String> {
     })
 }
 
+/// Refuse a start while something else holds one of the ports.
+pub fn check_ports(spec: &ServiceSpec) -> Result<(), SuperviseError> {
+    for port in &spec.ports {
+        if let Err(e) = std::net::TcpListener::bind(("127.0.0.1", *port)) {
+            return Err(if e.kind() == std::io::ErrorKind::AddrInUse {
+                SuperviseError::PortInUse {
+                    service: spec.name.clone(),
+                    port: *port,
+                }
+            } else {
+                SuperviseError::PortDenied {
+                    service: spec.name.clone(),
+                    port: *port,
+                    message: e.to_string(),
+                }
+            });
+        }
+    }
+    Ok(())
+}
+
+/// [`ServiceSpec::after_stop`], for a service whose processes are gone.
+async fn clean_up(spec: &ServiceSpec, status: &Shared) {
+    if let Some(work) = spec.after_stop.clone() {
+        // Nothing runs any more, but it must not start again yet.
+        status.set(Status::Stopping);
+        work.run().await;
+    }
+}
+
 /// Supervise one service until asked to stop.
 async fn run(
     spec: ServiceSpec,
@@ -659,9 +665,7 @@ async fn run(
     status: Arc<Shared>,
     mut ctl: watch::Receiver<Ctl>,
     (backoff_base, stop_timeout): (Duration, Duration),
-    after_stop: Option<AfterStop>,
 ) {
-    let after_stop = after_stop.as_ref();
     let mut crashes: Vec<Instant> = Vec::new();
     loop {
         let exited = tokio::select! {
@@ -681,7 +685,7 @@ async fn run(
             .await;
             remove_record(&spec);
             status.set_group(None);
-            AfterStop::call(after_stop, &spec).await;
+            clean_up(&spec, &status).await;
             status.set(Status::Stopped);
             info!(service = %spec.name, "service stopped");
             return;
@@ -696,7 +700,7 @@ async fn run(
         warn!(service = %spec.name, %detail, crashes = count, "service exited");
         if count >= MAX_CRASHES {
             remove_record(&spec);
-            AfterStop::call(after_stop, &spec).await;
+            clean_up(&spec, &status).await;
             status.set(Status::Failed {
                 message: format!(
                     "exited {count} times in {} s (last: {detail}); see {}",
@@ -715,7 +719,7 @@ async fn run(
         if stopped {
             // Nothing runs: no record to leave behind either way.
             remove_record(&spec);
-            AfterStop::call(after_stop, &spec).await;
+            clean_up(&spec, &status).await;
             if *ctl.borrow() == Ctl::Stop {
                 status.set(Status::Stopped);
             }
@@ -732,7 +736,7 @@ async fn run(
             }
             Err(message) => {
                 remove_record(&spec);
-                AfterStop::call(after_stop, &spec).await;
+                clean_up(&spec, &status).await;
                 status.set(Status::Failed { message });
                 return;
             }

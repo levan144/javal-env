@@ -609,7 +609,7 @@ pub fn pool_specs(paths: &Paths, pool: &Pool) -> Result<Vec<ServiceSpec>> {
             stop_event: None,
             stop_timeout: None,
             outlive: None,
-            after_stop: false,
+            after_stop: None,
         })
         .collect())
 }

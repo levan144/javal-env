@@ -296,8 +296,8 @@ fn call_here<T>(
                 m => m,
             },
         )),
-        Err(_) => Err(CodeError::Failed(too_slow(budget))),
-        Ok(Err(_)) if late => Err(CodeError::Failed(too_slow(budget))),
+        Err(_) => Err(CodeError::TimedOut(budget.limit)),
+        Ok(Err(_)) if late => Err(CodeError::TimedOut(budget.limit)),
         Ok(Err(e)) => Err(CodeError::Failed(crash_text(
             &e,
             sandbox.limits.refused,
@@ -306,10 +306,6 @@ fn call_here<T>(
         ))),
     };
     Call { result, log }
-}
-
-fn too_slow(budget: Budget) -> String {
-    format!("it took longer than {} seconds", budget.limit.as_secs())
 }
 
 /// Why the code crashed: the memory limit, else what it printed (a Rust

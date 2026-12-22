@@ -93,11 +93,6 @@ impl State {
             // One waker, so a request and a connection share a start.
             let waker = Arc::new(ondemand::DaemonWaker::new(me.clone()));
             proxy.set_waker(waker.clone());
-            let hook_paths = paths.clone();
-            let after_stop = supervisor::AfterStop::new(move |spec| {
-                let paths = hook_paths.clone();
-                tokio::task::spawn_blocking(move || plugin_code::after_stop(&paths, &spec))
-            });
             Self {
                 started: Instant::now(),
                 endpoint,
@@ -105,7 +100,7 @@ impl State {
                 shim_exe,
                 shutdown,
                 changes: Mutex::new(()),
-                supervisor: Arc::new(Supervisor::default().after_stop(after_stop)),
+                supervisor: Arc::new(Supervisor::default()),
                 metrics: Arc::new(metrics::Metrics::default()),
                 helper: std::sync::Mutex::new(hosts::Helper::system()),
                 proxy,
@@ -1179,6 +1174,19 @@ async fn run_service_action(
                             ),
                         ));
                     }
+                }
+                // Last, so that data is only prepared for a start that can
+                // happen, and with the ports free for the plugin to use.
+                if let Some(dir) = version_dir.clone() {
+                    let (paths, spec) = (state.paths.clone(), spec.clone());
+                    blocking(move || {
+                        if !plugin_code::prepares_start(&paths, &spec.name)? {
+                            return Ok(());
+                        }
+                        supervisor::check_ports(&spec).map_err(services::map_supervise)?;
+                        plugin_code::before_start(&paths, &spec.name, &dir)
+                    })
+                    .await?;
                 }
                 state
                     .supervisor

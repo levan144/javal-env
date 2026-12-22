@@ -180,7 +180,7 @@ hooks = ["render-files", "validate-settings"]
 | `render-files` | before a service starts, and to try out changed settings | config files for that service, or an error |
 | `validate-settings` | before changed settings are saved | nothing, or the reason they are refused |
 | `before-start` | before each start, after config files and setup steps; not when a crashed service is started again | nothing, or an error that stops the start |
-| `after-stop` | when the service was stopped or crashed too often | nothing; an error is only logged |
+| `after-stop` | when the service was stopped or crashed too often, with the settings it ran with | nothing; an error is only logged |
 | `health` | while the service starts, once its ports answer, until it is content or 15 seconds are over | nothing when ready, or what it is waiting for |
 | `run-action` | when the user runs an [action](#actions) with `code = true` | text to show, or an error |
 
@@ -243,10 +243,10 @@ Good to know:
 - Each call starts fresh, with 64 MiB of memory. `render-files`, `validate-settings` and one
   `health` question have 5 seconds, `after-stop` 10, `before-start` 60 and actions their
   `timeout_secs`. Besides the above it sees its settings, the clock and random numbers.
-- Javal Env does not write config files through links, so do not put links where they go.
+- Javal Env does not follow links out of `/state` when it writes config files.
 - An error you return is shown to the user as is. `logging.log` lines go to the service's
   log. Secret settings are blanked in both, but do not rely on it: a hash or a part of a
-  secret is not recognised.
+  secret is not recognised. What `run-action` returns is shown as it is, secrets included.
 - At most 200 files with 4 MiB of text in all; `plugin.wasm` may be 8 MiB.
 
 ### Actions

@@ -17,7 +17,7 @@ use javal_env_core::paths::Paths;
 use javal_env_core::plugin::{self, Secrets, SettingValue};
 
 use crate::installer::InstallError;
-use crate::supervisor::ServiceSpec;
+use crate::supervisor::AfterStop;
 
 type Result<T> = std::result::Result<T, InstallError>;
 
@@ -135,38 +135,56 @@ fn load_for<'a>(
     })
 }
 
-/// Hook `before-start` of service `t`, when the plugin has it.
-pub fn before_start(
+/// Whether service `name` has a `before-start` hook.
+pub fn prepares_start(paths: &Paths, name: &str) -> Result<bool> {
+    let catalog = crate::modules::catalog(paths)?;
+    Ok(catalog
+        .service(name)
+        .is_some_and(|(m, _)| has_hook(m, CodeHook::BeforeStart)))
+}
+
+/// Hook `before-start` of service `name`, when its plugin has it.
+pub fn before_start(paths: &Paths, name: &str, version_dir: &Path) -> Result<()> {
+    let catalog = crate::modules::catalog(paths)?;
+    let Some((m, t)) = catalog
+        .service(name)
+        .filter(|(m, _)| has_hook(m, CodeHook::BeforeStart))
+    else {
+        return Ok(());
+    };
+    load_for(paths, m, Some(t), Some(version_dir), BEFORE_START_LIMIT)?
+        .before_start(name, &crate::services::log_path(paths, name))
+}
+
+/// Hook `after-stop` of service `t`, when the plugin has it, with the
+/// settings of now: they may change while the service runs. The service is
+/// down either way, so a problem is only logged, also in the service's log.
+pub fn after_stop(
     paths: &Paths,
     m: &Manifest,
     t: &ServiceTemplate,
-    version_dir: &Path,
-) -> Result<()> {
-    if !has_hook(m, CodeHook::BeforeStart) {
-        return Ok(());
+    version_dir: Option<&Path>,
+) -> Option<AfterStop> {
+    if !has_hook(m, CodeHook::AfterStop) {
+        return None;
     }
-    load_for(paths, m, Some(t), Some(version_dir), BEFORE_START_LIMIT)?
-        .before_start(&t.name, &crate::services::log_path(paths, &t.name))
-}
-
-/// Hook `after-stop` for a service that ended. The service is down either
-/// way, so a problem is only logged, also in the service's log.
-pub fn after_stop(paths: &Paths, spec: &ServiceSpec) {
-    let done = crate::modules::catalog(paths).and_then(|catalog| {
-        // The plugin may have changed since the start.
-        let Some((m, t)) = catalog
-            .service(&spec.name)
-            .filter(|(m, _)| has_hook(m, CodeHook::AfterStop))
-        else {
-            return Ok(());
-        };
-        let version_dir = spec.version_dir.as_deref();
-        load_for(paths, m, Some(t), version_dir, AFTER_STOP_LIMIT)?.after_stop(&t.name, &spec.log)
-    });
-    if let Err(e) = done {
-        tracing::warn!(service = %spec.name, error = %e, "the after-stop hook failed");
-        sandbox::note(&spec.log, &format!("after-stop failed: {e}"));
-    }
+    let (paths, m, t) = (paths.clone(), m.clone(), t.clone());
+    let version_dir = version_dir.map(Path::to_path_buf);
+    Some(AfterStop::new(move || {
+        let log = crate::services::log_path(&paths, &t.name);
+        let done = load_for(
+            &paths,
+            &m,
+            Some(&t),
+            version_dir.as_deref(),
+            AFTER_STOP_LIMIT,
+        )
+        .and_then(|code| code.after_stop(&t.name, &log));
+        if let Err(e) = done {
+            tracing::warn!(service = %t.name, error = %e, "the after-stop hook failed");
+            sandbox::note(&log, &format!("after-stop failed: {e}"));
+        }
+    }))
 }
 
 /// Ask the `health` hook of service `name`, when its plugin has one, until
@@ -276,7 +294,7 @@ mod sandbox {
     fn error(e: CodeError) -> InstallError {
         match e {
             CodeError::Invalid(_) | CodeError::Refused(_) => InstallError::Invalid(e.to_string()),
-            CodeError::Failed(_) => InstallError::Failed(e.to_string()),
+            CodeError::TimedOut(_) | CodeError::Failed(_) => InstallError::Failed(e.to_string()),
         }
     }
 
@@ -356,28 +374,17 @@ mod sandbox {
             finish(self.m, call, Some(log))
         }
 
-        /// Only the last answer is logged, not every try.
         pub fn wait_healthy(
             &self,
             service: &str,
             log: &Path,
             running: &dyn Fn() -> bool,
         ) -> Result<()> {
-            loop {
-                let limit = self.budget.left().min(javal_env_wasm::TIME_LIMIT);
-                let call = self.code.check_health(
-                    service,
-                    &self.settings,
-                    &self.access,
-                    Budget::new(limit),
-                );
-                // A crash will not get better by asking again.
-                let again = matches!(call.result, Err(CodeError::Refused(_)));
-                if !again || self.budget.left() <= HEALTH_INTERVAL || !running() {
-                    return finish(self.m, call, Some(log));
-                }
-                std::thread::sleep(HEALTH_INTERVAL);
-            }
+            let call = until_ready(self.budget, running, |budget| {
+                self.code
+                    .check_health(service, &self.settings, &self.access, budget)
+            });
+            finish(self.m, call, Some(log))
         }
 
         pub fn run_action(
@@ -396,6 +403,31 @@ mod sandbox {
                 self.budget,
             );
             finish(self.m, call, log)
+        }
+    }
+
+    /// Ask again until the answer is yes, the code crashes, `running` says the
+    /// service is gone or `all` is over. Returns the last useful answer: a
+    /// reason from the plugin rather than a try that was cut short.
+    fn until_ready(
+        all: Budget,
+        running: &dyn Fn() -> bool,
+        mut ask: impl FnMut(Budget) -> Call<()>,
+    ) -> Call<()> {
+        let mut last: Option<Call<()>> = None;
+        loop {
+            let call = ask(Budget::new(all.left().min(javal_env_wasm::TIME_LIMIT)));
+            match call.result {
+                Err(CodeError::Refused(_)) => last = Some(call),
+                Err(CodeError::TimedOut(_)) if last.is_some() => {}
+                Err(CodeError::TimedOut(_)) => last = Some(call),
+                // Ready, or crashed: that will not get better.
+                _ => return call,
+            }
+            if all.left() <= HEALTH_INTERVAL || !running() {
+                return last.expect("set above in every case");
+            }
+            std::thread::sleep(HEALTH_INTERVAL);
         }
     }
 
@@ -547,6 +579,43 @@ mod sandbox {
             .and_then(|mut f| f.write_all(text.as_bytes()));
         if let Err(e) = written {
             warn!(plugin = %m.id, path = %path.display(), error = %e, "could not log what plugin code said");
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn answer(result: std::result::Result<(), CodeError>) -> Call<()> {
+            Call {
+                result,
+                log: Vec::new(),
+            }
+        }
+
+        #[test]
+        fn readiness_is_asked_for_until_there_is_an_answer() {
+            let loading = || Err(CodeError::Refused("still loading".to_owned()));
+            let cut_off = || Err(CodeError::TimedOut(Duration::from_secs(5)));
+            let ask = |millis, running: bool, answers: &dyn Fn(usize) -> Call<()>| {
+                let mut asked = 0;
+                let all = Budget::new(Duration::from_millis(millis));
+                let call = until_ready(all, &|| running, |_| {
+                    asked += 1;
+                    answers(asked)
+                });
+                (call.result, asked)
+            };
+            // One slow answer does not end it.
+            let slow_first = |n| answer(if n == 1 { cut_off() } else { Ok(()) });
+            assert_eq!(ask(5000, true, &slow_first), (Ok(()), 2));
+            // The plugin's reason is kept over a last try that was cut short.
+            let slow_last = |n| answer(if n == 1 { loading() } else { cut_off() });
+            assert_eq!(ask(600, true, &slow_last).0, loading());
+            // No use asking about a service that is gone, or a broken plugin.
+            assert_eq!(ask(5000, false, &|_| answer(loading())), (loading(), 1));
+            let crash = || Err(CodeError::Failed("oops".to_owned()));
+            assert_eq!(ask(5000, true, &|_| answer(crash())), (crash(), 1));
         }
     }
 }

@@ -106,13 +106,7 @@ fn endless_work_and_endless_waits_are_stopped() {
     for mode in ["loop", "sleep"] {
         let started = Instant::now();
         let call = code.render_files("web", &[text("mode", mode)], Budget::new(TIME_LIMIT));
-        assert_eq!(
-            call.result,
-            Err(CodeError::Failed(
-                "it took longer than 5 seconds".to_owned()
-            )),
-            "{mode}"
-        );
+        assert_eq!(call.result, Err(CodeError::TimedOut(TIME_LIMIT)), "{mode}");
         let took = started.elapsed();
         assert!(took < Duration::from_secs(15), "{mode} took {took:?}");
     }
@@ -323,7 +317,7 @@ fn programs_run_through_the_caller() {
     );
     // Giving up on the plugin also ends its program.
     let e = ask("program hang", Duration::from_secs(1)).expect_err("too slow");
-    assert!(e.to_string().contains("longer than 1 seconds"), "{e}");
+    assert!(e.to_string().contains("longer than 1s"), "{e}");
     assert!(ended.load(Ordering::SeqCst));
     let e = act("program tool", &Access::default(), Budget::new(TIME_LIMIT));
     let e = e.result.expect("no crash").expect_err("nothing to run");

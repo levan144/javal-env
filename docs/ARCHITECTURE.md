@@ -308,11 +308,13 @@ out. The file is part of the package, so its hash is signed like the templates.
   the tool's programs that `[code] programs` lists, under the rules of actions. Both are shown
   before install. The two hooks that turn settings into an answer get none, so trying out
   settings has no effect.
-- **The state folder is not trusted:** the daemon keeps its own notes about services in
-  `<data>/run` (a forged run record would make it run any program) and never writes through
-  links in a state folder.
-- **`before-start`** runs last in the preparation of a start, **`after-stop`** in the
-  supervisor's task before the service counts as stopped, so a restart waits for it.
+- **The state folder is not trusted:** the daemon keeps its own notes about plugin
+  services in `<data>/run` (a forged run record would make it run any program) and writes to a
+  state folder through a directory handle (`cap-std`) that no link leads out of.
+- **`before-start`** runs right before the process, once arguments and ports are checked, so
+  data is not migrated for a start that cannot happen. **`after-stop`** runs in the
+  supervisor's task before the service counts as stopped, so a restart waits for it, and with
+  the settings the service ran with.
   **`health`** is asked only while a start waits (at most 15 s, no polling later); what it
   still waits for becomes the start's message. **`run-action`** serves actions with
   `code = true`, with the same confirmation and access levels as other actions.
@@ -442,7 +444,7 @@ Turning a module off stops its services. Daemon shutdown stops all services, unl
 
 Manifests mark MariaDB and PostgreSQL `outlive = true`. Such a service runs in a *named*
 job without `KILL_ON_JOB_CLOSE` (Windows; on Unix its process group simply survives) and
-the daemon writes `run/<name>.json` (pid, process start time, full spec) when it
+the daemon writes `services/<name>/run.json` (`run/<name>.json` for plugins) (pid, process start time, full spec) when it
 starts it. So a daemon crash never kills a database mid-write.
 
 - **Clean exit** (`jve daemon stop`, tray Quit, `daemon.shutdown`): the global setting

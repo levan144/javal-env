@@ -1477,6 +1477,20 @@ confirm = "Really?"
     assert!(stop().await.error.is_none());
     assert_eq!(read("stops"), "1");
 
+    // Data is not touched for a start that cannot happen.
+    let taken = std::net::TcpListener::bind(("127.0.0.1", port)).expect("take the port");
+    assert!(start().await.error.is_some());
+    assert_eq!(read("starts"), "1");
+    drop(taken);
+
+    // Cleaning up goes by the settings the service ran with.
+    let _: ServiceInfo = ok(start().await);
+    let _: ModuleSettings = ok(set("changed").await);
+    let log = std::fs::read_to_string(paths.logs_dir().join("hooksvc.log")).expect("log");
+    assert!(log.contains("stop hooksvc mode=warm-up"), "{log}");
+    assert!(stop().await.error.is_none());
+    let stops = read("stops");
+
     // A refused start runs nothing.
     let _: ModuleSettings = ok(set("no").await);
     let e = start().await.error.expect("refused");
@@ -1486,7 +1500,7 @@ confirm = "Really?"
             .await
             .is_err()
     );
-    assert_eq!(read("stops"), "1");
+    assert_eq!(read("stops"), stops);
     let log = std::fs::read_to_string(paths.logs_dir().join("hooksvc.log")).expect("log");
     for line in ["start hooksvc", "health hooksvc", "stop hooksvc"] {
         assert!(log.contains(&format!("[plugin] info: {line}")), "{log}");

@@ -248,8 +248,9 @@ mod access {
     }
 
     fn answer(what: &str, service: &str, settings: &[Setting]) -> Result<(), String> {
-        log(Level::Info, &format!("{what} {service}"));
-        if text(settings, "mode") == "no" {
+        let mode = text(settings, "mode");
+        log(Level::Info, &format!("{what} {service} mode={mode}"));
+        if mode == "no" {
             return Err(format!("{what} {service}: no"));
         }
         Ok(())

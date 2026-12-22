@@ -87,6 +87,7 @@ async fn start_fake_server(state: &State, paths: &Paths, name: &str, binary: &st
             stop_event: None,
             stop_timeout: None,
             outlive: None,
+            after_stop: None,
         })
         .await
         .expect("fake nginx");
