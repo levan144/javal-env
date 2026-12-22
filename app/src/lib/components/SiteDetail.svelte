@@ -58,13 +58,17 @@
     call<SiteInfo>("sites.update", { name: site.name, ...change }, done);
 
   async function changeFolder() {
+    // `site` is whichever site is open by the time the picker closes.
+    const { name, root } = site;
     let dir: string | null = null;
     try {
       dir = await (await daemon()).pickFolder();
     } catch (e) {
       toast("error", errorText(e));
     }
-    if (dir && dir !== site.root) await update({ root: dir }, (s) => `${s.domain} serves the new folder`);
+    if (dir && dir !== root) {
+      await call<SiteInfo>("sites.update", { name, root: dir }, (s) => `${s.domain} serves the new folder`);
+    }
   }
 
   const setRoutes = (routes: PathRoute[], done: string) => call<SiteInfo>("sites.set_routes", { name: site.name, routes }, () => done);
@@ -85,10 +89,11 @@
   }
 
   function remove() {
-    void call<{ warnings?: string[] }>("sites.remove", { name: site.name }, () => {
-      // Only leave if the user is still looking at it.
-      if (location.hash === href("sites", site.name)) location.hash = href("sites");
-      return `${site.domain} removed`;
+    // Another site may be open when the answer comes.
+    const { name, domain } = site;
+    void call<{ warnings?: string[] }>("sites.remove", { name }, () => {
+      if (location.hash === href("sites", name)) location.hash = href("sites");
+      return `${domain} removed`;
     });
   }
 </script>
