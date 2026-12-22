@@ -39,18 +39,21 @@ fn shim_as(home: &Path, name: &str) -> PathBuf {
 fn run(home: &Path, shim: &Path) -> std::process::Output {
     // Both stand-ins exit with code 3, which proves the real binary ran and
     // its exit code came back through the shim.
-    //
+    output(
+        Command::new(shim)
+            .args(["/c", "exit", "3"])
+            .current_dir(home)
+            .env("JAVAL_ENV_HOME", home),
+    )
+}
+
+fn output(cmd: &mut Command) -> std::process::Output {
     // On Linux, a file just written by this process can be briefly held open
     // by a child forked from another test thread, so exec fails with "text
     // file busy". Retry a few times instead of failing the test.
     let mut tries = 0;
     loop {
-        match Command::new(shim)
-            .args(["/c", "exit", "3"])
-            .current_dir(home)
-            .env("JAVAL_ENV_HOME", home)
-            .output()
-        {
+        match cmd.output() {
             Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 20 => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(50));
@@ -105,4 +108,51 @@ fn shim_map_names_the_tool() {
     let out = run(home, &missing);
     assert_eq!(out.status.code(), Some(127), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stderr).contains("nothing-here"));
+}
+
+/// `php` on the command line gets the settings of its sites, unless the
+/// user points PHP somewhere else.
+#[cfg(unix)]
+#[test]
+fn php_gets_the_ini_of_its_version() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let home = tmp.path();
+    let php = home.join("data/versions/php/8.4.2/php");
+    fake_binary(&php);
+    fs::write(
+        &php,
+        "#!/bin/sh\necho \"$PHPRC|$PHP_INI_SCAN_DIR|$JAVAL_ENV_PHP_DIR\"\n",
+    )
+    .expect("php");
+    let shim = shim_as(home, "php");
+    let said = |phprc: Option<&Path>| {
+        let mut cmd = Command::new(&shim);
+        cmd.current_dir(home)
+            .env("JAVAL_ENV_HOME", home)
+            .env_remove("PHPRC")
+            .env_remove("PHP_INI_SCAN_DIR");
+        if let Some(dir) = phprc {
+            cmd.env("PHPRC", dir);
+        }
+        let out = output(&mut cmd);
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    assert_eq!(said(None), "||", "the daemon wrote no php.ini yet");
+
+    let services = home.join("data/services");
+    let dir = services.join("php-8.4");
+    fs::create_dir_all(&dir).expect("mkdir");
+    fs::write(dir.join("php.ini"), "").expect("ini");
+    let ours = format!(
+        "{0}|{0}/conf.d|{1}",
+        dir.display(),
+        php.parent().expect("folder").display()
+    );
+    assert_eq!(said(None), ours);
+    assert_eq!(
+        said(Some(&services.join("php-8.3"))),
+        ours,
+        "started by a script of another version"
+    );
+    assert_eq!(said(Some(Path::new("/etc/php"))), "/etc/php||");
 }

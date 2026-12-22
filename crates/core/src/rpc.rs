@@ -44,6 +44,12 @@ pub mod method {
     /// Start a web service on its first request and stop it when idle.
     pub const SERVICES_SET_ON_DEMAND: &str = "services.set_on_demand";
     pub const SERVICES_SET_VERSION: &str = "services.set_version";
+    /// Limits and extensions of every installed PHP minor version.
+    /// Result: [`super::PhpResult`].
+    pub const PHP_LIST: &str = "php.list";
+    /// Change them for one version; its running workers restart. Params:
+    /// [`super::PhpSetParams`]. Result: [`super::PhpInfo`].
+    pub const PHP_SET: &str = "php.set";
     /// Last lines of a service log. Params: [`super::LogsParams`].
     /// Result: [`super::LogsResult`].
     pub const SERVICES_LOGS: &str = "services.logs";
@@ -738,6 +744,59 @@ pub struct ServiceVersionParams {
     /// for the newest installed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+}
+
+/// Result of `php.list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhpResult {
+    /// Newest first.
+    pub versions: Vec<PhpInfo>,
+}
+
+/// Settings of one PHP minor version, for its sites and the command line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhpInfo {
+    /// Minor version, `8.4`.
+    pub php: String,
+    /// Installed version that runs, `8.4.15`.
+    pub version: String,
+    pub memory_mb: u32,
+    /// Largest uploaded file.
+    pub upload_mb: u32,
+    /// Longest time a page may take; 0 for no limit.
+    pub max_seconds: u32,
+    /// Sorted by name.
+    pub extensions: Vec<PhpExtension>,
+    /// The user's own `php.ini` lines, which win over these settings.
+    pub custom_ini: String,
+    /// What went wrong after the settings were saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhpExtension {
+    pub name: String,
+    pub on: bool,
+    /// Turning on one that is not installed downloads it first.
+    pub installed: bool,
+}
+
+/// Params of `php.set`. What is missing stays as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhpSetParams {
+    /// Minor version, `8.4`.
+    pub php: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_seconds: Option<u32>,
+    /// Extensions to turn on or off, by name.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub extensions: std::collections::BTreeMap<String, bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

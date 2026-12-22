@@ -4,6 +4,7 @@
 //! This file has its own `main` (no libtest harness) so the same binary can
 //! be copied in as a fake `php-cgi` and a fake `nginx`:
 //! - `-b 127.0.0.1:<port> ...` listens on that port until killed (php-cgi);
+//! - `-m` names what the `php.ini` cannot load (php-cgi);
 //! - `... -s reload` / `... -k graceful` / `... -t` exits at once: 1 when a
 //!   site's own rules say `refuse_me`, 0 otherwise (reloads and tests);
 //! - `--fake-server` sleeps until killed (nginx or Apache itself).
@@ -13,9 +14,9 @@ use std::time::Duration;
 
 use javal_env_core::paths::Paths;
 use javal_env_core::rpc::{
-    Request, Response, ServicesResult, SiteConfig, SiteRemoved, code, method,
+    PhpInfo, PhpResult, Request, Response, ServicesResult, SiteConfig, SiteRemoved, code, method,
 };
-use javal_env_daemon::supervisor::ServiceSpec;
+use javal_env_daemon::supervisor::{ServiceSpec, Status};
 use javal_env_daemon::{State, dispatch};
 use serde_json::{Value, json};
 
@@ -23,17 +24,18 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args
         .iter()
-        .any(|a| ["-b", "reload", "graceful", "-t", "--fake-server"].contains(&a.as_str()))
+        .any(|a| ["-b", "-m", "reload", "graceful", "-t", "--fake-server"].contains(&a.as_str()))
     {
         fake(&args);
     }
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     rt.block_on(pools_follow_sites());
+    rt.block_on(php_settings_restart_their_pool());
     rt.block_on(failed_pool_does_not_block_reload());
     rt.block_on(pools_follow_each_server());
     rt.block_on(phpmyadmin_follows_its_module());
     rt.block_on(refused_rules_change_nothing());
-    println!("pools: 5 tests passed");
+    println!("pools: 6 tests passed");
 }
 
 fn fake(args: &[String]) -> ! {
@@ -53,6 +55,18 @@ fn fake(args: &[String]) -> ! {
                     eprintln!("nginx: [emerg] unknown directive \"refuse_me\" in {rules}:1");
                     std::process::exit(1);
                 }
+            }
+        }
+        std::process::exit(0);
+    }
+    // `php-cgi -c <ini> -m`: cannot load the extension `broken`.
+    if args.iter().any(|a| a == "-m") {
+        let ini = args.iter().position(|a| a == "-c").expect("-c") + 1;
+        let text = std::fs::read_to_string(&args[ini]).expect("ini");
+        for line in text.lines().filter(|l| l.starts_with("extension =")) {
+            match line.split('"').nth(1).expect("quoted") {
+                "broken" => println!("Warning: PHP Startup: broken: Unable to initialize module"),
+                name => println!("{name}"),
             }
         }
         std::process::exit(0);
@@ -249,6 +263,51 @@ async fn pools_follow_sites() {
     assert!(!site_conf.exists());
 
     state.supervisor().stop_all(false).await;
+}
+
+async fn php_settings_restart_their_pool() {
+    let (_tmp, state, paths, www) = setup().await;
+    let dir = paths.versions_dir().join("php").join("8.3.9");
+    exe(&dir, "php-cgi");
+    let library = |name: &str| match cfg!(windows) {
+        true => format!("php_{name}.dll"),
+        false => format!("{name}.so"),
+    };
+    std::fs::create_dir_all(dir.join("ext")).expect("ext");
+    for name in ["broken", "soap"] {
+        std::fs::write(dir.join("ext").join(library(name)), "").expect("extension");
+    }
+    start_fake_nginx(&state, &paths).await;
+    let site = json!({"name": "shop", "root": www, "php": "8.3"});
+    let r = call(&state, method::SITES_ADD, site).await;
+    assert!(r.error.is_none(), "{r:?}");
+    let pid = async || match state.supervisor().status("php-8.3-w1").await {
+        Status::Running { pid, .. } => pid,
+        other => panic!("not running: {other:?}"),
+    };
+    let ini = paths.service_dir("php-8.3").join("php.ini");
+    let before = (pid().await, std::fs::read_to_string(&ini).expect("ini"));
+
+    // An extension that does not load changes nothing.
+    let change = json!({"php": "8.3", "memory_mb": 64, "extensions": {"broken": true}});
+    let e = call(&state, method::PHP_SET, change).await.error;
+    let e = e.expect("refused").message;
+    assert!(e.contains("broken: Unable to initialize"), "{e}");
+    let after = (pid().await, std::fs::read_to_string(&ini).expect("ini"));
+    assert_eq!(after, before);
+
+    let change = json!({"php": "8.3", "memory_mb": 64, "extensions": {"soap": true}});
+    let r = call(&state, method::PHP_SET, change).await;
+    let info: PhpInfo = serde_json::from_value(r.result.expect("saved")).expect("info");
+    assert_eq!((info.memory_mb, info.message), (64, None));
+    assert_ne!(pid().await, before.0, "restarted");
+    let text = std::fs::read_to_string(&ini).expect("ini");
+    assert!(text.contains("memory_limit = 64M"), "{text}");
+    assert!(text.contains("extension = \"soap\""), "{text}");
+    let r = call(&state, method::PHP_LIST, Value::Null).await;
+    let all: PhpResult = serde_json::from_value(r.result.expect("list")).expect("list");
+    assert_eq!(all.versions.len(), 1);
+    assert_eq!(all.versions[0].memory_mb, 64);
 }
 
 async fn failed_pool_does_not_block_reload() {

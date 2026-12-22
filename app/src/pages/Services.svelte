@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { ScrollText, TriangleAlert } from "@lucide/svelte";
+  import { ScrollText, SlidersHorizontal, TriangleAlert } from "@lucide/svelte";
   import LogView from "../lib/components/LogView.svelte";
+  import PhpSettings from "../lib/components/PhpSettings.svelte";
   import ServiceActions from "../lib/components/ServiceActions.svelte";
   import StateDot from "../lib/components/StateDot.svelte";
   import { memory, percent, serviceLabel } from "../lib/format";
@@ -49,6 +50,9 @@
     // Show what holds now, also after a refusal.
     select.value = app.services.find((x) => x.name === s.name)?.chosen_version ?? "";
   }
+  /** The PHP version whose settings are open. */
+  let phpOpen = $state<string | null>(null);
+
   const shown = $derived(shownServices(app));
   const hidden = $derived(app.services.length - shown.length);
 </script>
@@ -148,6 +152,16 @@
             <td class="px-3 py-2.5 text-right whitespace-nowrap tabular-nums">{l ? memory(l.memory_bytes) : "–"}</td>
             <td class="py-2.5 pr-5 pl-2">
               <div class="flex items-center justify-end gap-1">
+                {#if s.name.startsWith("php-")}
+                  <button
+                    class="btn-icon"
+                    onclick={() => (phpOpen = s.name.slice(4))}
+                    title="Limits, extensions and Xdebug"
+                    aria-label="Settings of {serviceLabel(s.name)}"
+                  >
+                    <SlidersHorizontal class="size-4" />
+                  </button>
+                {/if}
                 <button
                   class="btn-icon"
                   onclick={() => (location.hash = href("services", logOf === s.name ? undefined : s.name))}
@@ -174,3 +188,5 @@
     </div>
   {/if}
 </div>
+
+{#if phpOpen}<PhpSettings php={phpOpen} onclose={() => (phpOpen = null)} />{/if}

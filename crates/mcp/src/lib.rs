@@ -24,7 +24,9 @@ use std::time::{Duration, Instant};
 use audit::{Audit, Record, Status};
 use javal_env_core::ipc::{Endpoint, IpcError, connect};
 use javal_env_core::launch::{self, DaemonClient};
-use javal_env_core::rpc::{DbCredentials, Event, METRICS_INTERVAL_MS, TopicsParams, method, topic};
+use javal_env_core::rpc::{
+    DbCredentials, Event, METRICS_INTERVAL_MS, PhpSetParams, TopicsParams, method, topic,
+};
 use redact::Redactor;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -75,7 +77,7 @@ impl std::str::FromStr for Level {
 
 /// Level each tool needs. A tool missing here needs [`Level::Full`], so a
 /// new tool is never offered at a lower level by mistake.
-const NEEDS: [(&str, Level); 47] = [
+const NEEDS: [(&str, Level); 49] = [
     ("status", Level::Read),
     ("list_services", Level::Read),
     ("service_logs", Level::Read),
@@ -98,6 +100,8 @@ const NEEDS: [(&str, Level); 47] = [
     ("restart_service", Level::Change),
     ("set_service_on_demand", Level::Change),
     ("set_service_version", Level::Change),
+    ("php_settings", Level::Read),
+    ("set_php_settings", Level::Change),
     ("add_site", Level::Change),
     ("remove_site", Level::Change),
     ("set_site_routes", Level::Change),
@@ -228,6 +232,21 @@ pub struct ServiceVersionArg {
     /// An installed version or the start of one (`11.4`); `latest` for the
     /// newest installed.
     pub version: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PhpSettingsArg {
+    /// Minor version as `php_settings` shows it (`8.4`).
+    pub php: String,
+    /// Memory a page may use, in MB.
+    pub memory_mb: Option<u32>,
+    /// Largest uploaded file, in MB.
+    pub upload_mb: Option<u32>,
+    /// Longest time a page may take, in seconds; 0 for no limit.
+    pub max_seconds: Option<u32>,
+    /// Extensions to turn on (true) or off (false), by name.
+    #[serde(default)]
+    pub extensions: std::collections::BTreeMap<String, bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1456,6 +1475,39 @@ impl JavalEnvMcp {
             json!({ "service": a.service, "version": a.version }),
         )
         .await
+    }
+
+    #[tool(
+        description = "Limits (memory, upload, time) and extensions of every installed PHP minor version. They hold for its sites and for php on the command line.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn php_settings(&self) -> Result<CallToolResult, McpError> {
+        self.simple("php_settings", method::PHP_LIST, Value::Null)
+            .await
+    }
+
+    #[tool(
+        description = "Change limits or extensions of one PHP minor version; what is left out stays. Its running workers restart. An extension PHP does not ship (xdebug) is downloaded from the signed registry. Xdebug listens for requests with XDEBUG_TRIGGER and connects to port 9003.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn set_php_settings(
+        &self,
+        Parameters(a): Parameters<PhpSettingsArg>,
+    ) -> Result<CallToolResult, McpError> {
+        let p = PhpSetParams {
+            php: a.php,
+            memory_mb: a.memory_mb,
+            upload_mb: a.upload_mb,
+            max_seconds: a.max_seconds,
+            extensions: a.extensions,
+        };
+        self.simple("set_php_settings", method::PHP_SET, json!(p))
+            .await
     }
 
     #[tool(

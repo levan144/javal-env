@@ -190,6 +190,41 @@ export interface WebPage {
   problem?: string;
 }
 
+/** Limits and extensions of one PHP minor version. */
+export interface PhpInfo {
+  /** Minor version, `8.4`. */
+  php: string;
+  version: string;
+  memory_mb: number;
+  upload_mb: number;
+  /** 0 for no limit. */
+  max_seconds: number;
+  extensions: PhpExtension[];
+  /** The user's own `php.ini` lines, which win over these settings. */
+  custom_ini: string;
+  /** What went wrong after the settings were saved. */
+  message?: string;
+}
+
+export interface PhpExtension {
+  name: string;
+  on: boolean;
+  /** Turning on one that is not installed downloads it first. */
+  installed: boolean;
+}
+
+export interface PhpResult {
+  versions: PhpInfo[];
+}
+
+export interface PhpSetParams {
+  php: string;
+  memory_mb?: number;
+  upload_mb?: number;
+  max_seconds?: number;
+  extensions?: Record<string, boolean>;
+}
+
 export interface AvailableTool {
   tool: string;
   /** Highest first. */

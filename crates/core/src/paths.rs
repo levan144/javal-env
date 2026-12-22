@@ -123,6 +123,11 @@ impl Paths {
         self.data.join("versions")
     }
 
+    /// Generated config, pid files and temp files of a service.
+    pub fn service_dir(&self, service: &str) -> PathBuf {
+        self.data.join("services").join(service)
+    }
+
     /// Folder of shim executables that is added to `PATH` once.
     pub fn shims_dir(&self) -> PathBuf {
         self.data.join("shims")
