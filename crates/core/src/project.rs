@@ -92,7 +92,10 @@ fn lookup_in_dir(dir: &Path, tool: &str) -> Result<Option<ToolRequest>, ProjectE
         let hit = text.lines().find_map(|line| {
             let line = line.split('#').next().unwrap_or_default();
             let mut words = line.split_whitespace();
-            (words.next() == Some(tool)).then(|| words.next()).flatten()
+            let name = words.next()?;
+            // asdf and mise call it `nodejs`.
+            let ours = name == tool || (tool == "node" && name == "nodejs");
+            ours.then(|| words.next()).flatten()
         });
         if let Some(v) = hit {
             return Ok(Some(ToolRequest {
@@ -111,12 +114,15 @@ fn lookup_in_dir(dir: &Path, tool: &str) -> Result<Option<ToolRequest>, ProjectE
         let path = dir.join(name);
         if path.is_file() {
             let text = read(&path)?;
-            let first = text.lines().map(str::trim).find(|l| !l.is_empty());
-            // nvm's names for "a recent one", such as `lts/*`: no request.
-            let first = first.filter(|v| v.starts_with(|c: char| c.is_ascii_digit() || c == 'v'));
+            let first = text
+                .lines()
+                .map(|l| l.split('#').next().unwrap_or_default().trim())
+                .find(|l| !l.is_empty());
             if let Some(v) = first {
+                // nvm's names for "a recent one".
+                let recent = tool == "node" && matches!(v, "lts/*" | "node" | "stable");
                 return Ok(Some(ToolRequest {
-                    version: v.to_owned(),
+                    version: if recent { "latest" } else { v }.to_owned(),
                     source: path,
                 }));
             }
@@ -186,6 +192,18 @@ mod tests {
             .expect("resolve")
             .expect("found");
         assert_eq!(node.version, "v22.4.0");
+
+        let node_in = |dir: &str| {
+            resolve_tool(&root.join(dir), "node")
+                .expect("resolve")
+                .expect("found")
+                .version
+        };
+        assert_eq!(node_in("."), "20", "asdf's name for it");
+        write(&root.join("a/.nvmrc"), "lts/*\n");
+        assert_eq!(node_in("a"), "latest", "not the parent's version");
+        write(&root.join("b/.nvmrc"), "# as in CI\n18 # old\n");
+        assert_eq!(node_in("b"), "18");
     }
 
     #[test]

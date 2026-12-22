@@ -165,6 +165,9 @@ pub enum ArchiveFormat {
     /// One file that is used as it is, under the name its URL ends with,
     /// such as `composer.phar`.
     File,
+    /// Of a newer registry; only this entry cannot be installed.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Detached signatures over `index.json`.

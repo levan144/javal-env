@@ -103,7 +103,8 @@ async fn install_list_remove_and_guards() {
                     { "version": "8.3.14", "platforms": { &platform: { "url": "php/php-8.3.14.zip", "sha256": sha_a, "size": size_a } } },
                     { "version": "8.3.9", "platforms": { &platform: { "url": "php/php-8.3.9.zip", "sha256": sha_b, "size": size_b } } },
                     { "version": "8.2.0", "platforms": { &platform: { "url": "bad.zip", "sha256": "0".repeat(64), "size": size_bad } } },
-                    { "version": "8.1.0", "platforms": { "any": { "url": "php/tool.phar", "sha256": sha_file, "size": 5, "format": "file" } } }
+                    { "version": "8.1.0", "platforms": { "any": { "url": "php/tool.phar", "sha256": sha_file, "size": 5, "format": "file" } } },
+                    { "version": "8.0.0", "platforms": { "any": { "url": "x.tar.xz", "sha256": sha_file, "size": 5, "format": "tar.xz" } } }
                 ]},
                 "mysql": { "versions": [
                     { "version": "8.4.3", "platforms": { &platform: { "url": "php/php-8.3.9.zip", "sha256": sha_b, "size": size_b } } }
@@ -139,7 +140,7 @@ async fn install_list_remove_and_guards() {
     assert_eq!(avail.tools.len(), 1);
     assert_eq!(
         avail.tools[0].versions,
-        vec!["8.3.14", "8.3.9", "8.2.0", "8.1.0"]
+        vec!["8.3.14", "8.3.9", "8.2.0", "8.1.0", "8.0.0"]
     );
 
     // A prefix installs the highest match; the root folder is stripped.
@@ -198,6 +199,16 @@ async fn install_list_remove_and_guards() {
     )
     .await
     .expect("remove the file");
+
+    // A format of the future spoils only its own entry.
+    let err = c
+        .call(
+            method::VERSIONS_INSTALL,
+            json!({ "tool": "php", "version": "8.0" }),
+        )
+        .await
+        .expect_err("unknown format");
+    assert!(err.to_string().contains("update Javal Env"), "{err}");
 
     // A hash mismatch fails and leaves nothing behind.
     let err = c
