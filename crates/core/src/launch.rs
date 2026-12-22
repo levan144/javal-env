@@ -112,32 +112,67 @@ pub async fn connect_or_start(endpoint: &Endpoint, exe: &Path) -> Result<DaemonC
 mod tests {
     use super::*;
 
+    const ASK: &str = "please-write";
+    const DONE: &str = "written";
+
+    /// The program the test below starts: this test binary, running only
+    /// this test. In any other run the folder holds no request.
     #[test]
-    fn detached_programs_start_in_the_folder() {
-        let dir = tempfile::tempdir().expect("tmp");
-        let cwd = dir.path().join("with space; and $more");
+    fn detached_child() {
+        if Path::new(ASK).exists() {
+            std::fs::write(DONE, "").expect("write in the folder");
+        }
+    }
+
+    fn odd_folder(parent: &Path) -> PathBuf {
+        let cwd = parent.join("with space; and $more");
         std::fs::create_dir(&cwd).expect("folder");
-        #[cfg(unix)]
-        let (exe, args) = (PathBuf::from("/bin/sh"), ["-c", "echo > made.txt"]);
-        #[cfg(windows)]
-        let (exe, args) = (
-            PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
-                .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
-            ["-NoProfile", "-Command", "New-Item made.txt"],
-        );
-        let args: Vec<&OsStr> = args.iter().map(AsRef::as_ref).collect();
-        spawn_detached(&exe, &args, Some(&cwd), Console::Hidden).expect("start");
+        cwd
+    }
+
+    fn wait_for(file: &Path) {
         let deadline = Instant::now() + Duration::from_secs(60);
-        while !cwd.join("made.txt").exists() {
+        while !file.exists() {
             assert!(
                 Instant::now() < deadline,
-                "the program did not run in {cwd:?}"
+                "{} was not written",
+                file.display()
             );
             std::thread::sleep(Duration::from_millis(50));
         }
         // Windows cannot delete the folder while the program still runs there.
         #[cfg(windows)]
         std::thread::sleep(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn detached_programs_start_in_the_folder() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let cwd = odd_folder(dir.path());
+        std::fs::write(cwd.join(ASK), "").expect("request");
+        let me = std::env::current_exe().expect("test binary");
+        let args = ["--exact".as_ref(), "launch::tests::detached_child".as_ref()];
+        spawn_detached(&me, &args, Some(&cwd), Console::Hidden).expect("start");
+        wait_for(&cwd.join(DONE));
+    }
+
+    /// The terminal where Windows Terminal is missing. Started
+    /// without a console, PowerShell did not run its command on CI.
+    #[cfg(windows)]
+    #[test]
+    fn powershell_starts_in_a_new_console_in_the_folder() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let cwd = odd_folder(dir.path());
+        let exe = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let args = [
+            "-NoLogo".as_ref(),
+            "-NoProfile".as_ref(),
+            "-Command".as_ref(),
+            "New-Item written".as_ref(),
+        ];
+        spawn_detached(&exe, &args, Some(&cwd), Console::New).expect("start");
+        wait_for(&cwd.join(DONE));
     }
 }
 
