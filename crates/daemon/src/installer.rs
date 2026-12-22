@@ -631,9 +631,13 @@ pub fn extract_zip(
     }
     let strip = match root {
         Some(root) => {
-            if !names.iter().any(|(path, _)| path.starts_with(root)) {
+            // Files below it, not just an entry of that name.
+            let holds_files = names.iter().any(|(path, is_dir)| {
+                !is_dir && path.starts_with(root) && path.components().count() > 1
+            });
+            if !holds_files {
                 return Err(InstallError::Failed(format!(
-                    "{} has no folder `{root}`",
+                    "{} has no files in a folder `{root}`",
                     archive.display()
                 )));
             }
@@ -776,9 +780,11 @@ mod tests {
             b"readme"
         );
         assert!(!out.path().join("ReadMe.txt").exists() || cfg!(windows));
-        let err = extract_zip(z.path(), &out.path().join("v"), Some("Apache25"), &[])
-            .expect_err("must fail");
-        assert!(err.to_string().contains("no folder `Apache25`"), "{err}");
+        for missing in ["Apache25", "ReadMe.txt"] {
+            let err = extract_zip(z.path(), &out.path().join("v"), Some(missing), &[])
+                .expect_err("must fail");
+            assert!(err.to_string().contains("no files in a folder"), "{err}");
+        }
     }
 
     #[test]
