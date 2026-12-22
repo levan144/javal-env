@@ -1,7 +1,7 @@
 //! Which program listens on a port, so that "port 80 is in use" can say by
 //! whom. Looked up only when a port turns out to be taken.
 
-/// The program that listens on `port`, for a message: `httpd.exe (process
+/// The program that listens on `port` of 127.0.0.1, for a message: `httpd.exe (process
 /// 1234)`, or `another program` when the system does not tell.
 pub fn on(port: u16) -> String {
     let Some(pid) = pid_on(port) else {
@@ -19,10 +19,19 @@ pub fn on(port: u16) -> String {
 
 #[cfg(target_os = "linux")]
 fn pid_on(port: u16) -> Option<u32> {
-    let inode = ["/proc/net/tcp", "/proc/net/tcp6"]
-        .iter()
-        .filter_map(|p| std::fs::read_to_string(p).ok())
-        .find_map(|text| listening_inode(&text, port))?;
+    // 127.0.0.1, then all addresses, then all of both kinds.
+    let loopback = u32::from_ne_bytes([127, 0, 0, 1]);
+    let any6 = "0".repeat(32);
+    let inode = [
+        ("/proc/net/tcp", format!("{loopback:08X}")),
+        ("/proc/net/tcp", "0".repeat(8)),
+        ("/proc/net/tcp6", any6),
+    ]
+    .iter()
+    .find_map(|(file, ip)| {
+        let text = std::fs::read_to_string(file).ok()?;
+        listening_inode(&text, &format!("{ip}:{port:04X}"))
+    })?;
     let link = format!("socket:[{inode}]");
     // Programs of other users cannot be looked into; they are left out.
     std::fs::read_dir("/proc")
@@ -37,14 +46,13 @@ fn pid_on(port: u16) -> Option<u32> {
         })
 }
 
-/// The socket that listens on `port` in `/proc/net/tcp` or `tcp6`.
+/// The socket that listens on `addr` in `/proc/net/tcp` or `tcp6`.
 #[cfg(target_os = "linux")]
-fn listening_inode(text: &str, port: u16) -> Option<String> {
-    let end = format!(":{port:04X}");
+fn listening_inode(text: &str, addr: &str) -> Option<String> {
     text.lines().skip(1).find_map(|l| {
         // sl local remote st queues timer retransmits uid timeout inode
         let f: Vec<&str> = l.split_whitespace().collect();
-        (f.len() > 9 && f[1].ends_with(&end) && f[3] == "0A").then(|| f[9].to_owned())
+        (f.len() > 9 && f[1] == addr && f[3] == "0A").then(|| f[9].to_owned())
     })
 }
 
@@ -56,26 +64,54 @@ fn name_of(pid: u32) -> Option<String> {
 
 #[cfg(windows)]
 fn pid_on(port: u16) -> Option<u32> {
-    // Words per row, and which of them hold the local port and the process.
-    const V4: (usize, usize, usize) = (6, 2, 5);
-    const V6: (usize, usize, usize) = (14, 5, 13);
-    windows::table(false)
-        .and_then(|t| find_row(&t, V4, port))
-        .or_else(|| windows::table(true).and_then(|t| find_row(&t, V6, port)))
+    // 127.0.0.1, then all addresses, then all of both kinds.
+    let v4 = windows::table(false).unwrap_or_default();
+    find_row(&v4, &V4, &[u32::from_ne_bytes([127, 0, 0, 1])], port)
+        .or_else(|| find_row(&v4, &V4, &[0], port))
+        .or_else(|| find_row(&windows::table(true)?, &V6, &[0; 4], port))
 }
 
-/// Find the process of `port` in a table of listeners: a row count, then
-/// rows of 32-bit words. Ports are in network order in the first two bytes.
+/// Where a table of listeners has what: words per row, and the places of
+/// the local address, the local port and the process.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn find_row(words: &[u32], (size, at, pid): (usize, usize, usize), port: u16) -> Option<u32> {
+struct Layout {
+    row: usize,
+    ip: usize,
+    port: usize,
+    pid: usize,
+}
+
+/// `MIB_TCPROW_OWNER_PID`.
+#[cfg_attr(not(windows), allow(dead_code))]
+const V4: Layout = Layout {
+    row: 6,
+    ip: 1,
+    port: 2,
+    pid: 5,
+};
+
+/// `MIB_TCP6ROW_OWNER_PID`.
+#[cfg_attr(not(windows), allow(dead_code))]
+const V6: Layout = Layout {
+    row: 14,
+    ip: 0,
+    port: 5,
+    pid: 13,
+};
+
+/// Find the process that listens on `ip` and `port` in a table: a row count,
+/// then rows of 32-bit words. Ports are in network order in the first two
+/// bytes.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn find_row(words: &[u32], at: &Layout, ip: &[u32], port: u16) -> Option<u32> {
     let (&count, rows) = words.split_first()?;
-    rows.chunks_exact(size)
+    rows.chunks_exact(at.row)
         .take(count as usize)
         .find(|r| {
-            let p = r[at].to_ne_bytes();
-            u16::from_be_bytes([p[0], p[1]]) == port
+            let p = r[at.port].to_ne_bytes();
+            r[at.ip..].starts_with(ip) && u16::from_be_bytes([p[0], p[1]]) == port
         })
-        .map(|r| r[pid])
+        .map(|r| r[at.pid])
 }
 
 #[cfg(windows)]
@@ -141,15 +177,23 @@ mod tests {
     #[test]
     fn finds_rows() {
         let port = |p: u16| u32::from(p.swap_bytes());
-        let v4 = [2, 2, 0, port(80), 0, 0, 4, 2, 0, port(3307), 0, 0, 77, 0, 0];
-        assert_eq!(find_row(&v4, (6, 2, 5), 3307), Some(77));
-        assert_eq!(find_row(&v4, (6, 2, 5), 443), None);
-        assert_eq!(find_row(&[], (6, 2, 5), 443), None);
+        let v4 = [
+            [2, 9, port(80), 0, 0, 4],
+            [2, 0, port(80), 0, 0, 77],
+            [2, 0, port(3307), 0, 0, 5],
+        ];
+        let table: Vec<u32> = [3].into_iter().chain(v4.concat()).chain([0; 3]).collect();
+        assert_eq!(find_row(&table, &V4, &[0], 80), Some(77));
+        assert_eq!(find_row(&table, &V4, &[9], 80), Some(4));
+        assert_eq!(find_row(&table, &V4, &[0], 443), None);
+        assert_eq!(find_row(&[], &V4, &[0], 443), None);
+        let v6 = [1, 0, 0, 0, 0, 0, port(80), 0, 0, 0, 0, 0, 0, 2, 12];
+        assert_eq!(find_row(&v6, &V6, &[0; 4], 80), Some(12));
     }
 
     #[test]
     fn names_the_program_on_a_port() {
-        for addr in ["127.0.0.1:0", "[::1]:0"] {
+        for addr in ["127.0.0.1:0", "0.0.0.0:0", "[::]:0"] {
             let Ok(l) = std::net::TcpListener::bind(addr) else {
                 continue; // no IPv6 here
             };

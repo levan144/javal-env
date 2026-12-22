@@ -10,10 +10,14 @@
   const KEEP = 2000;
   let lines = $state<string[]>([]);
   let error = $state<string | null>(null);
-  /** What to look for in the whole log, and the lines that have it. */
+  /**
+   * What to look for in the whole log, and the lines that had it then. New
+   * lines do not join them: clear the search to follow the log again.
+   */
   let query = $state("");
   let found = $state<string[] | null>(null);
-  const wanted = $derived(query.trim().toLowerCase());
+  let searchError = $state<string | null>(null);
+  const wanted = $derived(query.trim());
   const shown = $derived(found ?? lines);
   let box: HTMLDivElement | undefined = $state();
   let stick = true;
@@ -33,7 +37,6 @@
           (b) => {
             lines.push(...b.lines);
             if (lines.length > KEEP) lines.splice(0, lines.length - KEEP);
-            found?.push(...b.lines.filter((l) => l.toLowerCase().includes(wanted)));
           },
           (message) => (error = message),
         ),
@@ -48,6 +51,7 @@
 
   $effect(() => {
     const [name, search] = [service, wanted];
+    searchError = null;
     if (!search) {
       found = null;
       return;
@@ -60,7 +64,7 @@
         const r = await d.call<{ lines: string[] }>("services.logs", { service: name, search, lines: KEEP });
         if (!gone) found = r.lines;
       } catch (e) {
-        if (!gone) error = errorText(e);
+        if (!gone) searchError = errorText(e);
       }
     }, 250);
     return () => {
@@ -93,8 +97,8 @@
     {onscroll}
     class="selectable min-h-0 flex-1 overflow-auto bg-panel-2 px-3 py-2 font-mono text-[13px] leading-5 whitespace-pre"
   >
-    {#if error}
-      <p class="text-err">{error}</p>
+    {#if error ?? searchError}
+      <p class="text-err">{searchError ?? error}</p>
     {:else if shown.length === 0}
       <p class="text-muted">{found ? `Nothing in the log has "${query.trim()}".` : "The log is empty."}</p>
     {:else}
