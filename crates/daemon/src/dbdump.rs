@@ -9,10 +9,12 @@
 //! simple tricks, but it is no sandbox: the superuser signs in to import, so
 //! SQL written for harm can still do what a superuser can.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read as _, Seek as _, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Mutex, PoisonError};
 
 use flate2::Compression;
 use flate2::bufread::MultiGzDecoder;
@@ -25,7 +27,6 @@ use tempfile::NamedTempFile;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::runtime::Handle;
-use tokio::sync::Mutex;
 use tracing::info;
 
 use crate::dbadmin::{self, Kind, RESERVED_DATABASES, STOP_ON_ERROR, Server};
@@ -34,9 +35,32 @@ use crate::supervisor::Supervisor;
 
 type Result<T> = std::result::Result<T, InstallError>;
 
-/// One import at a time: a new database whose import fails is dropped, so
-/// nobody else may be filling it.
-static IMPORTING: Mutex<()> = Mutex::const_new(());
+/// Databases with an import under way. A new one is dropped when its import
+/// fails, so nobody else may be filling it.
+static IMPORTING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// An entry in [`IMPORTING`], which goes when the import ends in any way.
+struct Importing(String);
+
+impl Importing {
+    fn begin(service: &str, database: &str) -> Result<Self> {
+        let name = format!("{service}/{database}").to_ascii_lowercase();
+        let mut all = IMPORTING.lock().unwrap_or_else(PoisonError::into_inner);
+        if !all.insert(name.clone()) {
+            return Err(InstallError::Invalid(format!(
+                "an import into `{database}` is still running"
+            )));
+        }
+        Ok(Self(name))
+    }
+}
+
+impl Drop for Importing {
+    fn drop(&mut self) {
+        let mut all = IMPORTING.lock().unwrap_or_else(PoisonError::into_inner);
+        all.remove(&self.0);
+    }
+}
 
 const CHUNK: usize = 64 * 1024;
 const GZIP: [u8; 2] = [0x1f, 0x8b];
@@ -334,7 +358,7 @@ pub async fn import(paths: &Paths, sup: &Supervisor, p: DbImportParams) -> Resul
             p.file
         )));
     }
-    let _one = IMPORTING.lock().await;
+    let _busy = Importing::begin(&p.service, &p.database)?;
     let (dump, content) = {
         let path = path.clone();
         blocking(move || open_dump(&path)).await??
@@ -351,6 +375,10 @@ pub async fn import(paths: &Paths, sup: &Supervisor, p: DbImportParams) -> Resul
         dbadmin::check_name("database", &p.database)?;
         dbadmin::create_empty(&server, &p.database).await?;
     }
+    let before = match server.kind {
+        Kind::MariaDb => String::new(),
+        Kind::Postgres => dbadmin::run_sql_in(&server, &p.database, NEXT_CHANGE).await?,
+    };
     if let Err(e) = run_dump(&server, &p.database, dump, content).await {
         // A dump can name other databases and commit on its own, so this
         // says only what is known.
@@ -369,7 +397,7 @@ pub async fn import(paths: &Paths, sup: &Supervisor, p: DbImportParams) -> Resul
         )));
     }
     if server.kind == Kind::Postgres {
-        dbadmin::run_sql_in(&server, &p.database, TO_OWNER)
+        dbadmin::run_sql_in(&server, &p.database, &to_owner_sql(before.trim())?)
             .await
             .map_err(|e| {
                 InstallError::Failed(format!(
@@ -386,9 +414,22 @@ pub async fn import(paths: &Paths, sup: &Supervisor, p: DbImportParams) -> Resul
     })
 }
 
-/// Gives what the superuser owns in a database to the owner of the database,
-/// whose user could not use it otherwise. Parts of extensions stay, and so do
-/// sequences that belong to a column (they follow the table).
+/// The number of the next change, as rows of the catalog carry it in `xmin`.
+const NEXT_CHANGE: &str = "SELECT txid_current() % 4294967296;\n";
+
+/// SQL that gives what an import made as the superuser to the owner of the
+/// database, whose user could not use it otherwise. What was there before the
+/// change `since` stays with the superuser, and so do parts of extensions;
+/// sequences that belong to a column follow the table.
+fn to_owner_sql(since: &str) -> Result<String> {
+    let since: u32 = since.parse().map_err(|_| {
+        InstallError::Failed(format!(
+            "PostgreSQL gave `{since}` as the number of a change"
+        ))
+    })?;
+    Ok(TO_OWNER.replace("{since}", &since.to_string()))
+}
+
 const TO_OWNER: &str = r"
 SET search_path = pg_catalog;
 DO $$
@@ -399,27 +440,35 @@ DECLARE
   mine regnamespace[] := ARRAY(SELECT oid FROM pg_namespace
     WHERE nspname !~ '^pg_' AND nspname <> 'information_schema');
   part oid[] := ARRAY(SELECT objid FROM pg_depend WHERE deptype = 'e');
+  since bigint := {since};
   todo text;
 BEGIN
   IF owner = current_user THEN RETURN; END IF;
   FOR todo IN
     SELECT format('SCHEMA %s', n.oid::regnamespace) FROM pg_namespace n
-      WHERE n.nspowner = me AND n.oid = ANY (mine) AND n.oid <> ALL (part)
+      WHERE n.nspowner = me AND n.xmin::text::bigint >= since
+        AND n.oid = ANY (mine) AND n.oid <> ALL (part)
     UNION ALL
     SELECT format('TABLE %s', c.oid::regclass) FROM pg_class c
-      WHERE c.relowner = me AND c.relnamespace = ANY (mine) AND c.oid <> ALL (part)
+      WHERE c.relowner = me AND c.xmin::text::bigint >= since
+        AND c.relnamespace = ANY (mine) AND c.oid <> ALL (part)
         AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
         AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.objid = c.oid
           AND d.classid = 'pg_class'::regclass AND d.refobjsubid > 0
           AND c.relkind = 'S' AND d.deptype IN ('a', 'i'))
     UNION ALL
     SELECT format('ROUTINE %s', p.oid::regprocedure) FROM pg_proc p
-      WHERE p.proowner = me AND p.pronamespace = ANY (mine) AND p.oid <> ALL (part)
+      WHERE p.proowner = me AND p.xmin::text::bigint >= since
+        AND p.pronamespace = ANY (mine) AND p.oid <> ALL (part)
     UNION ALL
     SELECT format('TYPE %s', t.oid::regtype) FROM pg_type t
       LEFT JOIN pg_class c ON c.oid = t.typrelid
-      WHERE t.typowner = me AND t.typnamespace = ANY (mine) AND t.oid <> ALL (part)
+      WHERE t.typowner = me AND t.xmin::text::bigint >= since
+        AND t.typnamespace = ANY (mine) AND t.oid <> ALL (part)
         AND (t.typtype IN ('d', 'e', 'r') OR c.relkind = 'c')
+    UNION ALL
+    SELECT format('LARGE OBJECT %s', l.oid) FROM pg_largeobject_metadata l
+      WHERE l.lomowner = me AND l.xmin::text::bigint >= since
   LOOP
     EXECUTE format('ALTER %s OWNER TO %I', todo, owner);
   END LOOP;
@@ -453,6 +502,7 @@ fn reader(server: &Server, database: &str, content: Content) -> Result<Command> 
             "--binary-mode",
             "--default-character-set=utf8mb4",
             "--max-allowed-packet=1G",
+            "--init-command=SET SESSION lock_wait_timeout=30",
             "--",
         ])
         .arg(database);
@@ -635,6 +685,15 @@ mod tests {
             assert!(check_file(&format!("{root}{bad}")).is_err(), "{bad}");
         }
         assert!(check_file("shop.sql").is_err(), "not a full path");
+    }
+
+    #[test]
+    fn one_import_into_a_database_at_a_time() {
+        let first = Importing::begin("mariadb", "one").expect("free");
+        assert!(Importing::begin("mariadb", "ONE").is_err(), "taken");
+        Importing::begin("postgresql", "one").expect("another server");
+        drop(first);
+        Importing::begin("mariadb", "one").expect("free again");
     }
 
     #[test]

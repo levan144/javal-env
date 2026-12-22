@@ -642,15 +642,18 @@ is never held in memory.
 - **Import** makes the database when it does not exist, and drops it again when the dump
   fails. PostgreSQL runs a dump in one transaction, so a failed one is undone, unless the
   file commits on its own. MariaDB has no such thing for tables: what ran before the error
-  stays, and the message says so. One import runs at a time; a second one waits.
+  stays, and the message says so. A second import into the same database is
+  refused while one runs. A table that another program holds in an open transaction ends a
+  MariaDB import after 30 s; PostgreSQL waits for it, because its dumps turn that limit off.
 - **PostgreSQL owners:** the dump runs as the superuser, so that extensions and tables that
-  belong to someone else are no obstacle. Afterwards everything in the database that belongs
-  to the superuser goes to the database's owner, or its user could not use the new tables.
+  belong to someone else are no obstacle. Afterwards what the import made goes to the
+  database's owner, or its user could not use the new tables; what was there before stays as
+  it is. Dumps hold no rights (`GRANT`), so tables that an import replaces lose theirs.
 - **Trust:** the clients' own commands (`\!`, `\copy`, `source`) do not work in a dump
   (`--binary-mode`; `\restrict`, which `psql` has since August 2025: an older one is
   refused). This is not a sandbox: the superuser signs in, so SQL written for harm can do
-  what a superuser can, as in phpMyAdmin. The app says so before an import, and MCP offers export
-  and import only at `full`.
+  what a superuser can, as in phpMyAdmin. The app says so before an import, and MCP offers
+  export and import only at `full`.
 - Neither holds the change lock, because a large dump takes minutes. Stopping the server
   meanwhile makes the call fail with the client's message. An import that is cut off by the
   daemon's exit leaves a new MariaDB database with what came before; importing again
