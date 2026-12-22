@@ -41,16 +41,16 @@ use javal_env_core::rpc::{
     PluginInstallLocalParams, PluginInstallParams, PluginRemoveParams, PluginSourceAddParams,
     PluginSourceRemoveParams, PluginSourcesResult, PluginsResult, ProxyStatus, RemoveParams,
     Request, Response, RpcError, RunActionParams, ServiceParams, ServicesResult, SettingsPatch,
-    SiteAddParams, SiteDetectParams, SiteInfo, SiteParams, SiteRemoved, SiteRoutesParams,
-    SiteUpdateParams, SitesResult, StatusResult, ToolFilter, TopicsParams, TopicsResult, code,
-    method,
+    SiteAddParams, SiteConfig, SiteDetectParams, SiteInfo, SiteParams, SiteRemoved,
+    SiteRoutesParams, SiteRulesParams, SiteUpdateParams, SitesResult, StatusResult, ToolFilter,
+    TopicsParams, TopicsResult, code, method,
 };
 use javal_env_core::site;
 use plugin_code::Preparation;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::path::PathBuf;
-use supervisor::{Status, Supervisor};
+use supervisor::{ServiceSpec, Status, Supervisor};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinSet;
@@ -611,6 +611,19 @@ async fn handle(req: Request, state: &State) -> Response {
                     Err(e) => Err(e),
                 }
             }
+            Err(e) => Err(e),
+        },
+        method::SITES_CONFIG => match params::<SiteParams>(req.params) {
+            Ok(p) => {
+                let paths = state.paths.clone();
+                blocking(move || sites::config(&paths, &p.name))
+                    .await
+                    .and_then(to_value)
+            }
+            Err(e) => Err(e),
+        },
+        method::SITES_SET_CONFIG => match params::<SiteRulesParams>(req.params) {
+            Ok(p) => set_site_config(state, p).await.and_then(to_value),
             Err(e) => Err(e),
         },
         method::HOSTS_STATUS => to_value(hosts::current(&state.paths, &state.helper()).await),
@@ -1445,6 +1458,102 @@ async fn web_pages_changed(state: &State) {
     }
 }
 
+/// Rewrite the site files of the web server that runs as `spec`. Returns
+/// problems that did not stop it.
+async fn rewrite_sites(state: &State, spec: &ServiceSpec) -> Result<Vec<String>, RpcError> {
+    let Some(version_dir) = spec.version_dir.clone() else {
+        return Ok(Vec::new());
+    };
+    let paths = state.paths.clone();
+    let server = spec.name.clone();
+    let server_state = services::state_dir(&paths, &server);
+    // Keep what the running server listens on: behind the proxy if it
+    // has its internal port, HTTPS only if it has its HTTPS port. A
+    // changed setting applies on the next start.
+    let (layout, https) = site::running_layout(&server, &spec.ports);
+    blocking(move || {
+        sites::render_sites(&paths, &server, &server_state, &version_dir, layout, https)
+    })
+    .await
+    .map(|r| r.warnings)
+}
+
+/// Ask the web server that runs as `spec` to use its rewritten files.
+async fn reload_server(state: &State, spec: &ServiceSpec) -> Result<(), installer::InstallError> {
+    let pid = match state.supervisor.status(&spec.name).await {
+        Status::Running { pid, .. } => Some(pid),
+        _ => None,
+    };
+    services::reload(spec, &state.paths, pid).await
+}
+
+/// Replace the user's own rules of a site. The web server reads them before
+/// they count: a running one while it reloads, a stopped one in a test run.
+/// When it refuses them, the old rules are back and nothing has changed.
+async fn set_site_config(state: &State, p: SiteRulesParams) -> Result<SiteConfig, RpcError> {
+    let _guard = state.changes.lock().await;
+    let paths = state.paths.clone();
+    let name = p.name.clone();
+    let old = blocking(move || sites::write_rules(&paths, &name, &p.rules)).await?;
+    match use_rules(state, &old.server).await {
+        Ok(warnings) => {
+            let paths = state.paths.clone();
+            let mut config = blocking(move || sites::config(&paths, &p.name)).await?;
+            config.warnings = warnings;
+            Ok(config)
+        }
+        Err(e) => {
+            let server = old.server.clone();
+            blocking(move || old.put_back()).await?;
+            // The files on disk name the old rules again; a running server
+            // never stopped using them.
+            match state.supervisor.active_spec(&server).await {
+                Some(spec) => rewrite_sites(state, &spec).await.map(drop),
+                None => {
+                    let paths = state.paths.clone();
+                    blocking(move || services::prepare(&paths, &server).map(drop)).await
+                }
+            }
+            .unwrap_or_else(|e| warn!("site files not written back: {}", e.message));
+            Err(RpcError::new(
+                e.code,
+                format!("nothing was changed: {}", e.message),
+            ))
+        }
+    }
+}
+
+/// Bring `server` in line with changed rules, or test them when it does not
+/// run. Returns problems that do not come from the rules.
+async fn use_rules(state: &State, server: &str) -> Result<Vec<String>, RpcError> {
+    if matches!(
+        state.supervisor.status(server).await,
+        Status::Running { .. }
+    ) && let Some(spec) = state.supervisor.active_spec(server).await
+    {
+        let warnings = rewrite_sites(state, &spec).await?;
+        reload_server(state, &spec).await.map_err(rpc_err)?;
+        return Ok(warnings);
+    }
+    let paths = state.paths.clone();
+    let owned = server.to_owned();
+    let ready = blocking(move || {
+        services::check_startable(&paths, &owned)?;
+        services::prepare_with_notes(&paths, &owned)
+    })
+    .await;
+    match ready {
+        Ok((spec, notes)) => {
+            services::check_config(&spec, &state.paths)
+                .await
+                .map_err(rpc_err)?;
+            Ok(notes)
+        }
+        // Not installed or turned off: nothing can read the rules yet.
+        Err(e) => Ok(vec![format!("saved, but not checked: {}", e.message)]),
+    }
+}
+
 /// After a site change: if a web server runs, rewrite its site files,
 /// line up the PHP pools and reload it. Returns what went wrong.
 async fn apply_sites(state: &State) -> Vec<String> {
@@ -1454,22 +1563,11 @@ async fn apply_sites(state: &State) -> Vec<String> {
         let Some(spec) = state.supervisor.active_spec(server).await else {
             continue;
         };
-        let Some(version_dir) = spec.version_dir.clone() else {
+        if spec.version_dir.is_none() {
             continue;
-        };
-        let paths = state.paths.clone();
-        let server_state = services::state_dir(&paths, server);
-        // Keep what the running server listens on: behind the proxy if it
-        // has its internal port, HTTPS only if it has its HTTPS port. A
-        // changed setting applies on the next start.
-        let (layout, https) = site::running_layout(server, &spec.ports);
-        let owned = (*server).to_owned();
-        match blocking(move || {
-            sites::render_sites(&paths, &owned, &server_state, &version_dir, layout, https)
-        })
-        .await
-        {
-            Ok(r) => problems.extend(r.warnings),
+        }
+        match rewrite_sites(state, &spec).await {
+            Ok(warnings) => problems.extend(warnings),
             Err(e) => {
                 problems.push(format!("{server} config not written: {}", e.message));
                 continue;
@@ -1483,11 +1581,7 @@ async fn apply_sites(state: &State) -> Vec<String> {
         problems.extend(sync_pools(state, None).await);
     }
     for spec in reload {
-        let pid = match state.supervisor.status(&spec.name).await {
-            Status::Running { pid, .. } => Some(pid),
-            _ => None,
-        };
-        if let Err(e) = services::reload(&spec, &state.paths, pid).await {
+        if let Err(e) = reload_server(state, &spec).await {
             problems.push(e.to_string());
         }
     }

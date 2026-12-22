@@ -89,6 +89,13 @@ pub mod method {
     /// Replace a site's path rules ([`super::SiteRoutesParams`]), which the
     /// front proxy serves. Returns [`super::SiteInfo`].
     pub const SITES_SET_ROUTES: &str = "sites.set_routes";
+    /// The web server config of a site ([`super::SiteParams`]): the user's
+    /// own rules and the whole file. Returns [`super::SiteConfig`].
+    pub const SITES_CONFIG: &str = "sites.config";
+    /// Replace the user's own rules ([`super::SiteRulesParams`]). The web
+    /// server checks them first; refused rules change nothing. Returns
+    /// [`super::SiteConfig`].
+    pub const SITES_SET_CONFIG: &str = "sites.set_config";
     /// Global settings. Returns [`super::Settings`].
     pub const SETTINGS_GET: &str = "settings.get";
     /// Change settings: params [`super::SettingsPatch`] (missing fields stay
@@ -1033,6 +1040,30 @@ pub struct SiteRoutesParams {
     pub name: String,
     #[serde(default)]
     pub routes: Vec<crate::site::PathRoute>,
+}
+
+/// Params of `sites.set_config`: the whole new text (blank removes it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteRulesParams {
+    pub name: String,
+    pub rules: String,
+}
+
+/// Result of `sites.config` and `sites.set_config`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteConfig {
+    pub name: String,
+    /// `nginx` or `apache`: whose language the rules are in.
+    pub server: String,
+    /// The user's own rules, empty when there are none.
+    pub rules: String,
+    /// Where the rules are kept.
+    pub path: String,
+    /// The whole file as last written for the web server, which includes the
+    /// rules by path. Empty before the server's first start.
+    pub file: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Result of `sites.remove`. The site is removed even when `warnings` says

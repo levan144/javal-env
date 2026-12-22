@@ -4,14 +4,17 @@
 //! This file has its own `main` (no libtest harness) so the same binary can
 //! be copied in as a fake `php-cgi` and a fake `nginx`:
 //! - `-b 127.0.0.1:<port> ...` listens on that port until killed (php-cgi);
-//! - `... -s reload` / `... -k graceful` exits 0 at once (reloads);
+//! - `... -s reload` / `... -k graceful` / `... -t` exits at once: 1 when a
+//!   site's own rules say `refuse_me`, 0 otherwise (reloads and tests);
 //! - `--fake-server` sleeps until killed (nginx or Apache itself).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use javal_env_core::paths::Paths;
-use javal_env_core::rpc::{Request, Response, ServicesResult, SiteRemoved, code, method};
+use javal_env_core::rpc::{
+    Request, Response, ServicesResult, SiteConfig, SiteRemoved, code, method,
+};
 use javal_env_daemon::supervisor::ServiceSpec;
 use javal_env_daemon::{State, dispatch};
 use serde_json::{Value, json};
@@ -20,7 +23,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args
         .iter()
-        .any(|a| a == "-b" || a == "reload" || a == "graceful" || a == "--fake-server")
+        .any(|a| ["-b", "reload", "graceful", "-t", "--fake-server"].contains(&a.as_str()))
     {
         fake(&args);
     }
@@ -29,11 +32,29 @@ fn main() {
     rt.block_on(failed_pool_does_not_block_reload());
     rt.block_on(pools_follow_each_server());
     rt.block_on(phpmyadmin_follows_its_module());
-    println!("pools: 4 tests passed");
+    rt.block_on(refused_rules_change_nothing());
+    println!("pools: 5 tests passed");
 }
 
 fn fake(args: &[String]) -> ! {
-    if args.iter().any(|a| a == "reload" || a == "graceful") {
+    if args
+        .iter()
+        .any(|a| a == "reload" || a == "graceful" || a == "-t")
+    {
+        // Runs in the server's state folder, like the real one.
+        for entry in std::fs::read_dir("sites").into_iter().flatten().flatten() {
+            let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+            for rules in text.lines().filter_map(|l| {
+                let path = l.trim().strip_prefix("include      \"")?;
+                path.strip_suffix("\";")
+            }) {
+                let rules = std::fs::read_to_string(rules).expect("included rules");
+                if rules.contains("refuse_me") {
+                    eprintln!("nginx: [emerg] unknown directive \"refuse_me\"");
+                    std::process::exit(1);
+                }
+            }
+        }
         std::process::exit(0);
     }
     if let Some(i) = args.iter().position(|a| a == "-b") {
@@ -354,6 +375,73 @@ async fn pools_follow_each_server() {
     let r = call(&state, method::SERVICES_STOP, json!({"service": "apache"})).await;
     assert!(r.error.is_none(), "{r:?}");
     assert!(workers(&state).await.is_empty());
+    state.supervisor().stop_all(false).await;
+}
+
+/// The user's own rules reach the site, and rules the server refuses leave
+/// everything as it was, whether it runs or not.
+async fn refused_rules_change_nothing() {
+    let (_tmp, state, paths, www) = setup().await;
+    let add = json!({"name": "shop", "root": www});
+    assert!(call(&state, method::SITES_ADD, add).await.error.is_none());
+    let file = paths.config_dir().join("sites/shop.nginx.conf");
+    let site_conf = paths.data_dir().join("services/nginx/sites/site-shop.conf");
+    let set = async |rules: &str| {
+        let p = json!({"name": "shop", "rules": rules});
+        call(&state, method::SITES_SET_CONFIG, p).await
+    };
+    let config = |r: Response| -> SiteConfig {
+        serde_json::from_value(r.result.expect("config")).expect("config")
+    };
+
+    // No Nginx yet: saved, and said to be unchecked.
+    let c = config(set("gzip on;").await);
+    assert_eq!(
+        (c.server.as_str(), c.rules.as_str()),
+        ("nginx", "gzip on;\n")
+    );
+    assert!(c.warnings[0].contains("not checked"), "{c:?}");
+    assert!(c.file.is_empty(), "{c:?}");
+
+    start_fake_nginx(&state, &paths).await;
+    for running in [true, false] {
+        if !running {
+            let stop = json!({"service": "nginx"});
+            let r = call(&state, method::SERVICES_STOP, stop).await;
+            assert!(r.error.is_none(), "{r:?}");
+        }
+        let c = config(set("gzip off;  \n\n").await);
+        assert_eq!(c.rules, "gzip off;\n");
+        assert!(c.warnings.is_empty(), "{c:?}");
+        assert!(c.file.contains("shop.nginx.conf"), "{c:?}");
+
+        let e = set("refuse_me;").await.error.expect("refused");
+        assert!(e.message.contains("nothing was changed"), "{e:?}");
+        assert!(e.message.contains("unknown directive"), "{e:?}");
+        let kept = std::fs::read_to_string(&file).expect("rules");
+        assert_eq!(kept, "gzip off;\n", "running: {running}");
+
+        // Blank text removes the rules, and refused ones do not leave a file.
+        let c = config(set(" \n").await);
+        assert!(c.rules.is_empty() && !file.exists(), "{c:?}");
+        assert!(!c.file.contains("shop.nginx.conf"), "{c:?}");
+        assert!(set("refuse_me;").await.error.is_some());
+        assert!(!file.exists());
+        let text = std::fs::read_to_string(&site_conf).expect("site file");
+        assert!(!text.contains("shop.nginx.conf"), "{text}");
+    }
+
+    // Rules go with their site; app and unknown sites have none.
+    assert!(set("gzip on;").await.error.is_none());
+    let shop = json!({"name": "shop"});
+    let r = call(&state, method::SITES_REMOVE, shop.clone()).await;
+    assert!(r.error.is_none() && !file.exists(), "{r:?}");
+    let e = call(&state, method::SITES_CONFIG, shop).await.error;
+    assert_eq!(e.expect("unknown").code, code::NOT_FOUND);
+    let app = json!({"name": "api", "proxy": 5173});
+    assert!(call(&state, method::SITES_ADD, app).await.error.is_none());
+    let e = call(&state, method::SITES_CONFIG, json!({"name": "api"})).await;
+    assert_eq!(e.error.expect("app").code, code::INVALID_PARAMS);
     state.supervisor().stop_all(false).await;
 }
 

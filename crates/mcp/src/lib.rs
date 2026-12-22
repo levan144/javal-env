@@ -75,13 +75,14 @@ impl std::str::FromStr for Level {
 
 /// Level each tool needs. A tool missing here needs [`Level::Full`], so a
 /// new tool is never offered at a lower level by mistake.
-const NEEDS: [(&str, Level); 44] = [
+const NEEDS: [(&str, Level); 46] = [
     ("status", Level::Read),
     ("list_services", Level::Read),
     ("service_logs", Level::Read),
     ("metrics", Level::Read),
     ("list_sites", Level::Read),
     ("detect_project", Level::Read),
+    ("site_config", Level::Read),
     ("list_modules", Level::Read),
     ("list_versions", Level::Read),
     ("database_info", Level::Read),
@@ -109,6 +110,8 @@ const NEEDS: [(&str, Level); 44] = [
     ("run_module_action", Level::Change),
     ("inspect_plugin_folder", Level::Change),
     ("set_database_password", Level::Full),
+    // Apache rules can start programs (piped logs).
+    ("set_site_config", Level::Full),
     ("remove_version", Level::Full),
     ("trust_https", Level::Full),
     ("untrust_https", Level::Full),
@@ -231,6 +234,15 @@ pub struct RouteArg {
     /// Starts with `/`, such as `/socket` or `/api`.
     pub path: String,
     pub port: u16,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SiteRulesArg {
+    /// Site name as `list_sites` shows it.
+    pub name: String,
+    /// The whole new text, for the inside of the site's Nginx `server` or
+    /// Apache `VirtualHost` block; `""` removes it.
+    pub rules: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1474,6 +1486,43 @@ impl JavalEnvMcp {
             "set_site_routes",
             method::SITES_SET_ROUTES,
             json!({ "name": a.name, "routes": a.routes }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "A site's web server config: the user's own rules, the file they are in, and the whole config the server uses.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn site_config(
+        &self,
+        Parameters(a): Parameters<SiteArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.simple(
+            "site_config",
+            method::SITES_CONFIG,
+            json!({ "name": a.name }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Replace the user's own Nginx or Apache rules of a site and reload the server. The server checks them first; if it refuses them, nothing changes. Read the current rules with site_config first.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn set_site_config(
+        &self,
+        Parameters(a): Parameters<SiteRulesArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.simple(
+            "set_site_config",
+            method::SITES_SET_CONFIG,
+            json!({ "name": a.name, "rules": a.rules }),
         )
         .await
     }

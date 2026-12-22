@@ -14,7 +14,7 @@ use javal_env_core::config::Config;
 use javal_env_core::framework;
 use javal_env_core::paths::Paths;
 use javal_env_core::resolve::find_executable;
-use javal_env_core::rpc::{SiteAddParams, SiteDetected, SiteInfo, SiteUpdateParams};
+use javal_env_core::rpc::{SiteAddParams, SiteConfig, SiteDetected, SiteInfo, SiteUpdateParams};
 use javal_env_core::site::{
     self, Layout, Listen, Site, SiteError, TlsFiles, apache_balancer, apache_vhost, nginx_server,
     nginx_upstream, pool_name, pool_port, slashes,
@@ -491,6 +491,97 @@ pub fn set_routes(paths: &Paths, name: &str, routes: Vec<site::PathRoute>) -> Re
     Ok(info(&site, &installed, paths, n, layout))
 }
 
+/// The user's site `name`, which a web server serves, and its rules file.
+fn site_rules(paths: &Paths, name: &str) -> Result<(Site, PathBuf)> {
+    let site = user_site(paths, &user_sites(paths)?, name)?.clone();
+    if !site.has_files() {
+        return Err(InstallError::Invalid(format!(
+            "`{name}` goes to an app of yours, so it has no web server config"
+        )));
+    }
+    let path = site::rules_file(&site::sites_dir(paths), name, site.server());
+    Ok((site, path))
+}
+
+fn read_if_there(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(InstallError::Failed(format!(
+            "reading {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+/// The web server config of one of the user's sites.
+pub fn config(paths: &Paths, name: &str) -> Result<SiteConfig> {
+    let (site, path) = site_rules(paths, name)?;
+    let text = |path: &Path| -> Result<String> {
+        let bytes = read_if_there(path)?.unwrap_or_default();
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    };
+    let whole = crate::services::state_dir(paths, site.server())
+        .join("sites")
+        .join(format!("{SITE_FILE_PREFIX}{name}.conf"));
+    Ok(SiteConfig {
+        name: site.name.clone(),
+        server: site.server().to_owned(),
+        rules: text(&path)?,
+        path: path.display().to_string(),
+        file: text(&whole)?,
+        warnings: Vec::new(),
+    })
+}
+
+/// Rules that [`write_rules`] replaced, to put back when the server refuses
+/// the new ones.
+#[derive(Debug)]
+pub struct OldRules {
+    pub server: String,
+    path: PathBuf,
+    bytes: Option<Vec<u8>>,
+}
+
+impl OldRules {
+    pub fn put_back(&self) -> Result<()> {
+        write_or_remove(&self.path, self.bytes.as_deref())
+    }
+}
+
+/// Replace the user's own rules of a site; blank text removes them.
+pub fn write_rules(paths: &Paths, name: &str, rules: &str) -> Result<OldRules> {
+    let (site, path) = site_rules(paths, name)?;
+    let old = OldRules {
+        server: site.server().to_owned(),
+        bytes: read_if_there(&path)?,
+        path,
+    };
+    let new = (!rules.trim().is_empty()).then(|| {
+        let mut s = rules.trim_end().to_owned();
+        s.push('\n');
+        s
+    });
+    write_or_remove(&old.path, new.as_deref().map(str::as_bytes))?;
+    Ok(old)
+}
+
+/// Write `bytes` to `path` atomically; none removes the file.
+fn write_or_remove(path: &Path, bytes: Option<&[u8]>) -> Result<()> {
+    let fail = |e: std::io::Error| InstallError::Failed(format!("{}: {e}", path.display()));
+    match bytes {
+        Some(b) => {
+            let tmp = path.with_extension("conf.tmp");
+            fs::write(&tmp, b).map_err(fail)?;
+            fs::rename(&tmp, path).map_err(fail)
+        }
+        None => match fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(fail(e)),
+            _ => Ok(()),
+        },
+    }
+}
+
 /// Write `site` (validated) atomically.
 fn save(dir: &Path, site: &Site) -> Result<()> {
     site.validate().map_err(site_err)?;
@@ -510,9 +601,16 @@ pub fn remove(paths: &Paths, name: &str) -> Result<()> {
     if !site::is_valid_name(name) {
         return Err(InstallError::NotFound(format!("no site named `{name}`")));
     }
-    let path = site::site_file(&site::sites_dir(paths), name);
+    let dir = site::sites_dir(paths);
+    let path = site::site_file(&dir, name);
     match fs::remove_file(&path) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            // Its rules go too, or a new site with this name would get them.
+            for server in site::SERVERS {
+                let _ = fs::remove_file(site::rules_file(&dir, name, server));
+            }
+            Ok(())
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if load_sites(paths)?
                 .iter()
@@ -632,9 +730,12 @@ pub fn render_sites(
             Layout::Direct => Listen::Direct(cert.as_ref()),
             Layout::Proxied => Listen::Proxied(cert.as_ref()),
         };
+        let rules = site::rules_file(&site::sites_dir(paths), &s.name, server);
+        let rules = rules.is_file().then(|| slashes(&rules.to_string_lossy()));
+        let rules = rules.as_deref();
         let mut text = match server {
-            "apache" => apache_vhost(s, pool, listen),
-            _ => nginx_server(s, pool, &fastcgi_params, listen),
+            "apache" => apache_vhost(s, pool, listen, rules),
+            _ => nginx_server(s, pool, &fastcgi_params, listen, rules),
         };
         if phpmyadmin::is_builtin(paths, s) {
             text = text.replacen(

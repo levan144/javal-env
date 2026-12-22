@@ -78,6 +78,19 @@ export interface SiteDetected {
   name?: string;
 }
 
+/** What `sites.config` returns: a site's web server config. */
+export interface SiteConfig {
+  name: string;
+  server: string;
+  /** The user's own rules. */
+  rules: string;
+  /** The file they are kept in. */
+  path: string;
+  /** The whole file, empty before the server's first start. */
+  file: string;
+  warnings?: string[];
+}
+
 /** A program that opens a site's folder: the file manager, a terminal, an editor. */
 export interface DesktopTool {
   id: string;

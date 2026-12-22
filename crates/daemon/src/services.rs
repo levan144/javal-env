@@ -1341,6 +1341,41 @@ pub async fn reload(spec: &ServiceSpec, paths: &Paths, pid: Option<u32>) -> Resu
     }
 }
 
+/// How Nginx tests its config. Not `check_args` in the manifest: its reload
+/// command reads the config anyway, and `-t` also binds the ports for a
+/// moment, which a running server should be spared.
+const NGINX_CHECK: &[&str] = &[
+    "-p",
+    "{state}/",
+    "-c",
+    "conf/nginx.conf",
+    "-e",
+    "logs/error.log",
+    "-t",
+];
+
+/// Test the config that [`prepare`] just wrote for a web server that is not
+/// running.
+pub async fn check_config(spec: &ServiceSpec, paths: &Paths) -> Result<()> {
+    let catalog = catalog(paths)?;
+    let (_, t) = lookup(&catalog, &spec.name)?;
+    let nginx: Vec<String>;
+    let args = if spec.name == "nginx" {
+        nginx = NGINX_CHECK.iter().map(|a| (*a).to_owned()).collect();
+        &nginx
+    } else if let Some(args) = &t.check_args {
+        args
+    } else {
+        return Ok(());
+    };
+    match run_tool(spec, paths, t.launcher, args, "config check").await {
+        // The config is fine and only a port could not be bound; the start
+        // reports that better.
+        Err(e) if e.to_string().contains("syntax is ok") => Ok(()),
+        r => r,
+    }
+}
+
 /// Run the service's binary with manifest `args` and wait (15 s at most);
 /// a non-zero exit is an error carrying its stderr.
 async fn run_tool(
