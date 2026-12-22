@@ -229,6 +229,15 @@ async fn secrets_are_masked_below_full() {
     assert!(!logs.contains(ROOT_PASSWORD), "{logs}");
     assert!(logs.contains("[redacted]"), "{logs}");
 
+    // A search finds what the agent may see, and never tells whether a
+    // guessed password is in the log.
+    for (search, found) in [("LOGIN", true), (&ROOT_PASSWORD[..4], false)] {
+        let args = json!({"service": "mariadb", "search": search});
+        let logs = text(&call(&c, "service_logs", args).await);
+        assert_eq!(logs.contains("login with"), found, "{logs}");
+        assert!(!logs.contains("ready"), "{logs}");
+    }
+
     let info = text(&call(&c, "database_info", json!({"service": "mariadb"})).await);
     assert!(!info.contains(ROOT_PASSWORD), "{info}");
     let v: Value = serde_json::from_str(&info).expect("json");

@@ -173,6 +173,8 @@ pub struct LogsArg {
     pub service: String,
     /// Last lines to return (default 100, at most 1000).
     pub lines: Option<usize>,
+    /// Only lines with this text, in any case, from the whole log.
+    pub search: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -666,6 +668,20 @@ impl JavalEnvMcp {
 
 const HIDDEN: &str = "[redacted]";
 
+/// The last `lines` lines of a masked log reply that still hold `search`.
+fn visible_matches(found: CallToolResult, search: &str, lines: usize) -> CallToolResult {
+    let search = search.to_lowercase();
+    let text = found.content.first().and_then(|c| c.as_text());
+    let Some(Ok(javal_env_core::rpc::LogsResult { lines: mut all })) =
+        text.map(|t| serde_json::from_str(&t.text))
+    else {
+        return found; // an error message
+    };
+    all.retain(|l| l.to_lowercase().contains(&search));
+    all.drain(..all.len().saturating_sub(lines));
+    reply(&json!({ "lines": all }))
+}
+
 /// Values the agent gave for an action's `secret` inputs.
 fn secret_inputs(
     info: Option<&Value>,
@@ -905,12 +921,19 @@ impl JavalEnvMcp {
         Parameters(a): Parameters<LogsArg>,
     ) -> Result<CallToolResult, McpError> {
         let lines = a.lines.unwrap_or(100).min(1000);
-        self.simple(
-            "service_logs",
-            method::SERVICES_LOGS,
-            json!({ "service": a.service, "lines": lines }),
-        )
-        .await
+        let Some(search) = a.search.filter(|s| !s.is_empty()) else {
+            let params = json!({ "service": a.service, "lines": lines });
+            return self
+                .simple("service_logs", method::SERVICES_LOGS, params)
+                .await;
+        };
+        // The daemon sees passwords in the log. A line that is found only by
+        // its masked part must not show, or the agent could guess them.
+        let params = json!({ "service": a.service, "lines": 5000, "search": search });
+        let found = self
+            .simple("service_logs", method::SERVICES_LOGS, params)
+            .await?;
+        Ok(visible_matches(found, &search, lines))
     }
 
     #[tool(

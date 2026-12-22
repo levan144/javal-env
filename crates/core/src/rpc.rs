@@ -931,6 +931,9 @@ pub struct LogsParams {
     /// Default 100, at most 5000.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lines: Option<usize>,
+    /// Only lines with this text, in any case, from the whole log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

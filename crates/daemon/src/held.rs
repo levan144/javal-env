@@ -163,7 +163,7 @@ impl HeldPorts {
                 .map_err(|e| match self.holder_of(*port) {
                     _ if !crate::supervisor::port_taken(&e) => format!("port {port}: {e}"),
                     Some(other) => format!("port {port} is kept for {other}, which sleeps"),
-                    None => format!("port {port} is in use by another program"),
+                    None => format!("port {port} is in use by {}", crate::listeners::on(*port)),
                 })?;
             listeners.push((*port, l));
         }
@@ -460,7 +460,7 @@ mod tests {
         assert_eq!(changed, vec!["db"]);
         let again = held.sync(both.clone(), vec![]).await;
         assert!(again.0.is_empty(), "nothing new to say");
-        assert!(problems[0].contains("another program"), "{problems:?}");
+        assert!(problems[0].contains("in use by "), "{problems:?}");
         assert!(held.problem("db").is_some());
         assert_eq!(held.holder_of(port), None);
         // Two sleeping services on one port: the second hears about it.

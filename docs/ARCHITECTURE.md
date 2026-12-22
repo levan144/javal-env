@@ -43,14 +43,16 @@ are split out once their boundaries are stable.
 - Methods so far: `daemon.ping`, `daemon.status`, `daemon.shutdown`,
   `versions.installed`, `versions.available`, `versions.install`, `versions.remove`,
   `modules.list`, `modules.enable`, `modules.disable`, `services.list`, `services.start`,
-  `services.stop`, `services.restart`, `services.logs`, `db.credentials`, `db.set_password`, `db.create`, `sites.list`,
+  `services.stop`, `services.restart`, `services.logs`, `db.credentials`, `db.set_password`, `db.create`,
+  `db.list`, `db.export`, `db.import`, `php.list`, `php.set`, `sites.list`,
   `sites.detect`, `sites.add`, `sites.update`, `sites.remove`, `sites.set_routes`, `sites.config`, `sites.set_config`, `proxy.status`, `tls.status`, `tls.trust`, `tls.untrust`, `hosts.status`, `hosts.sync`,
   `helper.install`, `helper.uninstall`, `events.subscribe`, `events.unsubscribe`,
   `metrics.history`, `plugins.list`, `plugins.inspect_local`, `plugins.install_local`, `plugins.remove`,
   `plugins.available`, `plugins.install`, `plugins.update`, `plugins.sources.list`,
   `plugins.sources.add`, `plugins.sources.remove`, `modules.settings`, `modules.set_settings`.
 - Error codes beyond JSON-RPC's own: `-32001` registry, `-32002` not found, `-32003`
-  install failed, `-32004` module is off, `-32005` port in use.
+  install failed, `-32004` module is off, `-32005` port in use. Messages about a taken port name the
+  program that has it (`listeners.rs`), such as `httpd.exe (process 1234)`; it is looked up only then.
 
 ### Pushed events
 
@@ -68,6 +70,8 @@ kind:
 
 - `log_lines` in `events.subscribe` first sends that many earlier lines of each new log
   topic, ending exactly where following starts (`jve logs -f` uses this).
+- `services.logs {service, lines?, search?}` answers once: the last lines, or the last ones of
+  the whole log that hold `search` in any case. A reply has at most 256 KiB of text.
 - Subscriptions belong to the connection and end with it; at most 64 topics each.
 - Polling exception: metrics (every 2 s) and followed logs (a size check every 500 ms) are
   timers, but they run only while a client follows them, so an idle daemon still sleeps.
@@ -1061,7 +1065,7 @@ TypeScript). The app is one more daemon client: it holds no state of its own.
   with their web server.
 - **Pages:** overview (what runs, memory and CPU per service for up to an hour from
   `metrics.history` plus live samples, a switch per service, sites, ports in use, and what
-  needs attention with a button that fixes it), services (on demand, restart, live log),
+  needs attention with a button that fixes it), services (on demand, restart, live log with search),
   sites (a list and the open site: PHP version, web server, folder, address and path rules
   change in place; add with folder picker; remove), modules (the
   first-party marketplace: on/off per module, install a registry version, remove an

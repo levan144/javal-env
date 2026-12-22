@@ -11,9 +11,9 @@
 //! data, and the next daemon takes them over with [`Supervisor::adopt`]
 //! instead of starting a second copy.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead as _, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -34,6 +34,8 @@ pub const MAX_CRASHES: u32 = 5;
 pub const CRASH_WINDOW: Duration = Duration::from_secs(120);
 /// How long a service gets to stop before it is killed.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Most log text in one reply; a message holds 1 MiB with its escapes.
+const MAX_LOG_REPLY: usize = 256 * 1024;
 /// Logs larger than this are rotated to `<name>.log.1` at start.
 const LOG_ROTATE_BYTES: u64 = 10 * 1024 * 1024;
 
@@ -243,8 +245,12 @@ struct Entry {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SuperviseError {
-    #[error("port {port} is already in use, so {service} cannot start")]
-    PortInUse { service: String, port: u16 },
+    #[error("port {port} is already in use by {by}, so {service} cannot start")]
+    PortInUse {
+        service: String,
+        port: u16,
+        by: String,
+    },
     #[error("{service} cannot use port {port}: {message}")]
     PortDenied {
         service: String,
@@ -644,6 +650,7 @@ pub fn check_ports(spec: &ServiceSpec) -> Result<(), SuperviseError> {
                 SuperviseError::PortInUse {
                     service: spec.name.clone(),
                     port: *port,
+                    by: crate::listeners::on(*port),
                 }
             } else {
                 SuperviseError::PortDenied {
@@ -810,7 +817,7 @@ pub fn tail(path: &Path, lines: usize) -> std::io::Result<Vec<String>> {
         Err(e) => return Err(e),
     };
     let len = f.metadata()?.len();
-    let start = len.saturating_sub(256 * 1024);
+    let start = len.saturating_sub(MAX_LOG_REPLY as u64);
     f.seek(SeekFrom::Start(start))?;
     let mut buf = Vec::new();
     f.read_to_end(&mut buf)?;
@@ -821,6 +828,37 @@ pub fn tail(path: &Path, lines: usize) -> std::io::Result<Vec<String>> {
     }
     let from = all.len().saturating_sub(lines);
     Ok(all[from..].iter().map(|s| (*s).to_owned()).collect())
+}
+
+/// The last `lines` lines of a whole log that hold `text`, whatever its case.
+pub fn search(path: &Path, text: &str, lines: usize) -> std::io::Result<Vec<String>> {
+    let file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut file = std::io::BufReader::new(file);
+    let text = text.to_lowercase();
+    let mut found = VecDeque::new();
+    let mut bytes = 0;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        // A longer line comes in parts, so that no log fills the memory.
+        let mut part = Read::take(&mut file, 64 * 1024);
+        if part.read_until(b'\n', &mut line)? == 0 {
+            return Ok(found.into());
+        }
+        let l = String::from_utf8_lossy(&line);
+        if l.to_lowercase().contains(&text) {
+            let l = l.trim_end_matches(['\r', '\n']).to_owned();
+            bytes += l.len();
+            found.push_back(l);
+            while found.len() > lines || bytes > MAX_LOG_REPLY {
+                bytes -= found.pop_front().map_or(0, |l| l.len());
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -846,6 +884,22 @@ mod tests {
         fs::write(&p, "a\nb\nc\nd\n").expect("write");
         assert_eq!(tail(&p, 2).expect("tail"), vec!["c", "d"]);
         assert_eq!(tail(&p, 10).expect("tail").len(), 4);
+    }
+
+    #[test]
+    fn search_reads_the_whole_log() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let p = dir.path().join("x.log");
+        assert!(search(&p, "x", 5).expect("missing").is_empty());
+        let filler = "nothing here\n".repeat(40_000);
+        fs::write(&p, format!("PHP Fatal: one\r\n{filler}fatal: two\nFATAL 3")).expect("write");
+        let all = ["PHP Fatal: one", "fatal: two", "FATAL 3"];
+        assert_eq!(search(&p, "Fatal", 5).expect("search"), all);
+        assert_eq!(search(&p, "fatal", 2).expect("search"), all[1..]);
+        assert!(search(&p, "warning", 5).expect("search").is_empty());
+        // Never more than fits in one message.
+        let all = search(&p, "nothing", 100_000).expect("search");
+        assert_eq!(all.len(), MAX_LOG_REPLY / "nothing here".len());
     }
 
     #[test]

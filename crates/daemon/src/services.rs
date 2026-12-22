@@ -11,14 +11,14 @@ use javal_env_core::module::{
 };
 use javal_env_core::paths::Paths;
 use javal_env_core::resolve::{find_executable, find_program};
-use javal_env_core::rpc::ServiceInfo;
+use javal_env_core::rpc::{LogsParams, ServiceInfo};
 use javal_env_core::site::{self, Layout};
 use javal_env_core::version::{Version, installed_versions};
 
 use crate::installer::InstallError;
 use crate::service_version;
 use crate::sites::{self, POOL_PREFIX, Pool, pool_of_worker};
-use crate::supervisor::{ServiceSpec, Status, SuperviseError, Supervisor, tail};
+use crate::supervisor::{ServiceSpec, Status, SuperviseError, Supervisor, search, tail};
 
 type Result<T> = std::result::Result<T, InstallError>;
 
@@ -791,8 +791,8 @@ fn render_config(
             let mut https = ports.contains(&HTTPS_PORT);
             if https && !port_free(HTTPS_PORT) {
                 notes.push(format!(
-                    "port {HTTPS_PORT} is in use by another program, so sites are served over \
-                     HTTP only"
+                    "port {HTTPS_PORT} is in use by {}, so sites are served over HTTP only",
+                    crate::listeners::on(HTTPS_PORT)
                 ));
                 https = false;
             }
@@ -851,8 +851,8 @@ fn render_config(
             let mut https = ports.contains(&https_port);
             if https && layout == Layout::Direct && !port_free(https_port) {
                 notes.push(format!(
-                    "port {https_port} is in use by another program, so Apache sites are served \
-                     over HTTP only"
+                    "port {https_port} is in use by {}, so Apache sites are served over HTTP only",
+                    crate::listeners::on(https_port)
                 ));
                 https = false;
             }
@@ -1412,12 +1412,16 @@ pub fn map_supervise(e: SuperviseError) -> InstallError {
     }
 }
 
-/// Last lines of a service's log.
-pub fn logs(paths: &Paths, name: &str, lines: usize) -> Result<Vec<String>> {
-    check_log_name(paths, name)?;
-    let path = log_path(paths, name);
-    tail(&path, lines.min(5000))
-        .map_err(|e| InstallError::Failed(format!("reading {}: {e}", path.display())))
+/// Last lines of a service's log, or the last ones that hold `search`.
+pub fn logs(paths: &Paths, p: &LogsParams) -> Result<Vec<String>> {
+    check_log_name(paths, &p.service)?;
+    let path = log_path(paths, &p.service);
+    let lines = p.lines.unwrap_or(100).min(5000);
+    let found = match p.search.as_deref() {
+        None | Some("") => tail(&path, lines),
+        Some(text) => search(&path, text, lines),
+    };
+    found.map_err(|e| InstallError::Failed(format!("reading {}: {e}", path.display())))
 }
 
 /// Whether `name` is a service (or PHP pool) that has a log.

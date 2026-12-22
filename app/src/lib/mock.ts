@@ -54,7 +54,7 @@ export function mockTransport(): Transport {
     service("php-8.3", "running", "8.3.14", [20830, 20831, 20832, 20833]),
     {
       ...service("postgresql", "failed", "17.2", [5432]),
-      message: "kept stopping (exit code 1), gave up after 5 tries",
+      message: "port 5432 is already in use by postgres.exe (process 4312), so postgresql cannot start",
     },
   ];
   const php: PhpInfo = {
@@ -463,7 +463,9 @@ export function mockTransport(): Transport {
     },
     "services.stop": (p) => setStatus(p.service, "stopped"),
     "services.restart": (p) => setStatus(p.service, "running"),
-    "services.logs": (p) => ({ lines: fakeLog(p.service, p.lines ?? 100) }),
+    "services.logs": (p) => ({
+      lines: fakeLog(p.service, p.lines ?? 100).filter((l) => l.toLowerCase().includes(p.search?.toLowerCase() ?? "")),
+    }),
     "sites.list": () => ({ sites: structuredClone(sites) }),
     "sites.detect": (p: { folder: string }) => {
       const folder = p.folder.replace(/[\\/]public[\\/]?$/, "");
@@ -737,6 +739,7 @@ function logLine(svc: string, at: number): string {
   const t = new Date(at).toISOString().replace("T", " ").slice(0, 19);
   if (svc === "mariadb") return `${t} 0 [Note] InnoDB: Buffer pool(s) load completed`;
   if (svc.startsWith("php-")) return `${t} [notice] fcgi: request served`;
+  if (at % 60_000 < 5000) return `${t} [error] upstream timed out while reading response header, host: "shop.test"`;
   return `127.0.0.1 - - [${t}] "GET / HTTP/1.1" 200 615`;
 }
 

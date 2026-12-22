@@ -14,6 +14,7 @@ pub mod events;
 pub mod held;
 pub mod hosts;
 pub mod installer;
+mod listeners;
 pub mod metrics;
 pub mod modules;
 pub mod ondemand;
@@ -558,7 +559,7 @@ async fn handle(req: Request, state: &State) -> Response {
         method::SERVICES_LOGS => match params::<LogsParams>(req.params) {
             Ok(p) => {
                 let paths = state.paths.clone();
-                blocking(move || services::logs(&paths, &p.service, p.lines.unwrap_or(100)))
+                blocking(move || services::logs(&paths, &p))
                     .await
                     .and_then(|lines| to_value(LogsResult { lines }))
             }
@@ -1808,8 +1809,9 @@ async fn sync_proxy(state: &State) -> Vec<String> {
     );
     match start_proxy(state).await {
         Ok(l) if l.https.is_none() => problems.push(format!(
-            "port {} is in use by another program, so sites are served over HTTP only",
-            site::PROXY_HTTPS_PORT
+            "port {} is in use by {}, so sites are served over HTTP only",
+            site::PROXY_HTTPS_PORT,
+            listeners::on(site::PROXY_HTTPS_PORT)
         )),
         Ok(_) => {}
         Err(e) => problems.push(e.message),
@@ -1981,8 +1983,9 @@ async fn proxy_status(state: &State) -> Result<ProxyStatus, RpcError> {
     if let Some(l) = &listening {
         if l.https.is_none() {
             warnings.push(format!(
-                "port {} is in use by another program, so sites are served over HTTP only",
-                site::PROXY_HTTPS_PORT
+                "port {} is in use by {}, so sites are served over HTTP only",
+                site::PROXY_HTTPS_PORT,
+                listeners::on(site::PROXY_HTTPS_PORT)
             ));
         } else if !state.proxy.has_tls() {
             warnings.push("HTTPS certificates did not load; see the daemon log".to_owned());
