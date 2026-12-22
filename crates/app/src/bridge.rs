@@ -57,9 +57,9 @@ impl From<IpcError> for UiError {
 /// the daemon), and `helper.*` methods other than install and uninstall are
 /// for the hosts helper's pipe, not the daemon.
 pub fn check_method(m: &str) -> Result<(), UiError> {
-    const AREAS: [&str; 10] = [
+    const AREAS: [&str; 11] = [
         "versions", "modules", "services", "db", "sites", "tls", "hosts", "metrics", "settings",
-        "plugins",
+        "plugins", "proxy",
     ];
     let allowed = match m.split_once('.') {
         Some(("daemon", action)) => matches!(action, "status" | "ping"),
@@ -308,6 +308,7 @@ mod tests {
             "daemon.ping",
             "settings.get",
             "settings.set",
+            "proxy.status",
             "plugins.install",
             "plugins.sources.add",
         ] {
@@ -336,6 +337,7 @@ mod tests {
             "daemon.status",
             "metrics.history",
             "db.credentials",
+            "proxy.status",
             "plugins.sources.list",
             "plugins.available",
         ] {

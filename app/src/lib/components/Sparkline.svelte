@@ -1,31 +1,21 @@
 <script lang="ts">
   import { sparkline } from "../format";
 
+  /** The shape of recent use. The value itself stands beside it. */
   let {
     values,
-    max,
-    color = "var(--chart-cpu)",
+    color,
     width = 120,
-    height = 28,
-    label,
-  }: {
-    values: number[];
-    max?: number;
-    color?: string;
-    width?: number;
-    height?: number;
-    label: string;
-  } = $props();
+    height = 26,
+  }: { values: number[]; color: string; width?: number; height?: number } = $props();
 
-  const points = $derived(sparkline(values, width, height, max));
-  const area = $derived(points ? `0,${height} ${points} ${width},${height}` : "");
+  const points = $derived(sparkline(values, width, height));
 </script>
 
-<svg {width} {height} viewBox="0 0 {width} {height}" role="img" aria-label={label} class="overflow-visible">
-  {#if points}
-    <polygon points={area} fill={color} opacity="0.12" />
-    <polyline {points} fill="none" stroke={color} stroke-width="1.5" stroke-linejoin="round" />
+<svg {width} {height} viewBox="0 0 {width} {height}" aria-hidden="true" class="overflow-visible">
+  {#if values.length > 1}
+    <polyline {points} fill="none" stroke={color} stroke-width="1.75" stroke-linejoin="round" />
   {:else}
-    <line x1="0" y1={height - 0.5} x2={width} y2={height - 0.5} stroke="var(--border)" />
+    <line x1="0" y1={height} x2={width} y2={height} stroke="var(--border-2)" stroke-width="1.5" />
   {/if}
 </svg>

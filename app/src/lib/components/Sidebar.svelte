@@ -1,57 +1,69 @@
 <script lang="ts">
-  import { Blocks, Database, Globe, LayoutDashboard, Puzzle, Server, Settings } from "@lucide/svelte";
+  import { Blocks, Database, Globe, House, Puzzle, SlidersHorizontal } from "@lucide/svelte";
+  import { hasDatabase } from "../commands";
+  import { memory, serviceLabel } from "../format";
+  import { latest } from "../model";
+  import { href, type Route } from "../route";
+  import { ownSites, shownServices, stateText, tone } from "../services";
   import { app } from "../state.svelte";
+  import Logo from "./Logo.svelte";
+  import StateDot from "./StateDot.svelte";
 
-  let { page }: { page: string } = $props();
-  /** Databases shows only while a database module is on. */
-  const hasDb = $derived(
-    app.services.some((s) => (s.name === "mariadb" || s.name === "postgresql") && s.module_enabled),
-  );
+  let { route }: { route: Route } = $props();
   const items = $derived([
-    { id: "dashboard", label: "Dashboard", icon: LayoutDashboard },
-    { id: "services", label: "Services", icon: Server },
-    { id: "sites", label: "Sites", icon: Globe },
-    ...(hasDb ? [{ id: "databases", label: "Databases", icon: Database }] : []),
+    { id: "overview", label: "Overview", icon: House },
+    { id: "sites", label: "Sites", icon: Globe, count: ownSites(app).length },
+    ...(hasDatabase(app) ? [{ id: "databases", label: "Databases", icon: Database } as const] : []),
     { id: "modules", label: "Modules", icon: Blocks },
     { id: "plugins", label: "Plugins", icon: Puzzle },
-  ]);
+  ] as const);
+  const services = $derived(shownServices(app));
+
+  const item = "flex h-9 items-center gap-3 rounded-lg px-2.5 text-[15px] font-medium transition-colors ";
+  const look = (on: boolean) => item + (on ? "bg-accent-soft text-fg" : "text-soft hover:bg-panel hover:text-fg");
 </script>
 
-<nav class="flex w-52 shrink-0 flex-col border-r border-line bg-panel" aria-label="Main">
-  <div class="flex items-center gap-2 px-4 py-4">
-    <div class="flex size-7 items-center justify-center rounded-md bg-accent text-[13px] font-bold text-white">J</div>
-    <div class="leading-tight">
-      <div class="text-[13px] font-semibold">Javal Env</div>
-      <div class="text-[11px] text-muted">Local dev environment</div>
-    </div>
-  </div>
-  <ul class="flex flex-col gap-0.5 px-2">
-    {#each items as item (item.id)}
+<nav class="flex w-52 shrink-0 flex-col overflow-y-auto border-r border-line bg-side px-3 pt-4 pb-3 lg:w-60" aria-label="Main">
+  <div class="flex items-center gap-2.5 px-2.5 pb-5 font-semibold tracking-tight"><Logo /> Javal Env</div>
+  <ul class="flex flex-col gap-0.5">
+    {#each items as i (i.id)}
       <li>
-        <a
-          href="#/{item.id}"
-          class="flex items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[13px] transition-colors
-            {page === item.id ? 'bg-accent-soft font-medium text-accent' : 'text-muted hover:bg-panel-2 hover:text-fg'}"
-          aria-current={page === item.id ? "page" : undefined}
-        >
-          <item.icon class="size-4" />
-          {item.label}
+        <a href={href(i.id)} class={look(route.page === i.id)} aria-current={route.page === i.id ? "page" : undefined}>
+          <i.icon class="size-[18px]" strokeWidth={1.75} />
+          {i.label}
+          {#if "count" in i && i.count}<span class="ml-auto text-[13px] font-normal text-muted tabular-nums">{i.count}</span>{/if}
         </a>
       </li>
     {/each}
   </ul>
-  <div class="mt-auto px-2 pb-2">
-    <a
-      href="#/settings"
-      class="flex items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[13px] transition-colors
-        {page === 'settings' ? 'bg-accent-soft font-medium text-accent' : 'text-muted hover:bg-panel-2 hover:text-fg'}"
-      aria-current={page === "settings" ? "page" : undefined}
-    >
-      <Settings class="size-4" /> Settings
+
+  <a
+    href={href("services")}
+    class="mt-5 mb-1 rounded-lg px-2.5 py-1 text-[13px] {route.page === 'services' && !route.detail
+      ? 'bg-accent-soft text-fg'
+      : 'text-muted hover:text-fg'}"
+    aria-current={route.page === "services" && !route.detail ? "page" : undefined}>Services</a
+  >
+  <ul class="flex flex-col gap-0.5">
+    {#each services as s (s.name)}
+      {@const on = route.page === "services" && route.detail === s.name}
+      {@const use = s.status === "running" ? latest(app, s.name) : undefined}
+      <li>
+        <a href={href("services", s.name)} class={look(on)} aria-current={on ? "page" : undefined} title={stateText(app, s)}>
+          <span class="grid w-[18px] shrink-0 place-items-center"><StateDot tone={tone(app, s)} /></span>
+          <span class="truncate">{serviceLabel(s.name)}</span>
+          <span class="sr-only">{stateText(app, s)}</span>
+          {#if use}<span class="ml-auto shrink-0 text-[13px] font-normal text-muted tabular-nums">{memory(use.memory_bytes)}</span>{/if}
+        </a>
+      </li>
+    {:else}
+      <li class="px-2.5 py-1 text-[13px] text-muted">{app.connected ? "None yet" : ""}</li>
+    {/each}
+  </ul>
+
+  <div class="mt-auto pt-4">
+    <a href={href("settings")} class={look(route.page === "settings")} aria-current={route.page === "settings" ? "page" : undefined}>
+      <SlidersHorizontal class="size-[18px]" strokeWidth={1.75} /> Settings
     </a>
-  </div>
-  <div class="flex items-center gap-2 border-t border-line px-4 py-3 text-xs text-muted">
-    <span class="size-2 rounded-full {app.connected ? 'bg-ok' : 'bg-err'}"></span>
-    {app.connected ? "Service connected" : "Not connected"}
   </div>
 </nav>

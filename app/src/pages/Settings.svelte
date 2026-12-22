@@ -1,9 +1,10 @@
 <script lang="ts">
   import { Database, Globe, Info, Lock, Network, Palette, ShieldCheck, TriangleAlert } from "@lucide/svelte";
   import Secret from "../lib/components/Secret.svelte";
+  import Switch from "../lib/components/Switch.svelte";
   import { daemon } from "../lib/daemon";
   import { duration } from "../lib/format";
-  import { errorText, toast } from "../lib/state.svelte";
+  import { errorText, refreshServices, refreshSites, toast } from "../lib/state.svelte";
   import { savedTheme, setTheme, type Theme } from "../lib/theme";
   import type { HostsStatus, ProxyStatus, Settings, StatusResult, TlsStatus } from "../lib/types";
 
@@ -50,6 +51,8 @@
     } finally {
       busy = null;
       proxy = await get<ProxyStatus>("proxy", "proxy.status");
+      // Sites and sleeping services depend on the proxy; no event says so.
+      await Promise.all([refreshServices(), refreshSites()]).catch(() => {});
     }
   }
 
@@ -102,21 +105,21 @@
   }
 </script>
 
-<div class="flex max-w-3xl flex-col gap-4 p-6">
+<div class="page flex flex-col gap-4">
   <header>
-    <h1 class="text-lg font-semibold">Settings</h1>
-    <p class="text-[13px] text-muted">HTTPS, site names, what happens on exit and how the app looks.</p>
+    <h1 class="title">Settings</h1>
+    <p class="mt-1.5 text-soft">HTTPS, site names, what happens on exit and how the app looks.</p>
   </header>
 
   <section class="card px-4 py-3" aria-labelledby="s-https">
-    <h2 id="s-https" class="flex items-center gap-2 text-[13px] font-semibold"><Lock class="size-4 text-muted" /> HTTPS</h2>
-    <p class="mt-1 text-xs text-muted">
+    <h2 id="s-https" class="flex items-center gap-2 text-base font-medium"><Lock class="size-4 text-muted" /> HTTPS</h2>
+    <p class="mt-1 text-[13px] text-muted">
       A local certificate authority signs your sites. It can only sign .test and .localhost names, so
       trusting it is safe.
     </p>
-    {#if errors.tls}<p class="selectable mt-2 text-xs text-err">{errors.tls}</p>{/if}
+    {#if errors.tls}<p class="selectable mt-2 text-[13px] text-err">{errors.tls}</p>{/if}
     {#if tls}
-      <div class="mt-3 grid grid-cols-[8rem_1fr] items-center gap-x-4 gap-y-1.5 text-[13px]">
+      <div class="mt-3 grid grid-cols-[8rem_1fr] items-center gap-x-4 gap-y-1.5 text-sm">
         <span class="text-muted">Trusted</span>
         <span>
           {#if tls.trusted === true}<span class="text-ok">Yes</span>
@@ -132,7 +135,7 @@
         {/if}
       </div>
       {#each tls.warnings ?? [] as w (w)}
-        <p class="mt-2 flex items-center gap-1 text-xs text-warn"><TriangleAlert class="size-3.5" /> {w}</p>
+        <p class="mt-2 flex items-center gap-1 text-[13px] text-warn"><TriangleAlert class="size-3.5" /> {w}</p>
       {/each}
       <div class="mt-3 flex gap-2">
         {#if tls.trusted !== true}
@@ -146,20 +149,20 @@
   </section>
 
   <section class="card px-4 py-3" aria-labelledby="s-hosts">
-    <h2 id="s-hosts" class="flex items-center gap-2 text-[13px] font-semibold"><Globe class="size-4 text-muted" /> Site names</h2>
-    <p class="mt-1 text-xs text-muted">
+    <h2 id="s-hosts" class="flex items-center gap-2 text-base font-medium"><Globe class="size-4 text-muted" /> Site names</h2>
+    <p class="mt-1 text-[13px] text-muted">
       A small helper service points your site names at this computer. It only ever writes .test and
       .localhost names, and Windows asks once for permission to install it.
     </p>
-    {#if errors.hosts}<p class="selectable mt-2 text-xs text-err">{errors.hosts}</p>{/if}
+    {#if errors.hosts}<p class="selectable mt-2 text-[13px] text-err">{errors.hosts}</p>{/if}
     {#if hosts}
       {#if !hosts.supported}
-        <p class="mt-2 text-xs text-muted">
+        <p class="mt-2 text-[13px] text-muted">
           Not available on this system yet. Add these lines to your hosts file:
         </p>
-        <pre class="selectable mt-1 rounded bg-panel-2 px-2 py-1 text-xs">{hosts.wanted.map((n) => `127.0.0.1 ${n}`).join("\n") || "(no sites yet)"}</pre>
+        <pre class="selectable mt-1 rounded bg-panel-2 px-2 py-1 text-[13px]">{hosts.wanted.map((n) => `127.0.0.1 ${n}`).join("\n") || "(no sites yet)"}</pre>
       {:else}
-        <div class="mt-3 grid grid-cols-[8rem_1fr] gap-x-4 gap-y-1.5 text-[13px]">
+        <div class="mt-3 grid grid-cols-[8rem_1fr] gap-x-4 gap-y-1.5 text-sm">
           <span class="text-muted">Helper</span>
           <span class={hosts.helper ? "text-ok" : "text-warn"}>{hosts.helper ? "Running" : "Not installed"}</span>
           <span class="text-muted">Names</span>
@@ -178,45 +181,33 @@
         </div>
       {/if}
       {#each hosts.warnings ?? [] as w (w)}
-        <p class="mt-2 flex items-center gap-1 text-xs text-warn"><TriangleAlert class="size-3.5" /> {w}</p>
+        <p class="mt-2 flex items-center gap-1 text-[13px] text-warn"><TriangleAlert class="size-3.5" /> {w}</p>
       {/each}
     {/if}
   </section>
 
   <section class="card px-4 py-3" aria-labelledby="s-proxy">
-    <h2 id="s-proxy" class="flex items-center gap-2 text-[13px] font-semibold"><Network class="size-4 text-muted" /> Front proxy</h2>
+    <h2 id="s-proxy" class="flex items-center gap-2 text-base font-medium"><Network class="size-4 text-muted" /> Front proxy</h2>
     {#if settings}
-      <label class="mt-3 flex cursor-pointer items-center justify-between gap-4 text-[13px]">
+      <div class="mt-3 flex items-center justify-between gap-4 text-sm">
         <span>
           Serve every site on ports 80 and 443
-          <span class="block text-xs text-muted">
+          <span class="block text-[13px] text-muted">
             A small proxy takes ports 80 and 443 and passes each site to Nginx or Apache, so Apache sites need no
             :8080. Turning it off gives Nginx 80/443 and Apache 8080/8443. Running web servers restart.
           </span>
         </span>
-        <input
-          type="checkbox"
-          role="switch"
-          class="peer sr-only"
+        <Switch
           checked={settings.front_proxy}
           disabled={busy !== null}
-          onchange={(e) => {
-            const on = e.currentTarget.checked;
-            e.currentTarget.checked = settings!.front_proxy;
-            void setFrontProxy(on);
-          }}
+          label="Serve every site on ports 80 and 443"
+          onchange={(on) => void setFrontProxy(on)}
         />
-        <span
-          class="relative h-5 w-9 shrink-0 rounded-full bg-line transition-colors peer-checked:bg-accent
-            peer-focus-visible:ring-2 peer-focus-visible:ring-accent peer-disabled:opacity-50
-            after:absolute after:top-0.5 after:left-0.5 after:size-4 after:rounded-full after:bg-white
-            after:shadow after:transition-transform peer-checked:after:translate-x-4"
-        ></span>
-      </label>
+      </div>
     {/if}
-    {#if errors.proxy}<p class="selectable mt-2 text-xs text-err">{errors.proxy}</p>{/if}
+    {#if errors.proxy}<p class="selectable mt-2 text-[13px] text-err">{errors.proxy}</p>{/if}
     {#if proxy?.enabled}
-      <p class="mt-2 text-xs text-muted">
+      <p class="mt-2 text-[13px] text-muted">
         {#if proxy.running}
           Running on port {proxy.http_port}{#if proxy.https_port}&nbsp;and {proxy.https_port}{/if}, for
           {proxy.routes.length} name{proxy.routes.length === 1 ? "" : "s"}.
@@ -225,48 +216,35 @@
         {/if}
       </p>
       {#each proxy.warnings ?? [] as w (w)}
-        <p class="mt-1 flex items-center gap-1 text-xs text-warn"><TriangleAlert class="size-3.5" /> {w}</p>
+        <p class="mt-1 flex items-center gap-1 text-[13px] text-warn"><TriangleAlert class="size-3.5" /> {w}</p>
       {/each}
     {/if}
   </section>
 
   <section class="card px-4 py-3" aria-labelledby="s-services">
-    <h2 id="s-services" class="flex items-center gap-2 text-[13px] font-semibold"><Database class="size-4 text-muted" /> On exit</h2>
-    {#if errors.settings}<p class="selectable mt-2 text-xs text-err">{errors.settings}</p>{/if}
+    <h2 id="s-services" class="flex items-center gap-2 text-base font-medium"><Database class="size-4 text-muted" /> On exit</h2>
+    {#if errors.settings}<p class="selectable mt-2 text-[13px] text-err">{errors.settings}</p>{/if}
     {#if settings}
-      <label class="mt-3 flex cursor-pointer items-center justify-between gap-4 text-[13px]">
+      <div class="mt-3 flex items-center justify-between gap-4 text-sm">
         <span>
           Keep databases running after exit
-          <span class="block text-xs text-muted">
+          <span class="block text-[13px] text-muted">
             When off, quitting Javal Env stops every service. When on, MariaDB and PostgreSQL keep running
             and are taken over the next time Javal Env starts.
           </span>
         </span>
-        <input
-          type="checkbox"
-          role="switch"
-          class="peer sr-only"
+        <Switch
           checked={settings.keep_databases_running}
           disabled={busy !== null}
-          onchange={(e) => {
-            const on = e.currentTarget.checked;
-            // Show the saved state until the daemon has answered.
-            e.currentTarget.checked = settings!.keep_databases_running;
-            void setKeepDatabases(on);
-          }}
+          label="Keep databases running after exit"
+          onchange={(on) => void setKeepDatabases(on)}
         />
-        <span
-          class="relative h-5 w-9 shrink-0 rounded-full bg-line transition-colors peer-checked:bg-accent
-            peer-focus-visible:ring-2 peer-focus-visible:ring-accent peer-disabled:opacity-50
-            after:absolute after:top-0.5 after:left-0.5 after:size-4 after:rounded-full after:bg-white
-            after:shadow after:transition-transform peer-checked:after:translate-x-4"
-        ></span>
-      </label>
+      </div>
     {/if}
   </section>
 
   <section class="card px-4 py-3" aria-labelledby="s-look">
-    <h2 id="s-look" class="flex items-center gap-2 text-[13px] font-semibold"><Palette class="size-4 text-muted" /> Appearance</h2>
+    <h2 id="s-look" class="flex items-center gap-2 text-base font-medium"><Palette class="size-4 text-muted" /> Appearance</h2>
     <div class="mt-3 flex gap-2" role="radiogroup" aria-label="Theme">
       {#each [["system", "System"], ["light", "Light"], ["dark", "Dark"]] as [id, label] (id)}
         <label class="btn cursor-pointer has-checked:border-accent has-checked:text-accent">
@@ -285,15 +263,15 @@
         </label>
       {/each}
     </div>
-    <p class="mt-2 text-xs text-muted">On Windows and macOS closing the window keeps Javal Env in the tray; quit from the tray
+    <p class="mt-2 text-[13px] text-muted">On Windows and macOS closing the window keeps Javal Env in the tray; quit from the tray
       menu. On Linux closing the window quits. Quitting stops services as set under "On exit".</p>
   </section>
 
   <section class="card px-4 py-3" aria-labelledby="s-about">
-    <h2 id="s-about" class="flex items-center gap-2 text-[13px] font-semibold"><Info class="size-4 text-muted" /> Background service</h2>
-    {#if errors.status}<p class="selectable mt-2 text-xs text-err">{errors.status}</p>{/if}
+    <h2 id="s-about" class="flex items-center gap-2 text-base font-medium"><Info class="size-4 text-muted" /> Background service</h2>
+    {#if errors.status}<p class="selectable mt-2 text-[13px] text-err">{errors.status}</p>{/if}
     {#if status}
-      <div class="mt-3 grid grid-cols-[8rem_1fr] items-center gap-x-4 gap-y-1.5 text-[13px]">
+      <div class="mt-3 grid grid-cols-[8rem_1fr] items-center gap-x-4 gap-y-1.5 text-sm">
         <span class="text-muted">Version</span><span>{status.version}</span>
         <span class="text-muted">Running for</span><span>{duration(status.uptime_secs)} (process {status.pid})</span>
         <span class="text-muted">Data folder</span><Secret value={status.data_dir} label="Data folder" hidden={false} />

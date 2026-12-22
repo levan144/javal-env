@@ -1,5 +1,6 @@
 <script lang="ts">
   import { Download, LoaderCircle, Trash2, TriangleAlert } from "@lucide/svelte";
+  import Switch from "../lib/components/Switch.svelte";
   import { daemon } from "../lib/daemon";
   import { errorText, refreshServices, refreshSites, toast } from "../lib/state.svelte";
   import type { AvailableResult, InstallResult, ModuleInfo } from "../lib/types";
@@ -128,20 +129,20 @@
   }
 </script>
 
-<div class="flex flex-col gap-5 p-6">
+<div class="page flex flex-col gap-5">
   <header>
-    <h1 class="text-lg font-semibold">Modules</h1>
-    <p class="text-[13px] text-muted">
+    <h1 class="title">Modules</h1>
+    <p class="mt-1.5 text-soft">
       Turn on what you use and install the versions you need. Modules that are off take no memory and
       leave the sidebar alone.
     </p>
   </header>
 
   {#if loadError}
-    <p class="selectable text-[13px] text-err" role="alert">{loadError}</p>
+    <p class="selectable text-sm text-err" role="alert">{loadError}</p>
   {/if}
   {#if registryError}
-    <div class="flex items-start gap-2 rounded-md border border-line bg-panel px-3 py-2 text-[13px] text-warn">
+    <div class="flex items-start gap-2 rounded-lg border border-line bg-panel px-3 py-2 text-sm text-warn">
       <TriangleAlert class="mt-0.5 size-4 shrink-0" />
       <span class="selectable">The version registry is not reachable, so only installed versions are shown. {registryError}</span>
     </div>
@@ -149,28 +150,28 @@
 
   {#each groups as group (group.id)}
     <section class="flex flex-col gap-2">
-      <h2 class="text-[13px] font-semibold">{group.label}</h2>
+      <h2 class="text-base font-medium">{group.label}</h2>
       <ul class="card divide-y divide-line">
         {#each group.items as m (m.id)}
           {@const choices = offered(m)}
           <li class="flex flex-col gap-3 px-4 py-3 md:flex-row md:items-center">
             <div class="min-w-0 flex-1">
-              <div class="flex items-center gap-2 text-[13px]">
+              <div class="flex items-center gap-2 text-sm">
                 <span class="font-semibold">{m.name}</span>
                 {#if busy[m.tool]}
-                  <span class="flex items-center gap-1 text-xs text-muted">
+                  <span class="flex items-center gap-1 text-[13px] text-muted">
                     <LoaderCircle class="size-3.5 animate-spin" /> {busy[m.tool]}…
                   </span>
                 {/if}
               </div>
-              <p class="mt-0.5 text-xs text-muted">{m.description}</p>
+              <p class="mt-0.5 text-[13px] text-muted">{m.description}</p>
               {#if m.enabled}
                 {#each m.web ?? [] as w (w.domain)}
-                  <p class="mt-1 text-xs">
+                  <p class="mt-1 text-[13px]">
                     {#if w.problem}
                       <span class="text-warn">Web page on 127.0.0.1:{w.port}; no name: {w.problem}</span>
                     {:else}
-                      <a href={w.url} target="_blank" rel="noreferrer" class="text-accent hover:underline">{w.label ?? w.domain}</a>
+                      <a href={w.url} target="_blank" rel="noreferrer" class="link">{w.label ?? w.domain}</a>
                       <span class="text-muted">while {w.service} runs</span>
                     {/if}
                   </p>
@@ -179,7 +180,7 @@
               {#if m.installed.length > 0}
                 <div class="mt-2 flex flex-wrap gap-1.5">
                   {#each m.installed as v (v)}
-                    <span class="flex items-center gap-1 rounded bg-panel-2 py-0.5 pr-0.5 pl-2 text-xs">
+                    <span class="flex items-center gap-1 rounded bg-panel-2 py-0.5 pr-0.5 pl-2 text-[13px]">
                       {v}
                       <button
                         class="rounded p-0.5 text-muted hover:text-err disabled:opacity-40"
@@ -194,13 +195,13 @@
                   {/each}
                 </div>
               {:else}
-                <p class="mt-1 text-xs text-muted">No version installed.</p>
+                <p class="mt-1 text-[13px] text-muted">No version installed.</p>
               {/if}
             </div>
 
             <div class="flex shrink-0 items-center gap-2">
               {#if available === null}
-                <span class="text-xs text-muted">Loading versions…</span>
+                <span class="text-[13px] text-muted">Loading versions…</span>
               {:else if choices.length > 0}
                 <select
                   class="field w-28"
@@ -214,28 +215,7 @@
                   <Download class="size-4" /> Install
                 </button>
               {/if}
-              <label class="flex cursor-pointer items-center gap-2 text-xs text-muted">
-                <input
-                  type="checkbox"
-                  role="switch"
-                  class="peer sr-only"
-                  checked={m.enabled}
-                  disabled={!!busy[m.tool]}
-                  onchange={(e) => {
-                    // Show the real state until the daemon has answered.
-                    e.currentTarget.checked = m.enabled;
-                    toggle(m);
-                  }}
-                  aria-label="{m.name} on"
-                />
-                <span
-                  class="relative h-5 w-9 rounded-full bg-line transition-colors peer-checked:bg-accent
-                    peer-focus-visible:ring-2 peer-focus-visible:ring-accent peer-disabled:opacity-50
-                    after:absolute after:top-0.5 after:left-0.5 after:size-4 after:rounded-full after:bg-white
-                    after:shadow after:transition-transform peer-checked:after:translate-x-4"
-                ></span>
-                <span class="w-6">{m.enabled ? "On" : "Off"}</span>
-              </label>
+              <Switch checked={m.enabled} disabled={!!busy[m.tool]} label="{m.name} on" onchange={() => toggle(m)} />
             </div>
           </li>
         {/each}

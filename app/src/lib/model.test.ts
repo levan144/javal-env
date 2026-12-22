@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { bytes, duration, percent, serviceLabel, sparkline } from "./format";
-import { applyEvent, emptyModel, pushSamples, summary, upsertService } from "./model";
+import { duration, memory, percent, serviceLabel, sparkline } from "./format";
+import { applyEvent, emptyModel, pushSamples, recentMemory, summary, upsertService } from "./model";
 import type { MetricSample, ServiceInfo } from "./types";
 
 function svc(name: string, status: ServiceInfo["status"] = "stopped", enabled = true): ServiceInfo {
@@ -39,7 +39,24 @@ describe("model", () => {
     expect(applyEvent(m, { topic: "lagged", of: "client" })).toBe("services");
   });
 
-  it("sums running, enabled services for the dashboard", () => {
+  it("averages recent memory into few points", () => {
+    const m = emptyModel();
+    expect(recentMemory(m, "nginx")).toEqual([]);
+    pushSamples(m.metrics, [1, 2, 3, 4, 5].map((v) => sample("nginx", v, 1, v)));
+    expect(recentMemory(m, "nginx")).toEqual([1, 2, 3, 4, 5]);
+    expect(recentMemory(m, "nginx", 4, 2)).toEqual([2.5, 4.5]);
+  });
+
+  it("forgets a refused start once the service runs", () => {
+    const m = emptyModel();
+    m.startErrors = { nginx: "port 80 is in use" };
+    applyEvent(m, { topic: "service", service: svc("nginx", "stopped") });
+    expect(m.startErrors.nginx).toBeDefined();
+    applyEvent(m, { topic: "service", service: svc("nginx", "running") });
+    expect(m.startErrors.nginx).toBeUndefined();
+  });
+
+  it("sums running, enabled services for the overview", () => {
     const m = emptyModel();
     m.services = [svc("nginx", "running"), svc("mariadb", "failed"), svc("apache", "running", false)];
     pushSamples(m.metrics, [sample("nginx", 1, 3, 10), sample("apache", 1, 50, 999)]);
@@ -49,9 +66,11 @@ describe("model", () => {
 
 describe("format", () => {
   it("formats sizes, shares and durations", () => {
-    expect(bytes(512)).toBe("512 B");
-    expect(bytes(1536)).toBe("1.5 KiB");
-    expect(bytes(3 * 1024 ** 3)).toBe("3.0 GiB");
+    expect(memory(0)).toBe("0 MB");
+    expect(memory(4096)).toBe("<1 MB");
+    expect(memory(185.4 * 2 ** 20)).toBe("185 MB");
+    expect(memory(1010 * 2 ** 20)).toBe("1.0 GB");
+    expect(memory(3 * 2 ** 30)).toBe("3.0 GB");
     expect(percent(12.345)).toBe("12.3%");
     expect(duration(42)).toBe("42s");
     expect(duration(3600 + 5 * 60)).toBe("1h 5m");
@@ -61,13 +80,13 @@ describe("format", () => {
   it("names services", () => {
     expect(serviceLabel("php-8.3")).toBe("PHP 8.3");
     expect(serviceLabel("mariadb")).toBe("MariaDB");
-    expect(serviceLabel("custom")).toBe("custom");
+    expect(serviceLabel("mailpit")).toBe("Mailpit");
   });
 
   it("draws sparklines inside the box", () => {
     expect(sparkline([], 100, 20)).toBe("");
     expect(sparkline([0, 10], 100, 20)).toBe("0,20 100,0");
-    expect(sparkline([5], 100, 20, 10)).toBe("100,10");
-    expect(sparkline([20], 100, 20, 10)).toBe("100,0");
+    expect(sparkline([10, 20], 100, 20)).toBe("0,18.2 100,0");
+    expect(sparkline([0], 100, 20)).toBe("100,20");
   });
 });

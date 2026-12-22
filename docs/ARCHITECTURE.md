@@ -947,13 +947,29 @@ TypeScript). The app is one more daemon client: it holds no state of its own.
   the pipe; it can only call the allowlisted methods.
 - **Without Tauri** (`pnpm dev` in a browser), `app/src/lib/mock.ts` stands in for the
   daemon so pages can be designed and screenshotted without services.
-- **Pages:** dashboard (running count, CPU, RAM, sites, per-service sparklines from
-  `metrics.history` plus live samples), services (start/stop/restart, live log panel),
-  sites (add with folder picker, PHP version and server; remove), modules (the
+- **Shell:** a sidebar with the pages and every service of an enabled module (state and
+  memory, live), and a top bar with search (Ctrl+K), stop or start all, and new site. The
+  address says what is open (`#/services/nginx`, `#/sites/new`), so any button or command
+  can lead anywhere. "Start all" and "Stop all" are plain `services.start` / `services.stop`
+  calls in order: databases start before the web servers and stop after them; PHP pools go
+  with their web server.
+- **Pages:** overview (what runs, memory and CPU per service for up to an hour from
+  `metrics.history` plus live samples, a switch per service, sites, ports in use, and what
+  needs attention with a button that fixes it), services (on demand, restart, live log),
+  sites (add with folder picker, PHP version and server; path rules; remove), modules (the
   first-party marketplace: on/off per module, install a registry version, remove an
-  installed one), databases (shown only while MariaDB or PostgreSQL is on: connection
-  details, change a password, create a database with its own user), settings (HTTPS
-  trust, hosts helper, theme, daemon info). All of it uses existing RPC methods.
+  installed one), plugins (browse, install, settings, sources), databases (shown only while
+  MariaDB or PostgreSQL is on: connection details, change a password, create a database with
+  its own user), settings (HTTPS trust, hosts helper, front proxy, exit, theme, daemon info).
+  All of it uses existing RPC methods.
+- **Page code:** what the pages say and do is decided in plain functions under
+  `app/src/lib` (`services.ts` looks and wording, `usage.ts` chart, `problems.ts`,
+  `commands.ts` search, `route.ts`), with unit tests; components only draw the result.
+- **Look:** tokens in `app/src/app.css` as `light-dark(light, dark)` pairs. Colour carries
+  meaning: green runs, blue sleeps, amber needs attention. Each built-in service has one
+  colour everywhere, checked for colour blindness in the order the chart stacks them;
+  plugin services share a neutral grey. Geist and Geist Mono (OFL 1.1) are bundled, so
+  the page loads nothing from the network.
 - **Tray:** open the window, start or stop each service of an enabled module, quit.
   The menu is rebuilt from the same `services` events the window gets (and from
   `services.list` after a reconnect or `lagged`), so it costs nothing while nothing
@@ -968,8 +984,9 @@ TypeScript). The app is one more daemon client: it holds no state of its own.
 - **Idle cost:** CPU and memory samples come over their own connection only while the
   window is shown; hiding it in the tray ends the subscription, so the daemon stops
   sampling.
-- **Theme:** system, light or dark, kept in the page's local storage (a window
-  preference, not daemon state) and applied as `data-theme` on `<html>`.
+- **Theme:** dark (default), light or system, kept in the page's local storage (a window
+  preference, not daemon state) and applied as `data-theme` on `<html>`, which picks the
+  `color-scheme`.
 
 ## MCP server
 

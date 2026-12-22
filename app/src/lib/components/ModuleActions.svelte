@@ -63,11 +63,11 @@
 </script>
 
 {#if loadError}
-  <p class="selectable text-xs text-err" role="alert">{loadError}</p>
+  <p class="selectable text-[13px] text-err" role="alert">{loadError}</p>
 {:else if actions === null}
-  <p class="text-xs text-muted">Loading actions…</p>
+  <p class="text-[13px] text-muted">Loading actions…</p>
 {:else if actions.length === 0}
-  <p class="text-xs text-muted">{name} has no actions.</p>
+  <p class="text-[13px] text-muted">{name} has no actions.</p>
 {:else}
   <ul class="flex flex-col gap-3">
     {#each actions as a (a.id)}
@@ -84,9 +84,9 @@
         >
           <div class="mr-auto min-w-48">
             <p class="text-sm font-medium">{a.label}</p>
-            {#if a.description}<p class="text-xs text-muted">{a.description}</p>{/if}
-            {#if a.requires_running}<p class="text-xs text-muted">Needs {a.service ?? "its service"} running.</p>{/if}
-            {#if a.requires_stopped}<p class="text-xs text-muted">Needs {a.service ?? "its service"} stopped.</p>{/if}
+            {#if a.description}<p class="text-[13px] text-muted">{a.description}</p>{/if}
+            {#if a.requires_running}<p class="text-[13px] text-muted">Needs {a.service ?? "its service"} running.</p>{/if}
+            {#if a.requires_stopped}<p class="text-[13px] text-muted">Needs {a.service ?? "its service"} stopped.</p>{/if}
           </div>
           {#each fields as { i, r } (i.key)}
             {@const id = `action-${module}-${a.id}-${i.key}`}
@@ -117,23 +117,23 @@
           </button>
         </form>
         {#each fields as { i, r } (i.key)}
-          {#if "error" in r}<p class="text-xs text-err">{i.label || i.key}: {r.error}</p>{/if}
+          {#if "error" in r}<p class="text-[13px] text-err">{i.label || i.key}: {r.error}</p>{/if}
         {/each}
         {#if asking === a.id}
-          <div class="flex flex-wrap items-center justify-end gap-2 rounded-md bg-panel px-3 py-2" role="alertdialog" aria-label="Confirm {a.label}">
-            <span class="mr-auto text-xs">{a.confirm}</span>
+          <div class="flex flex-wrap items-center justify-end gap-2 rounded-lg bg-panel px-3 py-2" role="alertdialog" aria-label="Confirm {a.label}">
+            <span class="mr-auto text-[13px]">{a.confirm}</span>
             <button class="btn" onclick={() => (asking = null)}>Cancel</button>
             <button class="btn text-err" disabled={running !== null} onclick={() => run(a, true)}>Run {a.label}</button>
           </div>
         {/if}
         {#if result}
           <div class="flex flex-col gap-1">
-            <p class="text-xs {result.ok ? 'text-muted' : 'text-err'}">
+            <p class="text-[13px] {result.ok ? 'text-muted' : 'text-err'}">
               {result.ok ? "Finished" : `Failed${result.exit_code === null ? "" : ` with exit code ${result.exit_code}`}`}
               in {(result.millis / 1000).toFixed(1)} s{result.truncated ? "; output cut to the last 64 KiB" : ""}
             </p>
             {#if result.output}
-              <pre class="selectable max-h-60 overflow-auto rounded-md bg-panel px-3 py-2 font-mono text-xs">{result.output}</pre>
+              <pre class="selectable max-h-60 overflow-auto rounded-lg bg-panel px-3 py-2 font-mono text-[13px]">{result.output}</pre>
             {/if}
           </div>
         {/if}

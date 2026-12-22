@@ -215,18 +215,18 @@
 </script>
 
 {#snippet permissions(p: PluginPermissions)}
-  <ul class="flex flex-col gap-1 text-xs">
+  <ul class="flex flex-col gap-1 text-[13px]">
     {#each permissionLines(p) as line (line)}
       <li class="flex items-start gap-1.5"><span class="mt-1.5 size-1 shrink-0 rounded-full bg-muted"></span>{line}</li>
     {/each}
   </ul>
 {/snippet}
 
-<div class="flex flex-col gap-5 p-6">
+<div class="page flex flex-col gap-5">
   <header class="flex flex-wrap items-start gap-3">
     <div class="min-w-0 flex-1">
-      <h1 class="text-lg font-semibold">Plugins</h1>
-      <p class="text-[13px] text-muted">
+      <h1 class="title">Plugins</h1>
+      <p class="mt-1.5 text-soft">
         Add services that do not ship with Javal Env. Plugins only run programs on 127.0.0.1 and are checked
         against their signed listing before they install.
       </p>
@@ -237,17 +237,17 @@
   </header>
 
   {#if loadError}
-    <p class="selectable text-[13px] text-err" role="alert">{loadError}</p>
+    <p class="selectable text-sm text-err" role="alert">{loadError}</p>
   {/if}
 
   {#if local}
     <section class="card flex flex-col gap-3 border-warn px-4 py-3" aria-label="Review local plugin">
-      <div class="flex items-center gap-2 text-[13px]">
+      <div class="flex items-center gap-2 text-sm">
         <ShieldAlert class="size-4 text-warn" />
         <span class="font-semibold">{local.info.name} {local.info.version ?? ""}</span>
-        <span class="text-xs text-muted">unsigned, from {local.path}</span>
+        <span class="text-[13px] text-muted">unsigned, from {local.path}</span>
       </div>
-      <p class="text-xs text-muted">{local.info.description}</p>
+      <p class="text-[13px] text-muted">{local.info.description}</p>
       {@render permissions(local.info.permissions)}
       <div class="flex justify-end gap-2">
         <button class="btn" onclick={() => (local = null)}>Cancel</button>
@@ -261,21 +261,21 @@
       <button
         role="tab"
         aria-selected={tab === id}
-        class="-mb-px border-b-2 px-3 py-1.5 text-[13px] {tab === id
+        class="-mb-px border-b-2 px-3 py-1.5 text-sm {tab === id
           ? 'border-accent font-medium text-accent'
           : 'border-transparent text-muted hover:text-fg'}"
         onclick={() => (tab = id)}
       >
         {label}
         {#if id === "installed" && updates.length > 0}
-          <span class="ml-1 rounded-full bg-accent px-1.5 text-[11px] text-white">{updates.length}</span>
+          <span class="ml-1 rounded-full bg-accent px-1.5 text-xs text-on-accent">{updates.length}</span>
         {/if}
       </button>
     {/each}
   </div>
 
   {#if problems.length > 0 && tab !== "installed"}
-    <div class="flex items-start gap-2 rounded-md border border-line bg-panel px-3 py-2 text-[13px] text-warn">
+    <div class="flex items-start gap-2 rounded-lg border border-line bg-panel px-3 py-2 text-sm text-warn">
       <TriangleAlert class="mt-0.5 size-4 shrink-0" />
       <ul class="selectable flex flex-col gap-0.5">
         {#each problems as p, i (i)}<li>{p}</li>{/each}
@@ -295,9 +295,9 @@
     </div>
 
     {#if available === null}
-      <p class="text-[13px] text-muted">Loading plugins…</p>
+      <p class="text-sm text-muted">Loading plugins…</p>
     {:else if shown.length === 0}
-      <p class="text-[13px] text-muted">
+      <p class="text-sm text-muted">
         {available.length === 0 ? "No plugin source offers anything yet." : "No plugins match."}
       </p>
     {:else}
@@ -307,22 +307,22 @@
           <li class="flex flex-col gap-3 px-4 py-3">
             <div class="flex flex-col gap-3 md:flex-row md:items-center">
               <div class="min-w-0 flex-1">
-                <div class="flex flex-wrap items-center gap-2 text-[13px]">
+                <div class="flex flex-wrap items-center gap-2 text-sm">
                   <span class="font-semibold">{p.name}</span>
-                  <span class="text-xs text-muted">{p.version}</span>
+                  <span class="text-[13px] text-muted">{p.version}</span>
                   {#if p.official}
-                    <span class="flex items-center gap-1 text-xs text-accent"><BadgeCheck class="size-3.5" /> Official</span>
+                    <span class="flex items-center gap-1 text-[13px] text-accent"><BadgeCheck class="size-3.5" /> Official</span>
                   {:else}
-                    <span class="text-xs text-muted">from {p.source}</span>
+                    <span class="text-[13px] text-muted">from {p.source}</span>
                   {/if}
                   {#if busy[p.id]}
-                    <span class="flex items-center gap-1 text-xs text-muted">
+                    <span class="flex items-center gap-1 text-[13px] text-muted">
                       <LoaderCircle class="size-3.5 animate-spin" /> {busy[p.id]}…
                     </span>
                   {/if}
                 </div>
-                <p class="mt-0.5 text-xs text-muted">{p.description}</p>
-                <p class="mt-0.5 text-[11px] text-muted">
+                <p class="mt-0.5 text-[13px] text-muted">{p.description}</p>
+                <p class="mt-0.5 text-xs text-muted">
                   {p.id}{p.author ? ` · ${p.author}` : ""}{p.license ? ` · ${p.license}` : ""}
                   {#if p.homepage}
                     · <a href={p.homepage} target="_blank" rel="noreferrer" class="inline-flex items-center gap-0.5 hover:text-fg">
@@ -342,7 +342,7 @@
                     <RefreshCw class="size-4" /> Update to {p.version}
                   </button>
                 {:else if p.installed_version}
-                  <span class="text-xs text-muted">Installed {p.installed_version}</span>
+                  <span class="text-[13px] text-muted">Installed {p.installed_version}</span>
                 {:else}
                   <button
                     class="btn"
@@ -356,8 +356,8 @@
               </div>
             </div>
             {#if review === key}
-              <div class="flex flex-col gap-2 rounded-md bg-panel-2 px-3 py-2">
-                <p class="text-xs font-medium">{p.name} will:</p>
+              <div class="flex flex-col gap-2 rounded-lg bg-panel-2 px-3 py-2">
+                <p class="text-[13px] font-medium">{p.name} will:</p>
                 {@render permissions(p.permissions)}
                 <div class="flex justify-end gap-2">
                   <button class="btn" onclick={() => (review = null)}>Cancel</button>
@@ -373,9 +373,9 @@
     {/if}
   {:else if tab === "installed"}
     {#if installed === null}
-      <p class="text-[13px] text-muted">Loading…</p>
+      <p class="text-sm text-muted">Loading…</p>
     {:else if installed.length === 0}
-      <p class="text-[13px] text-muted">No plugins installed. Browse to add one.</p>
+      <p class="text-sm text-muted">No plugins installed. Browse to add one.</p>
     {:else}
       <ul class="card divide-y divide-line">
         {#each installed as p (p.id)}
@@ -383,23 +383,23 @@
           <li class="flex flex-col gap-3 px-4 py-3">
             <div class="flex flex-col gap-3 md:flex-row md:items-center">
               <div class="min-w-0 flex-1">
-                <div class="flex flex-wrap items-center gap-2 text-[13px]">
+                <div class="flex flex-wrap items-center gap-2 text-sm">
                   <span class="font-semibold">{p.name}</span>
-                  <span class="text-xs text-muted">{p.version ?? ""}</span>
-                  <span class="text-xs text-muted">{sourceLabel(p.source)}</span>
+                  <span class="text-[13px] text-muted">{p.version ?? ""}</span>
+                  <span class="text-[13px] text-muted">{sourceLabel(p.source)}</span>
                   {#if !p.error}
-                    <span class="text-xs {p.enabled ? 'text-ok' : 'text-muted'}">{p.enabled ? "On" : "Off"}</span>
+                    <span class="text-[13px] {p.enabled ? 'text-ok' : 'text-muted'}">{p.enabled ? "On" : "Off"}</span>
                   {/if}
                   {#if busy[p.id]}
-                    <span class="flex items-center gap-1 text-xs text-muted">
+                    <span class="flex items-center gap-1 text-[13px] text-muted">
                       <LoaderCircle class="size-3.5 animate-spin" /> {busy[p.id]}…
                     </span>
                   {/if}
                 </div>
                 {#if p.error}
-                  <p class="selectable mt-0.5 text-xs text-err">Does not load: {p.error}</p>
+                  <p class="selectable mt-0.5 text-[13px] text-err">Does not load: {p.error}</p>
                 {:else}
-                  <p class="mt-0.5 text-xs text-muted">{p.description}</p>
+                  <p class="mt-0.5 text-[13px] text-muted">{p.description}</p>
                 {/if}
               </div>
               <div class="flex shrink-0 items-center gap-2">
@@ -440,40 +440,40 @@
               </div>
             </div>
             {#if removing === p.id}
-              <div class="flex flex-wrap items-center justify-end gap-2 rounded-md bg-panel-2 px-3 py-2">
-                <span class="mr-auto text-xs">Remove {p.name}? Its services stop.</span>
+              <div class="flex flex-wrap items-center justify-end gap-2 rounded-lg bg-panel-2 px-3 py-2">
+                <span class="mr-auto text-[13px]">Remove {p.name}? Its services stop.</span>
                 <button class="btn" onclick={() => (removing = null)}>Cancel</button>
                 <button class="btn btn-primary" onclick={() => remove(p, false)}>Remove, keep data</button>
                 <button class="btn text-err" onclick={() => remove(p, true)}>Remove and delete data</button>
               </div>
             {/if}
             {#if settingsOf === p.id}
-              <div class="rounded-md bg-panel-2 px-3 py-3">
+              <div class="rounded-lg bg-panel-2 px-3 py-3">
                 <PluginSettings module={p.id} name={p.name} />
               </div>
             {/if}
             {#if actionsOf === p.id}
-              <div class="rounded-md bg-panel-2 px-3 py-3">
+              <div class="rounded-lg bg-panel-2 px-3 py-3">
                 <ModuleActions module={p.id} name={p.name} />
               </div>
             {/if}
           </li>
         {/each}
       </ul>
-      <p class="text-xs text-muted">Turn plugins on or off and install their program versions on the Modules page.</p>
+      <p class="text-[13px] text-muted">Turn plugins on or off and install their program versions on the Modules page.</p>
     {/if}
   {:else}
     <ul class="card divide-y divide-line">
       {#each sources as s, i (i)}
         <li class="flex items-center gap-3 px-4 py-3">
           <div class="min-w-0 flex-1">
-            <div class="flex items-center gap-2 text-[13px]">
+            <div class="flex items-center gap-2 text-sm">
               <span class="font-semibold">{s.official ? "Official registry" : s.name}</span>
               {#if s.official}<BadgeCheck class="size-3.5 text-accent" />{/if}
             </div>
-            <p class="selectable truncate text-xs text-muted">{s.url}</p>
+            <p class="selectable truncate text-[13px] text-muted">{s.url}</p>
             {#if !s.official}
-              <p class="selectable truncate font-mono text-[11px] text-muted" title={s.key}>key {s.key}</p>
+              <p class="selectable truncate font-mono text-xs text-muted" title={s.key}>key {s.key}</p>
             {/if}
           </div>
           {#if !s.official}
@@ -486,7 +486,7 @@
     </ul>
 
     <form class="card grid grid-cols-1 gap-3 px-4 py-3 md:grid-cols-2" onsubmit={addSource}>
-      <div class="flex items-start gap-2 text-xs text-warn md:col-span-2">
+      <div class="flex items-start gap-2 text-[13px] text-warn md:col-span-2">
         <ShieldAlert class="mt-0.5 size-4 shrink-0" />
         <span>
           Plugins from a source run programs with your rights. Add only sources you trust; each one is checked

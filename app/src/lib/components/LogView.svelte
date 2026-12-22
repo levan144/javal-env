@@ -51,13 +51,13 @@
 
 <section class="card flex min-h-0 flex-col">
   <header class="flex items-center justify-between border-b border-line px-3 py-2">
-    <h3 class="text-[13px] font-semibold">{serviceLabel(service)} log</h3>
+    <h3 class="text-sm font-semibold">{serviceLabel(service)} log</h3>
     <button class="btn-icon" onclick={onclose} aria-label="Close log"><X class="size-4" /></button>
   </header>
   <div
     bind:this={box}
     {onscroll}
-    class="selectable min-h-0 flex-1 overflow-auto bg-panel-2 px-3 py-2 font-mono text-xs leading-5 whitespace-pre"
+    class="selectable min-h-0 flex-1 overflow-auto bg-panel-2 px-3 py-2 font-mono text-[13px] leading-5 whitespace-pre"
   >
     {#if error}
       <p class="text-err">{error}</p>

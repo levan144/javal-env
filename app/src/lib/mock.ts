@@ -43,11 +43,15 @@ function service(
 
 export function mockTransport(): Transport {
   const services: ServiceInfo[] = [
-    service("apache", "stopped", "2.4.62", [8080, 8443]),
+    { ...service("apache", "sleeping", "2.4.62", [80, 443]), on_demand: { idle_minutes: 15, active: true } },
+    service("mailpit", "running", "1.21.8", [1025, 8025]),
     service("mariadb", "running", "11.4.4", [3307]),
-    service("nginx", "running", "1.27.3", [80, 443]),
+    service("nginx", "running", "1.27.3", [18080]),
     service("php-8.3", "running", "8.3.14", [20830, 20831, 20832, 20833]),
-    service("postgresql", "stopped", "17.2", [5432]),
+    {
+      ...service("postgresql", "failed", "17.2", [5432]),
+      message: "kept stopping (exit code 1), gave up after 5 tries",
+    },
   ];
   const sites: SiteInfo[] = [
     {
@@ -309,13 +313,15 @@ export function mockTransport(): Transport {
     nginx: [0.4, 14 * 2 ** 20],
     mariadb: [1.2, 180 * 2 ** 20],
     "php-8.3": [2.5, 96 * 2 ** 20],
+    apache: [0.6, 42 * 2 ** 20],
+    mailpit: [0.1, 22 * 2 ** 20],
   };
-  const sampleNow = (at: number): MetricSample[] =>
+  const sampleNow = (at: number, alsoRan = ""): MetricSample[] =>
     services
-      .filter((s) => s.status === "running")
+      .filter((s) => s.status === "running" || s.name === alsoRan)
       .map((s) => {
         const [cpu, mem] = base[s.name] ?? [0.5, 20 * 2 ** 20];
-        const wave = 0.6 * Math.sin((at / 1000 + s.name.length * 40) / 90) + Math.random() * 0.4;
+        const wave = 0.6 * Math.sin((at / 1000 + s.name.length * 40) / 190) + Math.random() * 0.4;
         return {
           service: s.name,
           at,
@@ -324,9 +330,9 @@ export function mockTransport(): Transport {
           processes: s.name.startsWith("php-") ? 4 : 2,
         };
       });
-  // Ten minutes of history so charts start filled.
-  const start = Date.now() - 300 * 2000;
-  for (let i = 0; i < 300; i++) history.push(...sampleNow(start + i * 2000));
+  // An hour of history so charts start filled; Apache fell asleep on the way.
+  const start = Date.now() - 1800 * 2000;
+  for (let i = 0; i < 1800; i++) history.push(...sampleNow(start + i * 2000, i < 700 ? "apache" : ""));
   setInterval(() => {
     tick += 1;
     const samples = sampleNow(Date.now());

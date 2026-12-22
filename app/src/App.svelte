@@ -3,8 +3,11 @@
   import { daemon } from "./lib/daemon";
   import Sidebar from "./lib/components/Sidebar.svelte";
   import Toasts from "./lib/components/Toasts.svelte";
+  import TopBar from "./lib/components/TopBar.svelte";
+  import CommandPalette from "./lib/components/CommandPalette.svelte";
+  import { parseRoute, type Route } from "./lib/route";
   import { app, errorText, start, startDaemon, toast } from "./lib/state.svelte";
-  import Dashboard from "./pages/Dashboard.svelte";
+  import Overview from "./pages/Overview.svelte";
   import Services from "./pages/Services.svelte";
   import Databases from "./pages/Databases.svelte";
   import Modules from "./pages/Modules.svelte";
@@ -12,24 +15,18 @@
   import Settings from "./pages/Settings.svelte";
   import Sites from "./pages/Sites.svelte";
 
-  const pages = {
-    dashboard: Dashboard,
-    services: Services,
-    sites: Sites,
+  /** Services and Sites also show the detail part of the address. */
+  const plain = {
+    overview: Overview,
     databases: Databases,
     modules: Modules,
     plugins: Plugins,
     settings: Settings,
   } as const;
-  type Page = keyof typeof pages;
 
-  function fromHash(): Page {
-    const id = location.hash.replace(/^#\/?/, "");
-    return id in pages ? (id as Page) : "dashboard";
-  }
-
-  let page = $state<Page>(fromHash());
-  const Current = $derived(pages[page]);
+  let route = $state.raw<Route>(parseRoute(location.hash));
+  let searching = $state(false);
+  let main: HTMLElement | undefined = $state();
 
   /** Links to sites open in the default browser, not inside the app. */
   function onclick(e: MouseEvent) {
@@ -41,8 +38,19 @@
       .catch((err) => toast("error", errorText(err)));
   }
 
+  function onkeydown(e: KeyboardEvent) {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      searching = true;
+    }
+  }
+
   $effect(() => {
-    const onhash = () => (page = fromHash());
+    const onhash = () => {
+      const next = parseRoute(location.hash);
+      if (next.page !== route.page) main?.scrollTo(0, 0);
+      route = next;
+    };
     window.addEventListener("hashchange", onhash);
     void start();
     return () => window.removeEventListener("hashchange", onhash);
@@ -50,12 +58,14 @@
 </script>
 
 <svelte:document {onclick} />
+<svelte:window {onkeydown} />
 
 <div class="flex h-full">
-  <Sidebar {page} />
-  <main class="flex min-w-0 flex-1 flex-col overflow-auto">
+  <Sidebar {route} />
+  <div class="flex min-w-0 flex-1 flex-col">
+    <TopBar onsearch={() => (searching = true)} />
     {#if app.error}
-      <div class="flex items-center gap-2 border-b border-line bg-panel px-6 py-2 text-[13px] text-err" role="alert">
+      <div class="flex items-center gap-2.5 border-b border-line bg-panel px-8 py-2.5 text-sm text-err" role="alert">
         <TriangleAlert class="size-4 shrink-0" />
         <span class="selectable min-w-0 flex-1">{app.error}</span>
         {#if !app.connected}
@@ -63,11 +73,23 @@
         {/if}
       </div>
     {/if}
-    <!-- While disconnected the figures are stale: dim them and block actions. -->
-    <div class="flex min-h-0 flex-1 flex-col {app.connected ? '' : 'opacity-50'}" inert={!app.connected}>
-      <!-- Keyed so each visit reloads the page's data. -->
-      {#key page}<Current />{/key}
-    </div>
-  </main>
+    <main class="min-h-0 flex-1 overflow-y-auto" bind:this={main}>
+      <!-- While disconnected the figures are stale: dim them and block actions. -->
+      <div class="min-h-full {app.connected ? '' : 'opacity-50'}" inert={!app.connected}>
+        <!-- Keyed so each visit reloads the page's data. -->
+        {#key route.page}
+          {#if route.page === "services"}
+            <Services {route} />
+          {:else if route.page === "sites"}
+            <Sites {route} />
+          {:else}
+            {@const Current = plain[route.page]}
+            <Current />
+          {/if}
+        {/key}
+      </div>
+    </main>
+  </div>
 </div>
+{#if searching}<CommandPalette onclose={() => (searching = false)} />{/if}
 <Toasts />
