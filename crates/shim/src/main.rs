@@ -10,9 +10,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use javal_env_core::module::{Catalog, read_shim_map, shim_map_path};
 use javal_env_core::paths::Paths;
-use javal_env_core::resolve::resolve_binary;
+use javal_env_core::resolve::resolve_command;
 use javal_env_core::site::{PHP_DIR_ENV, pool_name};
 use javal_env_core::version::Version;
 
@@ -57,24 +56,21 @@ fn tool_name(argv0: &OsString) -> Option<String> {
 fn run(binary: &str, args: Vec<OsString>) -> Result<ExitCode, String> {
     let paths = Paths::from_env().map_err(|e| e.to_string())?;
     let cwd = env::current_dir().map_err(|e| format!("cannot read current folder: {e}"))?;
-    // `mysqld` belongs to the `mysql` tool; the daemon writes this map when
-    // it creates shims. Unlisted names are their own tool.
-    let map = read_shim_map(&shim_map_path(&paths));
-    let tool = match map.get(binary) {
-        Some(t) => t.clone(),
-        // Map missing or damaged: fall back to the built-in modules.
-        None => Catalog::builtin()
-            .ok()
-            .and_then(|c| c.tool_for_binary(binary).map(str::to_owned))
-            .unwrap_or_else(|| binary.to_owned()),
+    let command = resolve_command(&paths, &cwd, binary).map_err(|e| e.to_string())?;
+    let (program, args) = match command.runner {
+        // A script is the first argument of the program that runs it.
+        Some(runner) => {
+            let script = command.target.executable.into_os_string();
+            (runner, std::iter::once(script).chain(args).collect())
+        }
+        None => (command.target, args),
     };
-    let resolved = resolve_binary(&paths, &cwd, &tool, binary).map_err(|e| e.to_string())?;
-    let env = if tool == "php" {
-        php_env(&paths, &resolved.version)
+    let env = if program.tool == "php" {
+        php_env(&paths, &program.version)
     } else {
         Vec::new()
     };
-    platform::exec(&resolved.executable, args, env)
+    platform::exec(&program.executable, args, env)
 }
 
 /// Let `php` use the settings and extensions its sites have. A `php.ini`

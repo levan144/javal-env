@@ -36,7 +36,11 @@ fn every_official_plugin_lints() {
         assert!(dir.join("README.md").is_file(), "{name} has no README.md");
         // Official ids are refused anywhere but the official source.
         assert!(lint(&dir, false).is_err(), "{name} lints as third-party");
-        assert!(!permissions(&m).ports.is_empty(), "{name} opens no port");
+        let adds = permissions(&m);
+        assert!(
+            !adds.ports.is_empty() || !adds.binaries.is_empty(),
+            "{name}"
+        );
     }
 }
 

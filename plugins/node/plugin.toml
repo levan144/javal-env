@@ -1,0 +1,22 @@
+api = 1
+id = "ge.javal.env.node"
+name = "Node.js"
+version = "0.1.0"
+tool = "node"
+category = "language"
+author = "Javal Env"
+license = "Apache-2.0"
+homepage = "https://nodejs.org/"
+binaries = ["node", "npm", "npx"]
+
+[description]
+en = "Node.js with npm. Several versions side by side; each project runs its own."
+
+# npm is a script for node. The second path is the layout on Linux.
+[scripts.npm]
+run = "node"
+files = ["node_modules/npm/bin/npm-cli.js", "lib/node_modules/npm/bin/npm-cli.js"]
+
+[scripts.npx]
+run = "node"
+files = ["node_modules/npm/bin/npx-cli.js", "lib/node_modules/npm/bin/npx-cli.js"]

@@ -90,6 +90,8 @@ async fn install_list_remove_and_guards() {
         ],
     );
     let (sha_b, size_b) = make_zip(&reg.join("php/php-8.3.9.zip"), &[("php.txt", b"php 8.3.9")]);
+    std::fs::write(reg.join("php/tool.phar"), b"<?php").expect("phar");
+    let sha_file = hex::encode(Sha256::digest(b"<?php"));
     let (_, size_bad) = make_zip(&reg.join("bad.zip"), &[("x.txt", b"x")]);
     publish(
         &reg,
@@ -100,7 +102,8 @@ async fn install_list_remove_and_guards() {
                 "php": { "versions": [
                     { "version": "8.3.14", "platforms": { &platform: { "url": "php/php-8.3.14.zip", "sha256": sha_a, "size": size_a } } },
                     { "version": "8.3.9", "platforms": { &platform: { "url": "php/php-8.3.9.zip", "sha256": sha_b, "size": size_b } } },
-                    { "version": "8.2.0", "platforms": { &platform: { "url": "bad.zip", "sha256": "0".repeat(64), "size": size_bad } } }
+                    { "version": "8.2.0", "platforms": { &platform: { "url": "bad.zip", "sha256": "0".repeat(64), "size": size_bad } } },
+                    { "version": "8.1.0", "platforms": { "any": { "url": "php/tool.phar", "sha256": sha_file, "size": 5, "format": "file" } } }
                 ]},
                 "mysql": { "versions": [
                     { "version": "8.4.3", "platforms": { &platform: { "url": "php/php-8.3.9.zip", "sha256": sha_b, "size": size_b } } }
@@ -134,7 +137,10 @@ async fn install_list_remove_and_guards() {
         .expect("available");
     assert_eq!(avail.serial, 5);
     assert_eq!(avail.tools.len(), 1);
-    assert_eq!(avail.tools[0].versions, vec!["8.3.14", "8.3.9", "8.2.0"]);
+    assert_eq!(
+        avail.tools[0].versions,
+        vec!["8.3.14", "8.3.9", "8.2.0", "8.1.0"]
+    );
 
     // A prefix installs the highest match; the root folder is stripped.
     let r: InstallResult = c
@@ -176,6 +182,22 @@ async fn install_list_remove_and_guards() {
         .expect("installed");
     let names: Vec<_> = list.versions.iter().map(|v| v.version.as_str()).collect();
     assert_eq!(names, vec!["8.3.14", "8.3.9"]);
+
+    // A single file is kept as it is, under its own name.
+    c.call_as::<InstallResult>(
+        method::VERSIONS_INSTALL,
+        json!({ "tool": "php", "version": "8.1" }),
+    )
+    .await
+    .expect("install a file");
+    let file = paths.versions_dir().join("php/8.1.0/tool.phar");
+    assert_eq!(std::fs::read(file).expect("phar"), b"<?php");
+    c.call(
+        method::VERSIONS_REMOVE,
+        json!({ "tool": "php", "version": "8.1.0" }),
+    )
+    .await
+    .expect("remove the file");
 
     // A hash mismatch fails and leaves nothing behind.
     let err = c
@@ -220,8 +242,8 @@ async fn install_list_remove_and_guards() {
         .expect("mysql");
     assert_eq!(mysql.installed, vec!["8.4.3"]);
     let map = javal_env_core::module::read_shim_map(&javal_env_core::module::shim_map_path(&paths));
-    assert_eq!(map.get("mysqld").map(String::as_str), Some("mysql"));
-    assert_eq!(map.get("php").map(String::as_str), Some("php"));
+    assert_eq!(map.get("mysqld").map(|t| t.tool.as_str()), Some("mysql"));
+    assert_eq!(map.get("php").map(|t| t.tool.as_str()), Some("php"));
 
     // Unknown version.
     let err = c

@@ -327,6 +327,15 @@ pub fn install(paths: &Paths, tool: &str, request: Option<&str>) -> Result<Insta
             artifact.root.as_deref(),
             &[tool, &version],
         )?,
+        ArchiveFormat::File => {
+            let name = artifact.file_name().ok_or_else(|| {
+                InstallError::Failed(format!("{url} does not end in a file name"))
+            })?;
+            let file = unpacked.join(name);
+            fs::create_dir(&unpacked)
+                .and_then(|()| fs::rename(&archive, &file))
+                .map_err(io_err(format!("writing {}", file.display())))?;
+        }
     }
     let record = InstallRecord {
         tool: tool.to_owned(),

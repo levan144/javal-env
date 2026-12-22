@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use javal_env_core::config::Config;
-use javal_env_core::module::{Catalog, Manifest, ShimMap, read_shim_map, shim_map_path};
+use javal_env_core::module::{
+    Catalog, Manifest, ShimMap, ShimTarget, read_shim_map, shim_map_path,
+};
 use javal_env_core::paths::Paths;
 use javal_env_core::rpc::ModuleInfo;
 use javal_env_core::version::{Version, installed_versions};
@@ -163,7 +165,11 @@ fn desired_shims(paths: &Paths) -> Result<ShimMap> {
             continue;
         }
         for b in &m.binaries {
-            map.insert(b.to_ascii_lowercase(), m.tool.clone());
+            let target = ShimTarget {
+                tool: m.tool.clone(),
+                script: m.scripts.get(b).cloned(),
+            };
+            map.insert(b.to_ascii_lowercase(), target);
         }
     }
     Ok(map)
@@ -326,7 +332,7 @@ mod tests {
         assert_eq!(info.installed, vec!["8.4.3"]);
         assert!(shim("mysqld").exists());
         let map = javal_env_core::module::read_shim_map(&shim_map_path(&paths));
-        assert_eq!(map.get("mysqld").map(String::as_str), Some("mysql"));
+        assert_eq!(map.get("mysqld").map(|t| t.tool.as_str()), Some("mysql"));
 
         // A new shim build replaces old copies.
         fs::write(&shim_exe, b"SHIM v2").expect("write");

@@ -145,11 +145,26 @@ pub struct Artifact {
     pub root: Option<String>,
 }
 
+impl Artifact {
+    /// Name of a [`ArchiveFormat::File`]: the end of its URL.
+    pub fn file_name(&self) -> Option<&str> {
+        let name = self.url.rsplit('/').next()?;
+        let ok = name.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+        ok.then_some(name)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ArchiveFormat {
     #[default]
     Zip,
+    /// One file that is used as it is, under the name its URL ends with,
+    /// such as `composer.phar`.
+    File,
 }
 
 /// Detached signatures over `index.json`.
@@ -316,6 +331,9 @@ fn check_artifact(what: &str, a: &Artifact) -> Result<(), RegistryError> {
     }
     if !relative && !a.url.starts_with("https://") {
         return bad(format!("{what}: url must use https"));
+    }
+    if a.format == ArchiveFormat::File && a.file_name().is_none() {
+        return bad(format!("{what}: url must end in the name of the file"));
     }
     if let Some(root) = &a.root
         && (matches!(root.as_str(), "" | "." | "..") || root.contains(['/', '\\', ':']))

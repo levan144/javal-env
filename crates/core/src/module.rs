@@ -175,6 +175,10 @@ pub struct Manifest {
     pub homepage: Option<String>,
     #[serde(default)]
     pub binaries: Vec<String>,
+    /// Which of `binaries` are scripts that another command runs
+    /// (`[scripts.npm]`).
+    #[serde(default)]
+    pub scripts: BTreeMap<String, ScriptDef>,
     #[serde(default)]
     pub services: Vec<ServiceTemplate>,
     /// Plugin format version; plugins must say `api = 1`.
@@ -210,6 +214,40 @@ pub struct Manifest {
     /// Setting values in effect (defaults plus the user's choices).
     #[serde(skip)]
     pub values: BTreeMap<String, SettingValue>,
+}
+
+/// A command that is a script (`[scripts.<command>]`), such as `composer`:
+/// `php composer.phar`. Run directly, without a `.cmd` file, whose rules for
+/// quoting would change some arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptDef {
+    /// The command that runs it: another one of this module, then of the
+    /// same version, or one of another module, then of the version that the
+    /// current folder asks for.
+    pub run: String,
+    /// Where it is in the version folder; the first that exists.
+    pub files: Vec<String>,
+}
+
+impl ScriptDef {
+    fn check(&self) -> Result<(), String> {
+        if !is_valid_name(&self.run) || self.run.contains('.') {
+            return Err(format!("invalid command `{}` to run it", self.run));
+        }
+        if self.files.is_empty() {
+            return Err("no `files`".into());
+        }
+        let part_ok = |p: &str| {
+            !matches!(p, "" | "." | "..")
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        };
+        match self.files.iter().find(|f| !f.split('/').all(part_ok)) {
+            Some(f) => Err(format!("`{f}` is not a path in the version folder")),
+            None => Ok(()),
+        }
+    }
 }
 
 /// A plugin's own code (`[code]`): a WebAssembly component in `plugin.wasm`
@@ -834,6 +872,17 @@ impl Manifest {
                 return Err(bad(format!("binary `{b}` is listed twice")));
             }
         }
+        for (name, script) in &m.scripts {
+            if !m.binaries.contains(name) {
+                return Err(bad(format!("script `{name}` is not in `binaries`")));
+            }
+            if m.scripts.contains_key(&script.run) {
+                return Err(bad(format!("script `{name}` is run by another script")));
+            }
+            script
+                .check()
+                .map_err(|e| bad(format!("script `{name}`: {e}")))?;
+        }
         if let Some(h) = &m.homepage
             && !h.starts_with("https://")
         {
@@ -1132,8 +1181,17 @@ impl Catalog {
     }
 }
 
-/// Shim name → tool, written by the daemon next to the shims.
-pub type ShimMap = BTreeMap<String, String>;
+/// What a shim runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShimTarget {
+    /// The tool whose version holds it.
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<ScriptDef>,
+}
+
+/// Shim name to its target, written by the daemon next to the shims.
+pub type ShimMap = BTreeMap<String, ShimTarget>;
 
 pub fn shim_map_path(paths: &Paths) -> PathBuf {
     paths.shims_dir().join(SHIM_MAP_FILE)
@@ -1544,13 +1602,60 @@ args = ["{state}"]
     }
 
     #[test]
+    fn scripts_are_checked() {
+        let with = |scripts: &str| {
+            Manifest::parse(
+                "t",
+                &format!(
+                    "id = \"a.b.js\"\nname = \"JS\"\ntool = \"js\"\ncategory = \"language\"\n\
+                     binaries = [\"js\", \"pack\", \"px\"]\n{scripts}"
+                ),
+            )
+            .map_err(|e| e.to_string())
+        };
+        let m = with("[scripts.pack]\nrun = \"js\"\nfiles = [\"lib/pack/cli.js\", \"cli.js\"]")
+            .expect("valid");
+        assert_eq!(m.scripts["pack"].run, "js");
+        for (bad, why) in [
+            (
+                "[scripts.none]\nrun = \"js\"\nfiles = [\"a\"]",
+                "not in `binaries`",
+            ),
+            (
+                "[scripts.pack]\nrun = \"../js\"\nfiles = [\"a\"]",
+                "invalid command",
+            ),
+            ("[scripts.pack]\nrun = \"js\"\nfiles = []", "no `files`"),
+            (
+                "[scripts.pack]\nrun = \"js\"\nfiles = [\"../a\"]",
+                "not a path",
+            ),
+            (
+                "[scripts.pack]\nrun = \"js\"\nfiles = [\"/a\"]",
+                "not a path",
+            ),
+            (
+                "[scripts.pack]\nrun = \"js\"\nfiles = [\"C:\\\\a\"]",
+                "not a path",
+            ),
+            (
+                "[scripts.pack]\nrun = \"px\"\nfiles = [\"a\"]\n[scripts.px]\nrun = \"js\"\nfiles = [\"b\"]",
+                "another script",
+            ),
+        ] {
+            let e = with(bad).expect_err(bad);
+            assert!(e.contains(why), "{e}");
+        }
+    }
+
+    #[test]
     fn shim_map_missing_is_empty() {
         let dir = tempfile::tempdir().expect("tmp");
         assert!(read_shim_map(&dir.path().join("none.json")).is_empty());
-        std::fs::write(dir.path().join("m.json"), r#"{"mysqld":"mysql"}"#).expect("write");
+        std::fs::write(dir.path().join("m.json"), r#"{"mysqld":{"tool":"mysql"}}"#).expect("write");
         assert_eq!(
-            read_shim_map(&dir.path().join("m.json")).get("mysqld"),
-            Some(&"mysql".to_owned())
+            read_shim_map(&dir.path().join("m.json"))["mysqld"].tool,
+            "mysql"
         );
     }
 }

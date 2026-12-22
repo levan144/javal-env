@@ -13,10 +13,10 @@ use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use javal_env_core::ipc::{Endpoint, IpcError, connect};
 use javal_env_core::launch;
-use javal_env_core::module::{BUILTIN_PREFIX, Catalog};
+use javal_env_core::module::BUILTIN_PREFIX;
 use javal_env_core::paths::Paths;
 use javal_env_core::registry::{SignatureFile, key_id, sign};
-use javal_env_core::resolve::resolve_binary;
+use javal_env_core::resolve::resolve_command;
 use javal_env_core::rpc::{
     ActionResult, AvailableResult, DbCreateParams, DbCredentials, DbExportParams, DbExported,
     DbImportParams, DbImported, DbListResult, DbPasswordParams, Event, HostsStatus, InstallParams,
@@ -601,9 +601,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Which { tool } => {
             let cwd = std::env::current_dir()?;
             // `jve which mysqld` looks inside the mysql versions.
-            let catalog = Catalog::builtin()?;
-            let owner = catalog.tool_for_binary(&tool).unwrap_or(&tool).to_owned();
-            let r = resolve_binary(&paths, &cwd, &owner, &tool)?;
+            let command = resolve_command(&paths, &cwd, &tool)?;
+            let (r, runner) = (command.target, command.runner);
             if cli.json {
                 println!(
                     "{}",
@@ -612,6 +611,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         "version": r.version,
                         "executable": r.executable,
                         "requested_by": r.requested_by,
+                        "run_by": runner.map(|r| r.executable),
                     })
                 );
             } else {
@@ -621,6 +621,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     .map(|p| format!("requested by {}", p.display()))
                     .unwrap_or_else(|| "highest installed version".into());
                 eprintln!("{} {} ({why})", r.tool, r.version);
+                if let Some(r) = runner {
+                    eprintln!("run by {} {}", r.tool, r.version);
+                }
             }
             Ok(ExitCode::SUCCESS)
         }

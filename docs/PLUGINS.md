@@ -11,6 +11,8 @@ The official plugins in [`plugins/`](../plugins) are working examples:
 | [`mailpit`](../plugins/mailpit/plugin.toml) | One service, ports from settings, everything in arguments |
 | [`garnet`](../plugins/garnet/plugin.toml) | A config file rendered from a template, `bool`/`choice`/`secret` settings |
 | [`elasticsearch`](../plugins/elasticsearch/plugin.toml) | A `.bat` launcher, environment variables, actions with inputs and a confirmation |
+| [`node`](../plugins/node/plugin.toml) | Commands without a service, two of them scripts (`npm`, `npx`) |
+| [`composer`](../plugins/composer/plugin.toml) | A single file that another module's program runs |
 
 ## Quick start
 
@@ -66,6 +68,25 @@ en = "One sentence on what it does."
 
 Text shown to people (`description`, `label`, `confirm`, ...) is a string, or a table of
 translations keyed by language (`en`, `ka`, ...).
+
+### Commands
+
+Each name in `binaries` becomes a command that runs the version the current folder asks for
+(`javal-env.toml`, or a file such as `.nvmrc`). `jve which <command>` says which one.
+
+A command that is a script needs the program that runs it:
+
+```toml
+binaries = ["node", "npm"]
+
+[scripts.npm]
+run = "node"                             # a command of this plugin or another module
+files = ["node_modules/npm/bin/npm-cli.js"] # in the version folder; the first that exists
+```
+
+The script becomes the first argument of `run`, followed by the user's own arguments, with
+no shell in between. A command of the same plugin runs in the same version; one of another
+module (`composer` with `php`) in the version the current folder asks for.
 
 ### Settings
 
@@ -307,7 +328,9 @@ and whether it keeps running after exit. A registry entry must declare the same.
 A plugin names a `tool`; its versions come from the registry that offers the plugin, in the
 index's `tools` section (Ed25519-signed, SHA-256 per archive). A third-party source may only
 supply tools for its own plugins. Archives are zips of the program's folder; `binary` is
-looked up in the folder and its `bin/`.
+looked up in the folder and its `bin/`. For a program that is a single file, such as
+`composer.phar`, give its artifact `"format": "file"`: the file is kept as it is, under the name
+its URL ends with.
 
 ## Publishing
 

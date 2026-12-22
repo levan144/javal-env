@@ -102,6 +102,8 @@ A registry is two static files under a base URL (default
 
 - `index.json`: `schema`, `serial`, `expires` (unix seconds) and
   `tools.<tool>.versions[].platforms.<os-arch>` = `{ url, sha256, size, format, root? }`;
+  `format` is `zip` (default) or `file`, one file kept under the name its URL ends with
+  (`composer.phar`);
   `root` names the archive folder to unpack when other files sit beside it (Apache Lounge).
   The platform `any` is for archives that fit every platform (phpMyAdmin); an entry for
   this platform wins over it. Artifact URLs are `https://` or relative to the base URL.
@@ -148,7 +150,12 @@ Services join manifests in Phase 2.
 Shims are derived state, rebuilt at daemon start and after every install, removal or
 switch: one copy of `javal-env-shim` per binary of each enabled module with at least one
 installed version, plus `shims/shims.json` mapping each shim to its tool, which the shim
-reads to find `mysqld` under `versions/mysql/`. A shim that is running on Windows is
+reads to find `mysqld` under `versions/mysql/`. A command can be a script
+(`[scripts.<command>]`, such as `npm` run by `node` or `composer` run by `php`): the map then
+also names its file and the command that runs it, and the shim starts that program with the
+script as its first argument, without a `.cmd` file or a shell. The program comes from the
+same version when it is the same tool, otherwise from the version the current folder asks
+for. `jve which` uses the same code (`resolve_command` in core). A shim that is running on Windows is
 renamed into `<data>/tmp` and deleted by the next sweep.
 
 ## Plugins
@@ -163,7 +170,8 @@ The author guide is [PLUGINS.md](PLUGINS.md). Official plugins live in `plugins/
 (id `ge.javal.env.<name>`) and are linted as the official registry would by
 `crates/core/tests/official_plugins.rs`: Mailpit (mail catcher), Garnet (Redis-compatible
 cache; Redis has no official Windows build) and Elasticsearch (single node, security off,
-`.bat` launcher, plugin install/list/remove actions). MinIO was dropped: upstream no
+`.bat` launcher, plugin install/list/remove actions), Node.js (`node`, `npm`, `npx`) and
+Composer, which add commands but no service. MinIO was dropped: upstream no
 longer publishes community binaries.
 
 Package layout: `plugin.toml`, optional `README.md`, `LICENSE`, `icon.svg`, `plugin.wasm`

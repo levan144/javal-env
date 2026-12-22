@@ -111,7 +111,10 @@ fn lookup_in_dir(dir: &Path, tool: &str) -> Result<Option<ToolRequest>, ProjectE
         let path = dir.join(name);
         if path.is_file() {
             let text = read(&path)?;
-            if let Some(v) = text.lines().map(str::trim).find(|l| !l.is_empty()) {
+            let first = text.lines().map(str::trim).find(|l| !l.is_empty());
+            // nvm's names for "a recent one", such as `lts/*`: no request.
+            let first = first.filter(|v| v.starts_with(|c: char| c.is_ascii_digit() || c == 'v'));
+            if let Some(v) = first {
                 return Ok(Some(ToolRequest {
                     version: v.to_owned(),
                     source: path,
