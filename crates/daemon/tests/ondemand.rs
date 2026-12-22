@@ -3,7 +3,7 @@
 //! itself, a failed start says why, and requests count as activity.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -57,10 +57,15 @@ struct TestWaker {
     delay: Duration,
     fail: Option<&'static str>,
     starts: AtomicUsize,
+    just_woke: AtomicBool,
     current: Mutex<Option<watch::Receiver<Wake>>>,
 }
 
 impl Waker for TestWaker {
+    fn just_woke(&self, _service: &str) -> bool {
+        self.just_woke.load(Ordering::SeqCst)
+    }
+
     fn pending(&self, _service: &str) -> Option<watch::Receiver<Wake>> {
         self.current
             .lock()
@@ -104,6 +109,7 @@ fn waker(port: u16, delay: Duration, fail: Option<&'static str>) -> Arc<TestWake
         delay,
         fail,
         starts: AtomicUsize::new(0),
+        just_woke: AtomicBool::new(false),
         current: Mutex::new(None),
     })
 }
@@ -197,6 +203,32 @@ async fn slow_start_gets_a_page_that_reloads() {
     );
     assert!(body.contains("http-equiv=\"refresh\""), "{body}");
     assert!(body.contains("Starting mailpit"), "{body}");
+    proxy.stop().await;
+}
+
+/// The start is over, but the service does not listen yet.
+#[tokio::test]
+async fn a_just_woken_service_that_does_not_answer_gets_the_same_page() {
+    let port = free_port().await;
+    let w = waker(port, Duration::ZERO, None);
+    let proxy = FrontProxy::default();
+    proxy.set_waker(w.clone());
+    let mut r = sleeping(port);
+    for b in r.hosts.values_mut() {
+        b.demand = Demand::Awake;
+    }
+    proxy.set_routes(r);
+    let l = proxy.start(any_port(), any_port()).await.expect("start");
+
+    w.just_woke.store(true, Ordering::SeqCst);
+    let (head, body) = fetch(l.http, "mail.test").await;
+    assert!(head.starts_with("HTTP/1.1 503"), "{head}");
+    assert!(body.contains("http-equiv=\"refresh\""), "{body}");
+    // Later that is an error, not a slow start.
+    w.just_woke.store(false, Ordering::SeqCst);
+    let (head, body) = fetch(l.http, "mail.test").await;
+    assert!(head.starts_with("HTTP/1.1 502"), "{head}");
+    assert!(!body.contains("http-equiv=\"refresh\""), "{body}");
     proxy.stop().await;
 }
 

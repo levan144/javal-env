@@ -5,6 +5,7 @@
 #![deny(unsafe_code)]
 
 pub mod actions;
+mod backend_tls;
 pub mod conns;
 pub mod dbadmin;
 pub mod dbauth;
@@ -44,6 +45,7 @@ use javal_env_core::rpc::{
     ToolFilter, TopicsParams, TopicsResult, code, method,
 };
 use javal_env_core::site;
+use plugin_code::Preparation;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -497,14 +499,15 @@ async fn handle(req: Request, state: &State) -> Response {
                                 warn!(problem = %p, "PHP pools after turning a module off");
                             }
                         }
-                        // The proxy lets go of 80/443 when no server is left.
-                        if SITE_SERVERS.contains(&m.tool.as_str()) {
-                            for p in sync_proxy(state).await {
-                                warn!(problem = %p, "front proxy after turning a module off");
-                            }
-                        }
                     }
                     if let Ok(m) = &r {
+                        // The proxy lets go of 80/443 when no server is left,
+                        // and wakes an on-demand one that is back.
+                        if SITE_SERVERS.contains(&m.tool.as_str()) {
+                            for p in sync_proxy(state).await {
+                                warn!(problem = %p, "front proxy after a module change");
+                            }
+                        }
                         sites_after_tool_change(state, &m.tool).await;
                         // Its web pages gain or lose their names.
                         if !m.web.is_empty() {
@@ -1161,11 +1164,20 @@ async fn run_service_action(
                     .map(|p| (spec.name.clone(), *p))
                     .collect();
                 let version_dir = spec.version_dir.clone();
+                let prepares = if version_dir.is_some() {
+                    let (paths, owned) = (state.paths.clone(), name.to_owned());
+                    blocking(move || plugin_code::preparation(&paths, &owned)).await?
+                } else {
+                    Preparation::None
+                };
                 // The daemon may hold its ports; let go at the last moment,
-                // so that connections wait instead of being refused.
-                state.held.release(name).await;
+                // so that connections wait instead of being refused. That is
+                // before the hook only if the hook may use them itself.
+                if prepares != Preparation::Files {
+                    state.held.release(name).await;
+                }
                 for port in &spec.ports {
-                    if let Some(other) = state.held.holder_of(*port) {
+                    if let Some(other) = state.held.holder_of(*port).filter(|o| o != name) {
                         return Err(RpcError::new(
                             code::PORT_IN_USE,
                             format!(
@@ -1176,18 +1188,22 @@ async fn run_service_action(
                     }
                 }
                 // Last, so that data is only prepared for a start that can
-                // happen, and with the ports free for the plugin to use.
-                if let Some(dir) = version_dir.clone() {
+                // happen.
+                if prepares != Preparation::None
+                    && let Some(dir) = version_dir.clone()
+                {
                     let (paths, spec) = (state.paths.clone(), spec.clone());
+                    let held = state.held.holds(name);
                     blocking(move || {
-                        if !plugin_code::prepares_start(&paths, &spec.name)? {
-                            return Ok(());
+                        // Ports the daemon holds are taken by nobody else.
+                        if !held {
+                            supervisor::check_ports(&spec).map_err(services::map_supervise)?;
                         }
-                        supervisor::check_ports(&spec).map_err(services::map_supervise)?;
                         plugin_code::before_start(&paths, &spec.name, &dir)
                     })
                     .await?;
                 }
+                state.held.release(name).await;
                 state
                     .supervisor
                     .start(spec)
@@ -1424,12 +1440,7 @@ async fn apply_sites(state: &State) -> Vec<String> {
         // Keep what the running server listens on: behind the proxy if it
         // has its internal port, HTTPS only if it has its HTTPS port. A
         // changed setting applies on the next start.
-        let layout = if spec.ports.contains(&site::backend_port(server)) {
-            site::Layout::Proxied
-        } else {
-            site::Layout::Direct
-        };
-        let https = spec.ports.contains(&site::server_ports(server).1);
+        let (layout, https) = site::running_layout(server, &spec.ports);
         let owned = (*server).to_owned();
         match blocking(move || {
             sites::render_sites(&paths, &owned, &server_state, &version_dir, layout, https)
@@ -1704,8 +1715,8 @@ async fn set_settings(
         }
         // App sites and web pages follow the setting even with no server;
         // web page names come and go with it.
-        problems.extend(sync_proxy(state).await);
         let _guard = state.changes.lock().await;
+        problems.extend(sync_proxy(state).await);
         hosts::sync(&state.paths, &state.helper()).await;
         // The setting is saved either way; report what did not follow it.
         let mut after = after;

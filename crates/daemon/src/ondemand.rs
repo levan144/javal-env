@@ -255,6 +255,10 @@ pub struct DaemonWaker {
     wakes: Mutex<HashMap<String, Waking>>,
 }
 
+/// How long after a start a service that refuses connections counts as
+/// still starting rather than broken.
+const SLOW_START: Duration = Duration::from_secs(120);
+
 impl DaemonWaker {
     pub fn new(state: Weak<crate::State>) -> Self {
         Self {
@@ -270,6 +274,14 @@ impl Waker for DaemonWaker {
         let w = wakes.get(service)?;
         (*w.progress.borrow() == Wake::Starting && w.progress.has_changed().is_ok())
             .then(|| w.progress.clone())
+    }
+
+    fn just_woke(&self, service: &str) -> bool {
+        let wakes = self.wakes.lock().unwrap_or_else(|e| e.into_inner());
+        wakes.get(service).is_some_and(|w| {
+            let ended = *w.ended.lock().unwrap_or_else(|e| e.into_inner());
+            *w.progress.borrow() == Wake::Ready && ended.is_some_and(|at| at.elapsed() < SLOW_START)
+        })
     }
 
     fn wake(&self, service: &str) -> watch::Receiver<Wake> {

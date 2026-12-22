@@ -28,11 +28,12 @@ use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::body::Incoming;
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Request, Response, StatusCode, Uri, Version};
+use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use javal_env_core::rpc::ProxyRoute;
-use javal_env_core::site::{PathRoute, route_for};
+use javal_env_core::site::{PathRoute, backend_tls as speaks_tls, route_for};
 use rustls::ServerConfig;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
@@ -113,6 +114,9 @@ pub trait Waker: Send + Sync + std::fmt::Debug {
     /// The start of `service` under way, if any. Routes say a service is
     /// awake before it listens, so requests then wait for it too.
     fn pending(&self, service: &str) -> Option<watch::Receiver<Wake>>;
+    /// Whether `service` was woken a short while ago. A start ends after a
+    /// bounded wait, so a slow service may still refuse connections then.
+    fn just_woke(&self, service: &str) -> bool;
 }
 
 /// Where requests for one host name go.
@@ -409,6 +413,10 @@ struct Shared {
     routes: RwLock<Arc<Routes>>,
     tls: RwLock<Option<Arc<ServerConfig>>>,
     client: Client<HttpConnector, Incoming>,
+    /// For a site server that speaks TLS on its second port. It keeps no
+    /// idle connections: Apache spends a worker on each TLS connection that
+    /// has not sent a request yet, and waits for it when it stops.
+    tls_client: Client<HttpsConnector<HttpConnector>, Incoming>,
     waker: RwLock<Option<Arc<dyn Waker>>>,
     wake_wait: RwLock<Duration>,
     /// By on-demand service name.
@@ -474,11 +482,15 @@ impl Default for FrontProxy {
         let client = Client::builder(TokioExecutor::new())
             .pool_idle_timeout(std::time::Duration::from_secs(30))
             .build(connector);
+        let tls_client = Client::builder(TokioExecutor::new())
+            .pool_max_idle_per_host(0)
+            .build(crate::backend_tls::connector());
         Self {
             shared: Arc::new(Shared {
                 routes: RwLock::new(Arc::new(Routes::default())),
                 tls: RwLock::new(None),
                 client,
+                tls_client,
                 waker: RwLock::new(None),
                 wake_wait: RwLock::new(WAKE_WAIT),
                 activity: std::sync::Mutex::new(HashMap::new()),
@@ -904,16 +916,21 @@ async fn wait_start(
             ),
         )),
         // Still starting (or the waker went away): let the browser retry.
-        _ => Some(page_with(
-            StatusCode::SERVICE_UNAVAILABLE,
-            &format!("Starting {server}"),
-            &format!(
-                "{host} is served by {server}, which was asleep and is starting now. This \
-                 page reloads by itself."
-            ),
-            Some(2),
-        )),
+        _ => Some(starting_page(host, server)),
     }
+}
+
+/// The page that reloads itself until `server` answers.
+fn starting_page(host: &str, server: &str) -> Response<Body> {
+    page_with(
+        StatusCode::SERVICE_UNAVAILABLE,
+        &format!("Starting {server}"),
+        &format!(
+            "{host} is served by {server}, which was asleep and is starting now. This \
+             page reloads by itself."
+        ),
+        Some(2),
+    )
 }
 
 /// What a request is forwarded to, for the error page.
@@ -973,6 +990,7 @@ async fn handle(
             );
         }
     };
+    let tls = secure && rule.is_none() && backend.kind == Kind::Site && speaks_tls(&backend.server);
     // Requests to an on-demand service keep it awake; path rules go
     // elsewhere, so they do not.
     let on_demand = rule.is_none() && backend.demand != Demand::Always;
@@ -996,7 +1014,8 @@ async fn handle(
         .path_and_query()
         .map_or("/", |p| p.as_str())
         .to_owned();
-    let Ok(uri) = format!("http://127.0.0.1:{port}{path}").parse::<Uri>() else {
+    let scheme = if tls { "https" } else { "http" };
+    let Ok(uri) = format!("{scheme}://127.0.0.1:{port}{path}").parse::<Uri>() else {
         return page(
             StatusCode::BAD_REQUEST,
             "Bad address",
@@ -1012,14 +1031,22 @@ async fn handle(
     parts.uri = uri;
     // Backends speak HTTP/1.1 whatever the browser used.
     parts.version = Version::HTTP_11;
-    let resp = match shared
-        .client
-        .request(Request::from_parts(parts, body))
-        .await
-    {
+    let req = Request::from_parts(parts, body);
+    let sent = if tls {
+        shared.tls_client.request(req).await
+    } else {
+        shared.client.request(req).await
+    };
+    let resp = match sent {
         Ok(r) => r,
         Err(e) => {
             debug!(%host, port, error = %e, "front proxy backend failed");
+            if on_demand
+                && e.is_connect()
+                && read(&shared.waker).is_some_and(|w| w.just_woke(&backend.server))
+            {
+                return starting_page(&host, &backend.server);
+            }
             return match target {
                 Target::Service => page(
                     StatusCode::BAD_GATEWAY,

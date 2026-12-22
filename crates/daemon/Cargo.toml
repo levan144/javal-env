@@ -37,6 +37,7 @@ ring.workspace = true
 bytes.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
+hyper-rustls.workspace = true
 hyper-util.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true

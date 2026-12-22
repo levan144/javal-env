@@ -271,6 +271,9 @@ mod access {
         fn before_start(service: String, settings: Vec<Setting>) -> Result<(), String> {
             count("/state/starts");
             let _ = fs::remove_file("/state/checks");
+            if text(&settings, "mode") == "nap" {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+            }
             answer("start", &service, &settings)
         }
     }

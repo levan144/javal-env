@@ -379,6 +379,9 @@ mod tests {
         fn pending(&self, _service: &str) -> Option<watch::Receiver<Wake>> {
             None
         }
+        fn just_woke(&self, _service: &str) -> bool {
+            false
+        }
     }
 
     fn held() -> (HeldPorts, watch::Sender<Wake>) {

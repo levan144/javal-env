@@ -6,8 +6,9 @@ project, manage local sites with HTTPS, and let AI agents work with your stack o
 
 Website: [env.javal.ge](https://env.javal.ge)
 
-> **Status: early development.** Services, sites with HTTPS, the desktop app and MCP are
-> built (v0.1); plugins (v0.2) are being finished. Not released yet.
+> **Status: early development.** Built so far: services, sites with HTTPS, the desktop app
+> and MCP (v0.1), plugins (v0.2), and the front proxy, on-demand services and plugin code
+> (v0.3). Not released yet.
 
 ## Goals
 
@@ -177,7 +178,7 @@ To let each server use its own ports instead (Nginx 80/443, Apache 8080/8443), r
 `jve settings --front-proxy off`.
 
 Apache sites read `.htaccess` files, so WordPress and Laravel rewrite rules work as they
-are.
+are, including rules that send visitors to HTTPS.
 
 The front proxy also gives `.test` names to programs you run yourself, and sends parts of
 a site elsewhere:
