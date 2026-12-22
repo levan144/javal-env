@@ -44,7 +44,7 @@ are split out once their boundaries are stable.
   `versions.installed`, `versions.available`, `versions.install`, `versions.remove`,
   `modules.list`, `modules.enable`, `modules.disable`, `services.list`, `services.start`,
   `services.stop`, `services.restart`, `services.logs`, `db.credentials`, `db.set_password`, `db.create`, `sites.list`,
-  `sites.detect`, `sites.add`, `sites.update`, `sites.remove`, `sites.set_routes`, `proxy.status`, `tls.status`, `tls.trust`, `tls.untrust`, `hosts.status`, `hosts.sync`,
+  `sites.detect`, `sites.add`, `sites.update`, `sites.remove`, `sites.set_routes`, `sites.config`, `sites.set_config`, `proxy.status`, `tls.status`, `tls.trust`, `tls.untrust`, `hosts.status`, `hosts.sync`,
   `helper.install`, `helper.uninstall`, `events.subscribe`, `events.unsubscribe`,
   `metrics.history`, `plugins.list`, `plugins.inspect_local`, `plugins.install_local`, `plugins.remove`,
   `plugins.available`, `plugins.install`, `plugins.update`, `plugins.sources.list`,
@@ -649,6 +649,19 @@ writes `services/<server>/sites/site-<name>.conf` for that server's sites plus
 `mod_proxy_fcgi` uses), lines up the PHP pools, then reloads each running server. Other `.conf` files in
 that folder are the user's and are kept. A site whose PHP version is missing answers 503
 for `.php` files, so PHP source is never served as a download.
+
+**The user's own rules** for a site are a plain file next to the site's,
+`<config>/sites/<name>.nginx.conf` or `<name>.apache.conf`, one per server so switching back
+finds them again. The written site file includes it: before our own rules for Nginx, where
+the first regex location wins, and after them for Apache, where the last setting wins. Nginx
+rules with a `location /` replace ours. `sites.config` returns the rules and the whole
+written file. `sites.set_config` saves new rules only if a test run (`nginx -t`, `httpd -t`)
+accepts the config with them, then reloads a running server. Refused rules are put back and
+the answer carries the server's message with file and line. They are saved with a warning
+when no server is installed, or when another site's broken rules are what it refuses.
+`server` and `was` guard against overwriting a change made meanwhile. Removing a site removes
+its rules. Clients: `jve site config`, MCP `site_config` and `set_site_config` (needs `full`,
+since Apache rules can start programs), the config tab of the app's Sites page.
 
 A PHP pool serves one minor version (`php-8.3`) with its newest installed patch. Windows has
 no PHP-FPM and php-cgi cannot fork workers there, so a pool is N plain `php-cgi -b`

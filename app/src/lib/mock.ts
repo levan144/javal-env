@@ -16,6 +16,7 @@ import type {
   ServiceInfo,
   SettingInfo,
   SiteAddParams,
+  SiteConfig,
   SiteInfo,
   TlsStatus,
 } from "./types";
@@ -357,6 +358,22 @@ export function mockTransport(): Transport {
     return next;
   };
 
+  /** Rules files by path. */
+  const rules = new Map([["C:\\Users\\you\\AppData\\Roaming\\Javal\\Env\\sites\\shop.nginx.conf", "# Longer uploads for product photos\nclient_max_body_size 64m;\n\nlocation /build/ {\n    expires 7d;\n    add_header Cache-Control \"public\";\n}\n"]]);
+  function siteConfig(name: string): SiteConfig {
+    const site = sites.find((s) => s.name === name);
+    if (!site) throw new DaemonError({ code: -32002, message: `no site named \`${name}\`` });
+    const path = `C:\\Users\\you\\AppData\\Roaming\\Javal\\Env\\sites\\${name}.${site.server}.conf`;
+    const own = rules.get(path) ?? "";
+    const root = site.root.replaceAll("\\", "/");
+    const include = own ? `    include      "${path.replaceAll("\\", "/")}";\n` : "";
+    const file =
+      site.server === "nginx"
+        ? `# Site \`${name}\`. Written by Javal Env from sites/${name}.toml; edits are lost.\nserver {\n    listen       127.0.0.1:18080;\n    server_name  ${site.domain};\n    root         "${root}";\n${include}    index        index.php index.html index.htm;\n\n    location / {\n        try_files $uri $uri/ /index.php?$query_string;\n    }\n}\n`
+        : "";
+    return { name, server: site.server, rules: own, path, file };
+  }
+
   const handlers: Record<string, (p: any) => unknown> = {
     "daemon.status": () => ({
       version: "0.0.1",
@@ -429,6 +446,20 @@ export function mockTransport(): Transport {
         delete site.pool;
       }
       return structuredClone(site);
+    },
+    "sites.config": (p) => siteConfig(p.name),
+    "sites.set_config": (p) => {
+      const c = siteConfig(p.name);
+      if (p.was !== undefined && p.was !== c.rules) {
+        throw new DaemonError({ code: -32602, message: `the rules of \`${p.name}\` were changed elsewhere since you opened them` });
+      }
+      const bad = c.server === "nginx" ? p.rules.split("\n").findIndex((l: string) => /^[^#]*[^;{}\s]\s*$/.test(l)) : -1;
+      if (bad >= 0) {
+        const message = `nothing was changed: nginx refused the new config: nginx: [emerg] invalid number of arguments in ${c.path}:${bad + 1}`;
+        throw new DaemonError({ code: -32003, message });
+      }
+      rules.set(c.path, p.rules.trim() ? `${p.rules.trimEnd()}\n` : "");
+      return siteConfig(p.name);
     },
     "sites.set_routes": (p) => {
       const site = sites.find((s) => s.name === p.name);

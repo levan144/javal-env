@@ -406,6 +406,36 @@ pub fn site_file(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.toml"))
 }
 
+/// The user's own web server rules for site `name`, next to its site file:
+/// `shop.nginx.conf`. One per server, so switching back finds the old ones.
+pub fn rules_file(dir: &Path, name: &str, server: &str) -> PathBuf {
+    dir.join(format!("{name}.{server}.conf"))
+}
+
+/// The user's own web server rules, as the site's config includes them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rules {
+    /// Path of the file, `/`-separated.
+    pub path: String,
+    pub text: String,
+}
+
+impl Rules {
+    /// Whether Nginx rules have a `location /` of their own. A `server` block
+    /// takes only one, so ours is left out then.
+    fn has_root_location(&self) -> bool {
+        let code: String = self
+            .text
+            .lines()
+            .map(|l| l.split('#').next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace('{', " { ");
+        let words: Vec<_> = code.split_whitespace().collect();
+        words.windows(3).any(|w| w == ["location", "/", "{"])
+    }
+}
+
 /// Every site in `dir`, sorted by name. Files that fail to parse are errors:
 /// silently skipping one would drop a site from the web server.
 pub fn load_all(dir: &Path) -> Result<Vec<Site>, SiteError> {
@@ -509,12 +539,14 @@ pub struct TlsFiles {
 /// Nginx `server` block for `site`: on port 80 (and 443 when certificate
 /// files are given), or on the internal port behind the front proxy. `pool`
 /// is the PHP pool when the site uses PHP; `fastcgi_params` is the path of
-/// Nginx's own params file.
+/// Nginx's own params file. The user's own `rules` come first, because the
+/// first regex location wins.
 pub fn nginx_server(
     site: &Site,
     pool: Option<&str>,
     fastcgi_params: &str,
     listen: Listen<'_>,
+    rules: Option<&Rules>,
 ) -> String {
     let root = slashes(
         &site
@@ -546,12 +578,20 @@ pub fn nginx_server(
         "    server_name  {domain};\n    root         \"{root}\";\n",
         domain = site.domain(),
     ));
+    if let Some(rules) = rules {
+        s.push_str(&format!("    include      \"{}\";\n", rules.path));
+    }
     match pool {
         Some(pool) => {
+            s.push_str("    index        index.php index.html index.htm;\n");
+            if !rules.is_some_and(Rules::has_root_location) {
+                s.push_str(
+                    "\n    location / {\n        \
+                     try_files $uri $uri/ /index.php?$query_string;\n    }\n",
+                );
+            }
             s.push_str(&format!(
-                "    index        index.php index.html index.htm;\n\n    \
-                 location / {{\n        try_files $uri $uri/ /index.php?$query_string;\n    }}\n\n    \
-                 location ~ \\.php$ {{\n        try_files $uri =404;\n        \
+                "\n    location ~ \\.php$ {{\n        try_files $uri =404;\n        \
                  include \"{fastcgi_params}\";\n        \
                  fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;\n{forwarded}        \
                  fastcgi_pass {upstream};\n    }}\n",
@@ -626,8 +666,14 @@ fn apache_php(root: &str, pool: &str) -> String {
 
 /// Apache `VirtualHost` blocks for `site`: on its HTTP port (and its HTTPS
 /// port when certificate files are given), or on the internal ports behind
-/// the front proxy. `pool` is the PHP pool when the site uses PHP.
-pub fn apache_vhost(site: &Site, pool: Option<&str>, listen: Listen<'_>) -> String {
+/// the front proxy. `pool` is the PHP pool when the site uses PHP. The user's
+/// own `rules` come last, because the last setting wins.
+pub fn apache_vhost(
+    site: &Site,
+    pool: Option<&str>,
+    listen: Listen<'_>,
+    rules: Option<&Rules>,
+) -> String {
     let (direct_http, direct_https) = server_ports("apache");
     let (backend_http, backend_https) = backend_ports("apache");
     // Behind the proxy an `https://` name makes Apache's own redirects (a
@@ -664,6 +710,9 @@ pub fn apache_vhost(site: &Site, pool: Option<&str>, listen: Listen<'_>) -> Stri
                 body.push_str("    RedirectMatch 503 \"\\.php$\"\n");
             }
         }
+    }
+    if let Some(rules) = rules {
+        body.push_str(&format!("    Include \"{}\"\n", rules.path));
     }
     let mut s = format!(
         "# Site `{name}`. Written by Javal Env from sites/{name}.toml; edits are lost.\n\
@@ -845,7 +894,7 @@ mod tests {
             cert: "/ca/shop.crt".into(),
             key: "/ca/shop.key".into(),
         };
-        let text = apache_vhost(&s, Some("php-8.3"), Listen::Direct(Some(&tls)));
+        let text = apache_vhost(&s, Some("php-8.3"), Listen::Direct(Some(&tls)), None);
         assert!(text.contains("<VirtualHost 127.0.0.1:8080>"));
         assert!(text.contains("<VirtualHost 127.0.0.1:8443>"));
         // Trailing `/` keeps a drive letter apart from the balancer name.
@@ -864,17 +913,17 @@ mod tests {
         assert!(text.contains("ServerName shop.test"));
         // PHP wanted but not installed: 503, never the source.
         assert!(!text.contains("18444") && !text.contains("https://"));
-        let text = apache_vhost(&s, None, Listen::Direct(None));
+        let text = apache_vhost(&s, None, Listen::Direct(None), None);
         assert!(text.contains("RedirectMatch 503"));
         assert!(!text.contains("8443"));
         s.php = None;
-        assert!(!apache_vhost(&s, None, Listen::Direct(None)).contains("503"));
+        assert!(!apache_vhost(&s, None, Listen::Direct(None), None).contains("503"));
         // Behind the proxy: the internal ports, the second one with TLS so
         // that rewrite rules see HTTPS.
-        let text = apache_vhost(&s, None, Listen::Proxied(None));
+        let text = apache_vhost(&s, None, Listen::Proxied(None), None);
         assert!(text.contains("<VirtualHost 127.0.0.1:18081>"), "{text}");
         assert!(!text.contains("18444"), "{text}");
-        let text = apache_vhost(&s, None, Listen::Proxied(Some(&tls)));
+        let text = apache_vhost(&s, None, Listen::Proxied(Some(&tls)), None);
         assert!(text.contains("<VirtualHost 127.0.0.1:18081>"), "{text}");
         assert!(text.contains("<VirtualHost 127.0.0.1:18444>"), "{text}");
         assert!(text.contains("ServerName https://shop.test:443\n    SSLEngine on"));
@@ -957,6 +1006,7 @@ mod tests {
             Some("php-8.3"),
             "C:/nginx/conf/fastcgi_params",
             Listen::Direct(Some(&tls)),
+            None,
         );
         assert!(conf.contains("server_name  shop.test;"));
         assert!(conf.contains("listen       127.0.0.1:80;"));
@@ -969,10 +1019,32 @@ mod tests {
             !conf.contains("javal_env_https"),
             "direct: header not trusted"
         );
-        let missing_php = nginx_server(&s, None, "x", Listen::Direct(None));
+        let missing_php = nginx_server(&s, None, "x", Listen::Direct(None), None);
         assert!(!missing_php.contains("443"), "HTTP only without TLS files");
         assert!(!missing_php.contains("fastcgi"));
         assert!(missing_php.contains("return 503;"));
+        // The first regex location wins, so the user's come before ours.
+        let mine = Rules {
+            path: "C:/cfg/sites/shop.nginx.conf".into(),
+            text: "location /build/ {\n}\n# location / {\nlocation = / {\n}\n".into(),
+        };
+        let rules = Some(&mine);
+        let own = nginx_server(&s, Some("php-8.3"), "x", Listen::Direct(None), rules);
+        let at = |what: &str| own.find(what).expect("in the config");
+        assert!(at("include      \"C:/cfg/sites/shop.nginx.conf\";") < at("location ~"));
+        // In Apache the last setting wins, and both hosts need the rules.
+        let own = apache_vhost(&s, None, Listen::Direct(Some(&tls)), rules);
+        let include = "    Include \"C:/cfg/sites/shop.nginx.conf\"\n</VirtualHost>";
+        assert_eq!(own.matches(include).count(), 2, "{own}");
+        // Two `location /` in one server are an error, so the user's wins.
+        let ours = "location / {\n        try_files";
+        let with = |rules| nginx_server(&s, Some("php-8.3"), "x", Listen::Direct(None), rules);
+        assert!(with(None).contains(ours) && with(Some(&mine)).contains(ours));
+        let own_root = Rules {
+            text: "location /\n{\n}\n".into(),
+            ..mine.clone()
+        };
+        assert!(!with(Some(&own_root)).contains(ours));
         let static_only = nginx_server(
             &Site {
                 php: None,
@@ -981,9 +1053,10 @@ mod tests {
             None,
             "x",
             Listen::Direct(Some(&tls)),
+            None,
         );
         assert!(!static_only.contains(".php"));
-        let proxied = nginx_server(&s, Some("php-8.3"), "x", Listen::Proxied(None));
+        let proxied = nginx_server(&s, Some("php-8.3"), "x", Listen::Proxied(None), None);
         assert!(
             proxied.contains("listen       127.0.0.1:18080;"),
             "{proxied}"

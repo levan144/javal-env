@@ -24,9 +24,10 @@ use javal_env_core::rpc::{
     OnDemandParams, PluginIdParams, PluginInfo, PluginInstallLocalParams, PluginInstallParams,
     PluginRemoveParams, PluginSourceAddParams, PluginSourceRemoveParams, PluginSourcesResult,
     PluginsAvailableResult, PluginsResult, ProxyStatus, RemoveParams, RunActionParams, ServiceInfo,
-    ServiceParams, ServicesResult, Settings, SettingsPatch, SiteAddParams, SiteDetectParams,
-    SiteDetected, SiteInfo, SiteParams, SiteRemoved, SiteRoutesParams, SiteUpdateParams,
-    SitesResult, StatusResult, TlsStatus, ToolFilter, TopicsParams, method, topic,
+    ServiceParams, ServicesResult, Settings, SettingsPatch, SiteAddParams, SiteConfig,
+    SiteDetectParams, SiteDetected, SiteInfo, SiteParams, SiteRemoved, SiteRoutesParams,
+    SiteRulesParams, SiteUpdateParams, SitesResult, StatusResult, TlsStatus, ToolFilter,
+    TopicsParams, method, topic,
 };
 use serde_json::Value;
 
@@ -428,6 +429,17 @@ enum SiteCmd {
         /// App site: its port on 127.0.0.1.
         #[arg(long)]
         proxy: Option<u16>,
+    },
+    /// Show or replace your own Nginx or Apache rules for a site.
+    Config {
+        name: String,
+        /// Replace the rules with this file (`-` for standard input). The web
+        /// server checks them first; an empty file removes them.
+        #[arg(long, value_name = "FILE")]
+        from: Option<PathBuf>,
+        /// Show the whole file the web server uses.
+        #[arg(long, conflicts_with = "from")]
+        whole: bool,
     },
     /// Remove a site (its files are not touched).
     #[command(alias = "rm")]
@@ -1077,6 +1089,57 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 println!("{}", serde_json::to_string(&s)?);
             } else {
                 print_site(&s);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Site {
+            action: SiteCmd::Config { name, from, whole },
+        } => {
+            let mut c = client(&endpoint).await?;
+            let Some(from) = from else {
+                let s: SiteConfig = c
+                    .call_as(
+                        method::SITES_CONFIG,
+                        serde_json::to_value(SiteParams { name })?,
+                    )
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string(&s)?);
+                } else if whole && s.file.is_empty() {
+                    eprintln!("{} has not written it yet; start it once", s.server);
+                } else if whole {
+                    print!("{}", s.file);
+                } else if s.rules.is_empty() {
+                    eprintln!("no rules yet; they go in {}", s.path);
+                } else {
+                    print!("{}", s.rules);
+                }
+                return Ok(ExitCode::SUCCESS);
+            };
+            let rules = if from.as_os_str() == "-" {
+                std::io::read_to_string(std::io::stdin()).context("reading standard input")?
+            } else {
+                std::fs::read_to_string(&from)
+                    .with_context(|| format!("reading {}", from.display()))?
+            };
+            let s: SiteConfig = c
+                .call_as(
+                    method::SITES_SET_CONFIG,
+                    serde_json::to_value(SiteRulesParams {
+                        name,
+                        rules,
+                        server: None,
+                        was: None,
+                    })?,
+                )
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&s)?);
+            } else {
+                println!("saved {}", s.path);
+                for w in &s.warnings {
+                    println!("  warning: {w}");
+                }
             }
             Ok(ExitCode::SUCCESS)
         }
