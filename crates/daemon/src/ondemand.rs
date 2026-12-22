@@ -10,6 +10,7 @@
 //! minute, and stops the ones nobody used.
 
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,7 @@ use tracing::{debug, info, warn};
 use crate::conns;
 use crate::installer::InstallError;
 use crate::proxy::{Wake, Waker};
+use crate::supervisor::Status;
 
 type Result<T> = std::result::Result<T, InstallError>;
 
@@ -276,11 +278,29 @@ impl Waker for DaemonWaker {
             .then(|| w.progress.clone())
     }
 
-    fn just_woke(&self, service: &str) -> bool {
-        let wakes = self.wakes.lock().unwrap_or_else(|e| e.into_inner());
-        wakes.get(service).is_some_and(|w| {
-            let ended = *w.ended.lock().unwrap_or_else(|e| e.into_inner());
-            *w.progress.borrow() == Wake::Ready && ended.is_some_and(|at| at.elapsed() < SLOW_START)
+    fn just_woke<'a>(
+        &'a self,
+        service: &'a str,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            let recent = {
+                let wakes = self.wakes.lock().unwrap_or_else(|e| e.into_inner());
+                wakes.get(service).is_some_and(|w| {
+                    let ended = *w.ended.lock().unwrap_or_else(|e| e.into_inner());
+                    *w.progress.borrow() == Wake::Ready
+                        && ended.is_some_and(|at| at.elapsed() < SLOW_START)
+                })
+            };
+            // One that crashed is broken, not slow.
+            match self.state.upgrade() {
+                Some(state) if recent => {
+                    matches!(
+                        state.supervisor.status(service).await,
+                        Status::Running { .. }
+                    )
+                }
+                _ => false,
+            }
         })
     }
 

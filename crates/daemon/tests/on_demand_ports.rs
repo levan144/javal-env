@@ -17,6 +17,8 @@ use javal_env_core::paths::Paths;
 use javal_env_core::rpc::{
     ProxyStatus, Request, Response, ServiceInfo, ServicesResult, code, method,
 };
+use javal_env_daemon::ondemand::DaemonWaker;
+use javal_env_daemon::proxy::{Wake, Waker};
 use javal_env_daemon::{State, dispatch};
 use serde_json::{Value, json};
 
@@ -424,6 +426,19 @@ async fn trouble_elsewhere() {
     state.set_idle_minute(Duration::from_millis(200));
     let port = free_port();
     install(&state, &paths, tmp.path(), "fakedb", port, SERVE).await;
+
+    // Woken just now, but only while it runs.
+    let _: ServiceInfo = ok(set_on_demand(&state, "fakedb", true).await);
+    let waker = DaemonWaker::new(std::sync::Arc::downgrade(&state));
+    assert!(!waker.just_woke("fakedb").await);
+    let mut progress = waker.wake("fakedb");
+    let end = progress.wait_for(|w| *w != Wake::Starting).await;
+    assert_eq!(*end.expect("a result"), Wake::Ready);
+    assert!(waker.just_woke("fakedb").await);
+    state.supervisor().stop("fakedb").await;
+    assert!(!waker.just_woke("fakedb").await);
+    let _: ServiceInfo = ok(set_on_demand(&state, "fakedb", false).await);
+    assert!(is_free(port));
 
     // The program that has the port goes away: noticed without a change.
     let other = TcpListener::bind(("127.0.0.1", port)).expect("bind");

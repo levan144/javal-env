@@ -339,6 +339,19 @@ async fn tls_picks_the_site_certificate_by_name() {
     let (status, _) = get(&mut s, "legacy.test", "").await;
     assert!(status.contains("200"), "{status}");
 
+    // An Apache that started without certificates has only the plain port.
+    let mut one = routes(backend);
+    one.hosts.insert(
+        "legacy.test".into(),
+        Backend::server("apache", Some((backend, backend))),
+    );
+    proxy.set_routes(one);
+    let tcp = TcpStream::connect(https).await.expect("connect");
+    let name = ServerName::try_from("shop.test").expect("name");
+    let mut tls = connector.connect(name, tcp).await.expect("handshake");
+    let (status, _) = get(&mut tls, "legacy.test", "").await;
+    assert!(status.contains("200"), "{status}");
+
     // Unknown names get the localhost certificate, which does not cover them.
     let tcp = TcpStream::connect(https).await.expect("connect");
     let name = ServerName::try_from("other.test").expect("name");

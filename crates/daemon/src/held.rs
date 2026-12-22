@@ -379,8 +379,11 @@ mod tests {
         fn pending(&self, _service: &str) -> Option<watch::Receiver<Wake>> {
             None
         }
-        fn just_woke(&self, _service: &str) -> bool {
-            false
+        fn just_woke<'a>(
+            &'a self,
+            _service: &'a str,
+        ) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+            Box::pin(std::future::ready(false))
         }
     }
 

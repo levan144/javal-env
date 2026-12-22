@@ -1519,6 +1519,7 @@ async fn clients_wait_while_data_is_prepared() {
     let paths = Paths::under(tmp.path().join("home"));
     let src = tmp.path().join("src");
     let port = free_port();
+    let ranged = free_run(1);
     let text = format!(
         r#"api = 1
 id = "dev.example.napsvc"
@@ -1539,6 +1540,7 @@ name = "napsvc"
 binary = "fakesvc"
 args = ["--listen", "127.0.0.1:{port}"]
 ports = [{port}]
+port_ranges = [[{ranged}, {ranged}]]
 "#
     );
     std::fs::create_dir_all(&src).expect("mkdir");
@@ -1561,9 +1563,17 @@ ports = [{port}]
     .await);
     assert_eq!(info.status, "sleeping", "{info:?}");
 
+    // Held ports are not checked, others are: no data is prepared for this.
+    let starts = paths.data_dir().join("services/napsvc/starts");
+    let taken = std::net::TcpListener::bind(("127.0.0.1", ranged)).expect("take a port");
+    let start = json!({"service": "napsvc"});
+    let r = call(&state, method::SERVICES_START, start).await;
+    assert_eq!(r.error.expect("port taken").code, code::PORT_IN_USE);
+    assert!(!starts.exists());
+    drop(taken);
+
     let connect = || tokio::net::TcpStream::connect(("127.0.0.1", port));
     let mut clients = vec![connect().await.expect("wakes it")];
-    let starts = paths.data_dir().join("services/napsvc/starts");
     for _ in 0..200 {
         if starts.exists() {
             break;

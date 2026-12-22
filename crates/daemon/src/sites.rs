@@ -479,7 +479,10 @@ pub fn render_sites(
             }
             Err(e) => {
                 warnings.push(format!("HTTPS is off: {e}"));
-                false
+                // Behind the proxy the running server keeps its HTTPS port,
+                // and the shared certificate made earlier still does there.
+                let (crt, key) = tls::default_cert_files(paths);
+                layout == Layout::Proxied && crt.is_file() && key.is_file()
             }
         }
     };
@@ -930,6 +933,23 @@ mod tests {
         assert!(legacy.contains("<VirtualHost 127.0.0.1:18081>"), "{legacy}");
         assert!(legacy.contains("/tls/sites/default.crt\"") || legacy.contains("default.crt\""));
         assert!(legacy.contains("<VirtualHost 127.0.0.1:18444>"), "{legacy}");
+        // A site certificate that cannot be made now does not matter there.
+        let (crt, _) = tls::cert_files(&paths, "legacy");
+        fs::remove_file(&crt).expect("remove certificate");
+        fs::create_dir(&crt).expect("block it");
+        let r = render_sites(
+            &paths,
+            "apache",
+            &astate,
+            Path::new("/opt/apache"),
+            Layout::Proxied,
+            true,
+        )
+        .expect("proxied");
+        assert!(r.https && !r.warnings.is_empty(), "{r:?}");
+        let legacy = fs::read_to_string(astate.join("sites/site-legacy.conf")).expect("legacy");
+        assert!(legacy.contains("<VirtualHost 127.0.0.1:18444>"), "{legacy}");
+        fs::remove_dir(&crt).expect("unblock");
         render_sites(
             &paths,
             "nginx",

@@ -62,8 +62,11 @@ struct TestWaker {
 }
 
 impl Waker for TestWaker {
-    fn just_woke(&self, _service: &str) -> bool {
-        self.just_woke.load(Ordering::SeqCst)
+    fn just_woke<'a>(
+        &'a self,
+        _service: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Box::pin(std::future::ready(self.just_woke.load(Ordering::SeqCst)))
     }
 
     fn pending(&self, _service: &str) -> Option<watch::Receiver<Wake>> {

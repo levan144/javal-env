@@ -1195,10 +1195,13 @@ async fn run_service_action(
                     let (paths, spec) = (state.paths.clone(), spec.clone());
                     let held = state.held.holds(name);
                     blocking(move || {
-                        // Ports the daemon holds are taken by nobody else.
-                        if !held {
-                            supervisor::check_ports(&spec).map_err(services::map_supervise)?;
+                        // Ports the daemon holds are taken by nobody else;
+                        // it does not hold those of port ranges.
+                        let mut unsure = spec.clone();
+                        if held {
+                            unsure.ports.clone_from(&spec.idle_ports);
                         }
+                        supervisor::check_ports(&unsure).map_err(services::map_supervise)?;
                         plugin_code::before_start(&paths, &spec.name, &dir)
                     })
                     .await?;
@@ -1480,10 +1483,13 @@ async fn apply_sites(state: &State) -> Vec<String> {
 async fn proxied_servers(state: &State) -> Vec<(String, (u16, u16))> {
     let mut out = Vec::new();
     for server in SITE_SERVERS {
-        let ports = site::backend_ports(server);
+        let (http, https) = site::backend_ports(server);
         if let Some(spec) = state.supervisor.active_spec(server).await
-            && spec.ports.contains(&ports.0)
+            && let (site::Layout::Proxied, has_https) = site::running_layout(server, &spec.ports)
         {
+            // Started without certificates it has only the first port: better
+            // reached without knowing the scheme than not at all.
+            let ports = (http, if has_https { https } else { http });
             out.push(((*server).to_owned(), ports));
         }
     }

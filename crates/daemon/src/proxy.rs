@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -114,9 +115,11 @@ pub trait Waker: Send + Sync + std::fmt::Debug {
     /// The start of `service` under way, if any. Routes say a service is
     /// awake before it listens, so requests then wait for it too.
     fn pending(&self, service: &str) -> Option<watch::Receiver<Wake>>;
-    /// Whether `service` was woken a short while ago. A start ends after a
-    /// bounded wait, so a slow service may still refuse connections then.
-    fn just_woke(&self, service: &str) -> bool;
+    /// Whether `service` was woken a short while ago and still runs. A start
+    /// ends after a bounded wait, so a slow service may still refuse
+    /// connections then.
+    fn just_woke<'a>(&'a self, service: &'a str)
+    -> Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
 }
 
 /// Where requests for one host name go.
@@ -990,7 +993,12 @@ async fn handle(
             );
         }
     };
-    let tls = secure && rule.is_none() && backend.kind == Kind::Site && speaks_tls(&backend.server);
+    // With one port for both, that is the plain one.
+    let tls = secure
+        && rule.is_none()
+        && backend.ports.is_some_and(|(http, https)| http != https)
+        && backend.kind == Kind::Site
+        && speaks_tls(&backend.server);
     // Requests to an on-demand service keep it awake; path rules go
     // elsewhere, so they do not.
     let on_demand = rule.is_none() && backend.demand != Demand::Always;
@@ -1043,7 +1051,8 @@ async fn handle(
             debug!(%host, port, error = %e, "front proxy backend failed");
             if on_demand
                 && e.is_connect()
-                && read(&shared.waker).is_some_and(|w| w.just_woke(&backend.server))
+                && let Some(waker) = read(&shared.waker)
+                && waker.just_woke(&backend.server).await
             {
                 return starting_page(&host, &backend.server);
             }
