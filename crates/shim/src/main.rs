@@ -13,7 +13,7 @@ use std::process::ExitCode;
 use javal_env_core::module::{Catalog, read_shim_map, shim_map_path};
 use javal_env_core::paths::Paths;
 use javal_env_core::resolve::resolve_binary;
-use javal_env_core::site::pool_name;
+use javal_env_core::site::{PHP_DIR_ENV, pool_name};
 use javal_env_core::version::Version;
 
 const SELF_NAME: &str = "javal-env-shim";
@@ -91,7 +91,14 @@ fn php_env(paths: &Paths, version: &str) -> Vec<(&'static str, PathBuf)> {
     if !free(INI_DIR) || !free(INI_SCAN_DIR) || !dir.join("php.ini").is_file() {
         return Vec::new();
     }
-    vec![(INI_SCAN_DIR, dir.join("conf.d")), (INI_DIR, dir)]
+    vec![
+        (
+            PHP_DIR_ENV,
+            paths.versions_dir().join("php").join(version.to_string()),
+        ),
+        (INI_SCAN_DIR, dir.join("conf.d")),
+        (INI_DIR, dir),
+    ]
 }
 
 #[cfg(unix)]

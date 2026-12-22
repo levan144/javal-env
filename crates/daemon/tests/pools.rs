@@ -62,11 +62,12 @@ fn fake(args: &[String]) -> ! {
     // `php-cgi -c <ini> -m`: cannot load the extension `broken`.
     if args.iter().any(|a| a == "-m") {
         let ini = args.iter().position(|a| a == "-c").expect("-c") + 1;
-        if std::fs::read_to_string(&args[ini])
-            .expect("ini")
-            .contains("broken")
-        {
-            println!("Warning: PHP Startup: Unable to load dynamic library 'broken' (tried: x)");
+        let text = std::fs::read_to_string(&args[ini]).expect("ini");
+        for line in text.lines().filter(|l| l.starts_with("extension =")) {
+            match line.split('"').nth(1).expect("quoted") {
+                "broken" => println!("Warning: PHP Startup: broken: Unable to initialize module"),
+                name => println!("{name}"),
+            }
         }
         std::process::exit(0);
     }
@@ -291,7 +292,7 @@ async fn php_settings_restart_their_pool() {
     let change = json!({"php": "8.3", "memory_mb": 64, "extensions": {"broken": true}});
     let e = call(&state, method::PHP_SET, change).await.error;
     let e = e.expect("refused").message;
-    assert!(e.contains("Unable to load dynamic library 'broken'"), "{e}");
+    assert!(e.contains("broken: Unable to initialize"), "{e}");
     let after = (pid().await, std::fs::read_to_string(&ini).expect("ini"));
     assert_eq!(after, before);
 

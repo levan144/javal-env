@@ -483,6 +483,10 @@ pub fn load_all(dir: &Path) -> Result<Vec<Site>, SiteError> {
     Ok(out)
 }
 
+/// Folder of the PHP version that runs, for the `php.ini` all patch releases
+/// of a minor version share.
+pub const PHP_DIR_ENV: &str = "JAVAL_ENV_PHP_DIR";
+
 /// Name of the PHP pool for a version: `php-8.3` (one pool per minor).
 pub fn pool_name(v: &Version) -> String {
     let p = v.parts();

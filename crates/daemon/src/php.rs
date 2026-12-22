@@ -17,7 +17,7 @@ use javal_env_core::config::PhpSettings;
 use javal_env_core::paths::Paths;
 use javal_env_core::resolve::find_executable;
 use javal_env_core::rpc::{PhpExtension, PhpInfo, PhpSetParams};
-use javal_env_core::site::slashes;
+use javal_env_core::site::{PHP_DIR_ENV, slashes};
 use javal_env_core::version::{Version, installed_versions};
 use tracing::{info, warn};
 
@@ -169,12 +169,10 @@ fn managed_ini(paths: &Paths, pool: &Pool, settings: &PhpSettings) -> String {
         post = upload + 8,
         seconds = settings.max_seconds.unwrap_or(MAX_SECONDS),
     );
-    let ext = pool.version_dir.join("ext");
-    if ext.is_dir() {
-        s.push_str(&format!(
-            "extension_dir = \"{}\"\n",
-            slashes(&ext.to_string_lossy())
-        ));
+    // Whoever starts PHP names its folder: the command line may run another
+    // patch release than the pool, with its own files.
+    if pool.version_dir.join("ext").is_dir() {
+        s.push_str(&format!("extension_dir = \"${{{PHP_DIR_ENV}}}/ext\"\n"));
     }
     for (name, load) in installed_extensions(paths, pool) {
         if !is_on(settings, &name) {
@@ -349,6 +347,7 @@ pub(crate) async fn check(paths: &Paths, change: &Change) -> Result<()> {
         .arg(&ini)
         .args(["-d", "html_errors=0", "-m"])
         .env("PHP_INI_SCAN_DIR", conf_d(paths, pool))
+        .env(PHP_DIR_ENV, &pool.version_dir)
         .current_dir(dir.path())
         .stdin(std::process::Stdio::null());
     crate::process::prepare(&mut cmd);
@@ -357,24 +356,43 @@ pub(crate) async fn check(paths: &Paths, change: &Change) -> Result<()> {
         .map_err(|_| InstallError::Failed("PHP did not answer with the new extensions".into()))?
         .map_err(failed)?;
     let said = [out.stdout, out.stderr].concat();
-    match refused(&String::from_utf8_lossy(&said), &change.new) {
-        Some(why) => Err(InstallError::Failed(format!("nothing changed: {why}"))),
-        None if !out.status.success() => Err(InstallError::Failed(format!(
-            "nothing changed: PHP {} does not run with {}",
-            pool.version,
-            change.new.join(", ")
-        ))),
+    let said = String::from_utf8_lossy(&said);
+    match change.new.iter().find(|name| !is_loaded(&said, name)) {
         None => Ok(()),
+        Some(name) => Err(InstallError::Failed(format!(
+            "nothing changed: PHP {} does not load {name}: {}",
+            pool.version,
+            complaint(&said, name)
+        ))),
     }
 }
 
-/// What PHP says about an extension of `new` that it cannot load.
-fn refused(said: &str, new: &[String]) -> Option<String> {
-    const SIGNS: [&str; 2] = ["Unable to load dynamic library", "Failed loading"];
+/// Whether `php -m` lists the extension.
+fn is_loaded(said: &str, extension: &str) -> bool {
+    let module = match extension {
+        "opcache" => "Zend OPcache",
+        // One file per version of the program it talks to: `oci8_19`.
+        e => e
+            .rsplit_once('_')
+            .filter(|(_, n)| n.bytes().all(|b| b.is_ascii_digit()))
+            .map_or(e, |(module, _)| module),
+    };
     said.lines()
-        .filter_map(|l| SIGNS.iter().find_map(|s| l.find(s)).map(|at| &l[at..]))
-        .find(|l| new.iter().any(|n| l.contains(n.as_str())))
-        .map(|l| l.trim().to_owned())
+        .map(str::trim)
+        .any(|l| l.eq_ignore_ascii_case(module))
+}
+
+/// What PHP says about an extension that it does not load.
+fn complaint<'a>(said: &'a str, extension: &str) -> &'a str {
+    let warnings = || {
+        said.lines().map(str::trim).filter(|l| {
+            l.contains("Warning") || l.contains("Failed loading") || l.contains("Error")
+        })
+    };
+    warnings()
+        .find(|l| l.contains(extension))
+        .or_else(|| warnings().next())
+        .unwrap_or("it gives no reason")
 }
 
 /// Save a change and write the `php.ini` from it.
@@ -418,10 +436,15 @@ pub(crate) fn save(paths: &Paths, change: &Change) -> Result<()> {
     Ok(())
 }
 
-/// Why `tool` cannot be removed: it is an extension that is on.
-pub(crate) fn extension_in_use(paths: &Paths, tool: &str) -> Option<String> {
+/// Why a version of `tool` cannot be removed: PHP loads its extension.
+pub(crate) fn extension_in_use(paths: &Paths, tool: &str, version: &str) -> Option<String> {
     let (minor, name) = tool.strip_prefix(POOL_PREFIX)?.split_once('-')?;
-    let on = settings(paths, minor).is_ok_and(|s| is_on(&s, name));
+    let pool = sites::pool_by_name(paths, &format!("{POOL_PREFIX}{minor}")).ok()?;
+    let dir = paths.versions_dir().join(tool).join(version);
+    let loads = installed_extensions(paths, &pool)
+        .get(name)
+        .is_some_and(|file| Path::new(file).starts_with(slashes(&dir.to_string_lossy())));
+    let on = loads && settings(paths, minor).is_ok_and(|s| is_on(&s, name));
     on.then(|| {
         format!("PHP {minor} uses {name}; turn it off first with `jve php {minor} --off {name}`")
     })
@@ -530,9 +553,13 @@ mod tests {
                 ("xdebug", true, true)
             ]
         );
-        assert!(extension_in_use(&paths, "php-8.4-xdebug").is_some());
-        assert!(extension_in_use(&paths, "php-8.3-xdebug").is_none());
-        assert!(extension_in_use(&paths, "php").is_none());
+        assert!(text.contains("extension_dir = \"${JAVAL_ENV_PHP_DIR}/ext\""));
+        assert!(extension_in_use(&paths, "php-8.4-xdebug", "3.10.1").is_some());
+        assert!(extension_in_use(&paths, "php-8.4-xdebug", "3.9.0").is_none());
+        assert!(extension_in_use(&paths, "php", "8.4.2").is_none());
+        // Its PHP is gone, so nothing uses it.
+        fs::remove_dir_all(&pool.version_dir).expect("remove");
+        assert!(extension_in_use(&paths, "php-8.4-xdebug", "3.10.1").is_none());
     }
 
     #[test]
@@ -555,13 +582,17 @@ mod tests {
     }
 
     #[test]
-    fn finds_what_php_refuses() {
-        let new = ["redis".to_owned()];
-        let said = "PHP Warning:  PHP Startup: Unable to load dynamic library 'redis' (tried: a)\n";
-        let why = refused(said, &new).expect("refused");
-        assert!(why.starts_with("Unable to load"), "{why}");
-        // Another extension's old trouble does not stop this one.
-        assert_eq!(refused(said, &["intl".to_owned()]), None);
-        assert_eq!(refused("[PHP Modules]\nredis\n", &new), None);
+    fn finds_what_php_does_not_load() {
+        let said = "Warning: PHP Startup: Unable to load dynamic library 'pdo_pgsql' (tried: a)\n\
+             Warning: PHP Startup: redis: Unable to initialize module\n\
+             [PHP Modules]\npgsql\nPDO_Firebird\noci8\n\n[Zend Modules]\nXdebug\nZend OPcache\n";
+        // Another extension's trouble does not stop this one.
+        for on in ["pgsql", "pdo_firebird", "oci8_19", "xdebug", "opcache"] {
+            assert!(is_loaded(said, on), "{on}");
+        }
+        assert!(!is_loaded(said, "pdo_pgsql"));
+        assert!(!is_loaded(said, "redis"));
+        assert!(complaint(said, "redis").contains("redis: Unable to initialize"));
+        assert_eq!(complaint("[PHP Modules]\n", "redis"), "it gives no reason");
     }
 }

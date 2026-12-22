@@ -458,7 +458,7 @@ async fn handle(req: Request, state: &State) -> Response {
                         )),
                     );
                 }
-                if let Some(why) = php::extension_in_use(&state.paths, &p.tool) {
+                if let Some(why) = php::extension_in_use(&state.paths, &p.tool, &p.version) {
                     return respond(req.id, Err(RpcError::new(code::INVALID_PARAMS, why)));
                 }
                 let paths = state.paths.clone();

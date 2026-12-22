@@ -119,7 +119,11 @@ fn php_gets_the_ini_of_its_version() {
     let home = tmp.path();
     let php = home.join("data/versions/php/8.4.2/php");
     fake_binary(&php);
-    fs::write(&php, "#!/bin/sh\necho \"$PHPRC|$PHP_INI_SCAN_DIR\"\n").expect("php");
+    fs::write(
+        &php,
+        "#!/bin/sh\necho \"$PHPRC|$PHP_INI_SCAN_DIR|$JAVAL_ENV_PHP_DIR\"\n",
+    )
+    .expect("php");
     let shim = shim_as(home, "php");
     let said = |phprc: Option<&Path>| {
         let mut cmd = Command::new(&shim);
@@ -133,18 +137,22 @@ fn php_gets_the_ini_of_its_version() {
         let out = output(&mut cmd);
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     };
-    assert_eq!(said(None), "|", "the daemon wrote no php.ini yet");
+    assert_eq!(said(None), "||", "the daemon wrote no php.ini yet");
 
     let services = home.join("data/services");
     let dir = services.join("php-8.4");
     fs::create_dir_all(&dir).expect("mkdir");
     fs::write(dir.join("php.ini"), "").expect("ini");
-    let ours = format!("{0}|{0}/conf.d", dir.display());
+    let ours = format!(
+        "{0}|{0}/conf.d|{1}",
+        dir.display(),
+        php.parent().expect("folder").display()
+    );
     assert_eq!(said(None), ours);
     assert_eq!(
         said(Some(&services.join("php-8.3"))),
         ours,
         "started by a script of another version"
     );
-    assert_eq!(said(Some(Path::new("/etc/php"))), "/etc/php|");
+    assert_eq!(said(Some(Path::new("/etc/php"))), "/etc/php||");
 }

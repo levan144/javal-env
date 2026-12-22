@@ -803,6 +803,10 @@ pub fn pool_specs(paths: &Paths, pool: &Pool) -> Result<Vec<ServiceSpec>> {
                 // One process per port; the pool is the processes.
                 ("PHP_FCGI_CHILDREN".into(), "0".into()),
                 (
+                    site::PHP_DIR_ENV.into(),
+                    pool.version_dir.to_string_lossy().into_owned(),
+                ),
+                (
                     "PHP_INI_SCAN_DIR".into(),
                     conf_d.to_string_lossy().into_owned(),
                 ),

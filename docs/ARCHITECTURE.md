@@ -858,15 +858,16 @@ daemon writes `services/php-8.4/php.ini` from it at every start, install, remova
   named `php-<minor>-<extension>` (`php-8.4-xdebug`), whose archive holds the library file at
   its root. So a new one needs a registry entry and no code. Turning it on installs it.
 - **`php.set`** (`PhpSetParams`; returns `PhpInfo`) first runs `php-cgi -m` with the new
-  extensions; one that does not load is refused with PHP's own message and nothing is saved.
+  extensions; one that PHP does not list is refused with its message and nothing is saved.
   Then it saves, writes the file and restarts the version's running workers. `php.list`
   shows every installed minor version.
 - **Command line.** The shim points `php` to the same files (`PHPRC`, `PHP_INI_SCAN_DIR`),
   unless the user set these variables, so Composer and Artisan see the extensions the sites
-  have.
+  have. `extension_dir` is `${JAVAL_ENV_PHP_DIR}/ext`, which the shim and the pool set,
+  because a project may pin another patch release than the pool runs.
 - **Xdebug** is an extension with fixed settings: it debugs only requests that ask for it
   (`start_with_request = trigger`) and connects to `127.0.0.1:9003`.
-- **Web servers** set no limits of their own: Nginx's 1 MB body limit is off, and both wait
+- **Web servers** set no limits of their own: the body limits of Nginx (1 MB) and Apache (1 GB) are off, and both wait
   an hour for PHP, which also lets a page stop at a breakpoint.
 - CLI `jve php [version] [--memory --upload --time --on --off]`; MCP `php_settings` (read)
   and `set_php_settings` (change); app: the settings button of a PHP version on Services.
