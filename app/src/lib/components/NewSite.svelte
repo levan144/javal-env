@@ -21,9 +21,14 @@
   let looking: Promise<void> = Promise.resolve();
   /** The name we suggested; replaced with the folder unless the user edits it. */
   let suggested = "";
-  /** Until the user picks: the newest PHP, or off for a project without any. */
+  /** The project folder we replaced with its public part; typed again, it stays. */
+  let replaced = "";
+  /**
+   * The newest PHP until the user picks. Also for plain HTML: with PHP off, a
+   * PHP file somewhere below would be sent to the browser as text.
+   */
   let phpPicked = $state(false);
-  const phpChoice = $derived(phpPicked ? form.php : found?.kind && !found.php ? "" : (php[0] ?? ""));
+  const phpChoice = $derived(phpPicked ? form.php : (php[0] ?? ""));
 
   const nameOk = $derived(form.name === "" || isSiteName(form.name));
   // Adding a name again would replace that site without a word.
@@ -56,7 +61,10 @@
       const d = await (await daemon()).call<SiteDetected>("sites.detect", { folder });
       if (mine !== look) return;
       found = d;
-      form.root = d.root;
+      if (d.root !== folder && replaced !== folder) {
+        form.root = d.root;
+        replaced = folder;
+      }
       if (d.name && (!form.name || form.name === suggested)) form.name = suggested = d.name;
     } catch {
       // A help, not a check: adding says what is wrong with the folder.
@@ -74,7 +82,13 @@
     saving = true;
     error = null;
     // A folder typed just now: serve its public part, not the whole project.
+    const name = form.name;
     await looking;
+    // It may have suggested another name, even one that is taken.
+    if (!ready || form.name !== name) {
+      saving = false;
+      return;
+    }
     const params: SiteAddParams =
       form.kind === "app"
         ? { name: form.name, root: "", proxy: parsePort(form.port) ?? undefined }
@@ -124,7 +138,7 @@
             <span>{found.label} project. It runs its own server.</span>
             <button type="button" class="link" onclick={() => useApp(port)}>Use port {port}</button>
           {:else if found?.label}
-            <span>{found.label}{found.php ? " project" : ""}.{found.root === found.folder ? "" : ` Only its ${found.root.split(/[\\/]/).pop()} folder is served.`}</span>
+            <span>{found.label}{found.php ? " project" : ""}.{found.root === found.folder ? "" : form.root.trim() !== found.root ? " All of it is served, private files too." : ` Only its ${found.root.split(/[\\/]/).pop()} folder is served.`}</span>
           {:else}
             <span>Choose the project folder. Javal Env finds the part to serve.</span>
           {/if}

@@ -70,7 +70,9 @@
     // For a project, serve its public folder and never the files around it.
     const found = await (await daemon()).call<SiteDetected>("sites.detect", { folder: dir }).catch(() => null);
     const next = found?.root ?? dir;
-    if (next !== root) {
+    if (next === root) {
+      toast("ok", dir === root ? "The site already serves this folder" : `The site already serves the public part of this project: ${root}`);
+    } else {
       await call<SiteInfo>("sites.update", { name, root: next }, (s) => `${s.domain} serves the new folder`);
     }
   }

@@ -8,6 +8,12 @@ use std::path::{Path, PathBuf};
 /// Largest `package.json` read; a real one is a few KB.
 const PACKAGE_MAX: u64 = 1 << 20;
 
+/// Names of a folder looked at in search of PHP files.
+const NAMES_MAX: usize = 2000;
+
+/// Folders that a project serves or builds into, which say nothing about it.
+const GENERIC: [&str; 6] = ["public", "web", "htdocs", "public_html", "www", "dist"];
+
 /// A project recognised by files that only its framework has.
 struct Rule {
     id: &'static str,
@@ -32,7 +38,8 @@ const fn rule(
     }
 }
 
-/// First match wins, so the plain PHP rules come last. A framework is one
+/// First match wins, so the plain PHP rules come last, and a project with an
+/// `index.php` of its own is served as it is. A framework is one
 /// line here.
 const PHP: &[Rule] = &[
     rule(
@@ -76,8 +83,8 @@ const PHP: &[Rule] = &[
         &["administrator/index.php", "libraries/src/Version.php"],
         "",
     ),
-    rule("php", "PHP", &["public/index.php"], "public"),
     rule("php", "PHP", &["index.php"], ""),
+    rule("php", "PHP", &["public/index.php"], "public"),
 ];
 
 /// Node frameworks by the package that marks them, with the port their dev
@@ -139,11 +146,26 @@ pub fn detect(dir: &Path) -> Project {
         (Some(kind), Some(label), Some(port))
     } else if dir.join("manage.py").is_file() {
         (Some("django"), Some("Django"), Some(8000))
+    } else if has_php_files(dir) {
+        // Without PHP a web server would send their source.
+        return Project {
+            php: true,
+            ..plain(dir, Some("php"), Some("PHP"), None)
+        };
     } else if dir.join("index.html").is_file() {
         (Some("static"), Some("Static files"), None)
     } else {
         (None, None, None)
     };
+    plain(dir, kind, label, port)
+}
+
+fn plain(
+    dir: &Path,
+    kind: Option<&'static str>,
+    label: Option<&'static str>,
+    port: Option<u16>,
+) -> Project {
     Project {
         folder: dir.to_owned(),
         root: dir.to_owned(),
@@ -152,6 +174,18 @@ pub fn detect(dir: &Path) -> Project {
         php: false,
         port,
     }
+}
+
+/// Whether PHP files lie directly in `dir`. Looks at a bounded number of
+/// names: a folder of uploads can hold very many.
+fn has_php_files(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|names| {
+        names.take(NAMES_MAX).flatten().any(|e| {
+            Path::new(&e.file_name())
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("php"))
+        })
+    })
 }
 
 fn matches(dir: &Path, r: &Rule) -> bool {
@@ -210,10 +244,17 @@ fn port_flag(script: &str) -> Option<u16> {
     None
 }
 
-/// A site name from a folder name: `My Shop` gives `my-shop`. None when no
-/// letter or digit of it can be used.
+/// A site name from a folder: `My Shop` gives `my-shop`, and so does
+/// `My Shop/dist`. None when no letter or digit of it can be used.
 pub fn site_name(folder: &Path) -> Option<String> {
-    let raw = folder.file_name()?.to_string_lossy().to_ascii_lowercase();
+    let own = folder
+        .ancestors()
+        .filter_map(Path::file_name)
+        .find(|n| !GENERIC.iter().any(|g| n.eq_ignore_ascii_case(g)));
+    let raw = own
+        .or_else(|| folder.file_name())?
+        .to_string_lossy()
+        .to_ascii_lowercase();
     let mut name = String::new();
     for c in raw.chars() {
         if c.is_ascii_alphanumeric() {
@@ -277,6 +318,8 @@ mod tests {
             (&["core/lib/Drupal.php", "index.php"], "drupal", ""),
             (&["public/index.php"], "php", "public"),
             (&["index.php", "index.html"], "php", ""),
+            (&["index.php", "public/index.php"], "php", ""),
+            (&["index.html", "contact.PHP"], "php", ""),
         ] {
             let files: Vec<_> = files.iter().map(|f| (*f, "")).collect();
             let dir = project(&files);
@@ -326,6 +369,9 @@ mod tests {
         for (folder, name) in [
             ("/www/My Shop", Some("my-shop")),
             ("/www/api_v2.", Some("api-v2")),
+            ("/www/My Shop/dist", Some("my-shop")),
+            ("/www/blog/Public", Some("blog")),
+            ("/www", Some("www")),
             ("/www/მაღაზია", None),
             ("/", None),
         ] {
