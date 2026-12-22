@@ -20,6 +20,7 @@ default = ["wasm"]
 wasm = ["dep:javal-env-wasm"]
 
 [dependencies]
+flate2.workspace = true
 javal-env-core = { workspace = true, features = ["ipc"] }
 javal-env-wasm = { workspace = true, optional = true }
 anyhow.workspace = true

@@ -9,6 +9,12 @@ export function memory(bytes: number): string {
   return memoryParts(bytes).join(" ");
 }
 
+/** Name offered for a database's dump: `shop-2026-12-22.sql`. */
+export function dumpName(database: string, day: Date): string {
+  const two = (n: number) => `${n}`.padStart(2, "0");
+  return `${database}-${day.getFullYear()}-${two(day.getMonth() + 1)}-${two(day.getDate())}.sql`;
+}
+
 /** `0.0%`, one decimal. */
 export function percent(n: number): string {
   return `${n.toFixed(1)}%`;

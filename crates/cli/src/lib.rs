@@ -18,17 +18,17 @@ use javal_env_core::paths::Paths;
 use javal_env_core::registry::{SignatureFile, key_id, sign};
 use javal_env_core::resolve::resolve_binary;
 use javal_env_core::rpc::{
-    ActionResult, AvailableResult, DbCreateParams, DbCredentials, DbPasswordParams, Event,
-    HostsStatus, InstallParams, InstallResult, InstalledResult, LogsParams, LogsResult,
-    ModuleActions, ModuleInfo, ModuleParams, ModuleSettings, ModuleSettingsPatch, ModulesResult,
-    OnDemandParams, PhpInfo, PhpResult, PhpSetParams, PluginIdParams, PluginInfo,
-    PluginInstallLocalParams, PluginInstallParams, PluginRemoveParams, PluginSourceAddParams,
-    PluginSourceRemoveParams, PluginSourcesResult, PluginsAvailableResult, PluginsResult,
-    ProxyStatus, RemoveParams, RunActionParams, ServiceInfo, ServiceParams, ServiceVersionParams,
-    ServicesResult, Settings, SettingsPatch, SiteAddParams, SiteConfig, SiteDetectParams,
-    SiteDetected, SiteInfo, SiteParams, SiteRemoved, SiteRoutesParams, SiteRulesParams,
-    SiteUpdateParams, SitesResult, StatusResult, TlsStatus, ToolFilter, TopicsParams, method,
-    topic,
+    ActionResult, AvailableResult, DbCreateParams, DbCredentials, DbExportParams, DbExported,
+    DbImportParams, DbImported, DbListResult, DbPasswordParams, Event, HostsStatus, InstallParams,
+    InstallResult, InstalledResult, LogsParams, LogsResult, ModuleActions, ModuleInfo,
+    ModuleParams, ModuleSettings, ModuleSettingsPatch, ModulesResult, OnDemandParams, PhpInfo,
+    PhpResult, PhpSetParams, PluginIdParams, PluginInfo, PluginInstallLocalParams,
+    PluginInstallParams, PluginRemoveParams, PluginSourceAddParams, PluginSourceRemoveParams,
+    PluginSourcesResult, PluginsAvailableResult, PluginsResult, ProxyStatus, RemoveParams,
+    RunActionParams, ServiceInfo, ServiceParams, ServiceVersionParams, ServicesResult, Settings,
+    SettingsPatch, SiteAddParams, SiteConfig, SiteDetectParams, SiteDetected, SiteInfo, SiteParams,
+    SiteRemoved, SiteRoutesParams, SiteRulesParams, SiteUpdateParams, SitesResult, StatusResult,
+    TlsStatus, ToolFilter, TopicsParams, method, topic,
 };
 use serde_json::Value;
 
@@ -389,6 +389,21 @@ enum DbCmd {
         #[arg(long, requires = "user")]
         password: Option<String>,
     },
+    /// List the databases and their sizes.
+    List,
+    /// Write a database to a file, packed when the name ends with `.gz`.
+    Export {
+        database: String,
+        /// `<database>.sql` in this folder when omitted.
+        file: Option<PathBuf>,
+        /// Write over a file that exists.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Run an SQL file (`.sql`, `.sql.gz`, or a `pg_dump -Fc` archive) in a
+    /// database, which is created when it does not exist. Tables that the
+    /// file also has are usually replaced.
+    Import { database: String, file: PathBuf },
 }
 
 #[derive(Debug, Clone, Copy, Subcommand)]
@@ -870,6 +885,55 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Db { service, action } => {
             let mut c = client(&endpoint).await?;
             let (m, p) = match action {
+                Some(DbCmd::List) => {
+                    let p = serde_json::to_value(ServiceParams { service })?;
+                    let r: DbListResult = c.call_as(method::DB_LIST, p).await?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string(&r)?);
+                    } else if r.databases.is_empty() {
+                        println!("no databases yet");
+                    }
+                    for d in r.databases.iter().filter(|_| !cli.json) {
+                        println!("{:<30} {}", d.name, human_bytes(d.size_bytes));
+                    }
+                    return Ok(ExitCode::SUCCESS);
+                }
+                Some(DbCmd::Export {
+                    database,
+                    file,
+                    replace,
+                }) => {
+                    let file = file.unwrap_or_else(|| format!("{database}.sql").into());
+                    let p = DbExportParams {
+                        service,
+                        database,
+                        file: std::path::absolute(file)?.display().to_string(),
+                        replace,
+                    };
+                    let p = serde_json::to_value(p)?;
+                    let r: DbExported = c.call_as(method::DB_EXPORT, p).await?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string(&r)?);
+                    } else {
+                        println!("wrote {} ({})", r.file, human_bytes(r.bytes));
+                    }
+                    return Ok(ExitCode::SUCCESS);
+                }
+                Some(DbCmd::Import { database, file }) => {
+                    let p = DbImportParams {
+                        service,
+                        database,
+                        file: std::path::absolute(file)?.display().to_string(),
+                    };
+                    let p = serde_json::to_value(p)?;
+                    let r: DbImported = c.call_as(method::DB_IMPORT, p).await?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string(&r)?);
+                    } else {
+                        println!("{}", imported_text(&r));
+                    }
+                    return Ok(ExitCode::SUCCESS);
+                }
                 None => (
                     method::DB_CREDENTIALS,
                     serde_json::to_value(ServiceParams { service })?,
@@ -2079,6 +2143,19 @@ fn version_text(s: &ServiceInfo) -> String {
     }
 }
 
+/// The answer of `jve db <service> import`.
+fn imported_text(r: &DbImported) -> String {
+    let made = if r.created { " (new)" } else { "" };
+    match r.tables {
+        0 => format!(
+            "imported, but {}{made} has no tables: the file may name another database",
+            r.database
+        ),
+        1 => format!("imported: {}{made} has 1 table", r.database),
+        n => format!("imported: {}{made} has {n} tables", r.database),
+    }
+}
+
 /// One version of `jve php`.
 fn php_text(p: &PhpInfo) -> String {
     let names = |on: bool| {
@@ -2419,6 +2496,30 @@ mod tests {
             Cmd::Db { action: Some(DbCmd::Create { database, password: Some(_), .. }), .. }
                 if database == "shop"
         ));
+        let c = Cli::try_parse_from(["jve", "db", "mariadb", "export", "shop"]).expect("export");
+        assert!(matches!(
+            c.command,
+            Cmd::Db {
+                action: Some(DbCmd::Export {
+                    file: None,
+                    replace: false,
+                    ..
+                }),
+                ..
+            }
+        ));
+        let c = Cli::try_parse_from(["jve", "db", "mariadb", "import", "shop", "a.sql"]);
+        assert!(matches!(
+            c.expect("import").command,
+            Cmd::Db { action: Some(DbCmd::Import { database, .. }), .. } if database == "shop"
+        ));
+        let done = |tables| DbImported {
+            database: "shop".into(),
+            created: true,
+            tables,
+        };
+        assert_eq!(imported_text(&done(2)), "imported: shop (new) has 2 tables");
+        assert!(imported_text(&done(0)).contains("another database"));
         // A password without a user has nobody to belong to.
         assert!(
             Cli::try_parse_from(["jve", "db", "mariadb", "create", "x", "--password", "p"])

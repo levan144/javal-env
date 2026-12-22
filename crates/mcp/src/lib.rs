@@ -77,7 +77,7 @@ impl std::str::FromStr for Level {
 
 /// Level each tool needs. A tool missing here needs [`Level::Full`], so a
 /// new tool is never offered at a lower level by mistake.
-const NEEDS: [(&str, Level); 49] = [
+const NEEDS: [(&str, Level); 52] = [
     ("status", Level::Read),
     ("list_services", Level::Read),
     ("service_logs", Level::Read),
@@ -101,6 +101,7 @@ const NEEDS: [(&str, Level); 49] = [
     ("set_service_on_demand", Level::Change),
     ("set_service_version", Level::Change),
     ("php_settings", Level::Read),
+    ("list_databases", Level::Read),
     ("set_php_settings", Level::Change),
     ("add_site", Level::Change),
     ("remove_site", Level::Change),
@@ -115,6 +116,8 @@ const NEEDS: [(&str, Level); 49] = [
     ("run_module_action", Level::Change),
     ("inspect_plugin_folder", Level::Change),
     ("set_database_password", Level::Full),
+    ("export_database", Level::Full),
+    ("import_database", Level::Full),
     // Apache rules can start programs (piped logs).
     ("set_site_config", Level::Full),
     ("remove_version", Level::Full),
@@ -232,6 +235,21 @@ pub struct ServiceVersionArg {
     /// An installed version or the start of one (`11.4`); `latest` for the
     /// newest installed.
     pub version: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DatabaseServiceArg {
+    /// `mariadb` or `postgresql`.
+    pub service: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DatabaseFileArg {
+    /// `mariadb` or `postgresql`.
+    pub service: String,
+    pub database: String,
+    /// Full path of the file.
+    pub file: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1727,6 +1745,64 @@ impl JavalEnvMcp {
             };
             Ok((v, keep))
         })
+        .await
+    }
+
+    #[tool(
+        description = "Names and sizes of the databases in MariaDB or PostgreSQL. Starts the server when it sleeps.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn list_databases(
+        &self,
+        Parameters(a): Parameters<DatabaseServiceArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.simple(
+            "list_databases",
+            method::DB_LIST,
+            json!({ "service": a.service }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Write a database to a new SQL file on this computer (.sql, or .sql.gz for a packed one). A file that exists is not replaced.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn export_database(
+        &self,
+        Parameters(a): Parameters<DatabaseFileArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.simple(
+            "export_database",
+            method::DB_EXPORT,
+            json!({ "service": a.service, "database": a.database, "file": a.file }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Run an SQL file (.sql, .sql.gz, or a pg_dump -Fc archive) in a database, which is created when it does not exist. Tables the file also has are usually replaced, and the SQL runs with the superuser's rights: ask the user first, and export the database when it holds anything.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn import_database(
+        &self,
+        Parameters(a): Parameters<DatabaseFileArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.simple(
+            "import_database",
+            method::DB_IMPORT,
+            json!({ "service": a.service, "database": a.database, "file": a.file }),
+        )
         .await
     }
 

@@ -133,7 +133,15 @@ mariadb -h 127.0.0.1 -P 3307 -u root -p
 Port 3307, reachable only from this machine. The first start gives `root` a random
 password; `jve db mariadb` shows it, `jve db mariadb password [NEW]` changes it (run before
 the first start, it sets the password the database is created with), and
-`jve db mariadb create shop --user shop` makes a database with its own user. Own settings go in
+`jve db mariadb create shop --user shop` makes a database with its own user.
+
+```sh
+jve db mariadb list                        # databases and their size
+jve db mariadb export shop                 # shop.sql here, or name a .sql or .sql.gz file
+jve db mariadb import shop dump.sql.gz     # makes the database when it is new
+```
+
+Import only files you trust: SQL written for harm can do anything on the server. Own settings go in
 `services\mariadb\conf.d\custom.cnf` under the data folder.
 
 ### PostgreSQL
@@ -147,7 +155,8 @@ psql -h 127.0.0.1 -U postgres
 ```
 
 Port 5432, reachable only from this machine. The first start gives `postgres` a random
-password; `jve db postgresql` shows it; `password` and `create` work as for MariaDB. Own
+password; `jve db postgresql` shows it; the other `jve db`
+commands work as for MariaDB, and `import` also takes `pg_dump -Fc` files. Own
 settings go in `services\postgresql\conf.d\custom.conf` under the data folder.
 
 ### phpMyAdmin

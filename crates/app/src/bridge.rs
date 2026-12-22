@@ -349,6 +349,8 @@ mod tests {
             "sites.add",
             "services.restart",
             "db.create",
+            "db.export",
+            "db.import",
             "versions.install",
             "list",
         ] {

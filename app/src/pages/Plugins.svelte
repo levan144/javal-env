@@ -16,7 +16,7 @@
   } from "@lucide/svelte";
   import ModuleActions from "../lib/components/ModuleActions.svelte";
   import PluginSettings from "../lib/components/PluginSettings.svelte";
-  import { daemon } from "../lib/daemon";
+  import { confirmed, daemon } from "../lib/daemon";
   import { PLUGIN_CATEGORIES, filterAvailable, permissionLines, sourceLabel } from "../lib/plugins";
   import { errorText, refreshServices, toast } from "../lib/state.svelte";
   import type {
@@ -196,7 +196,7 @@
   }
 
   async function removeSource(s: PluginSourceInfo) {
-    if (!confirm(`Remove the source ${s.name}? Plugins installed from it stay, but get no updates.`)) return;
+    if (!(await confirmed(`Remove the source ${s.name}? Plugins installed from it stay, but get no updates.`))) return;
     try {
       const d = await daemon();
       sources = (await d.call<{ sources: PluginSourceInfo[] }>("plugins.sources.remove", { source: s.url })).sources;

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Download, LoaderCircle, Trash2, TriangleAlert } from "@lucide/svelte";
   import Switch from "../lib/components/Switch.svelte";
-  import { daemon } from "../lib/daemon";
+  import { confirmed, daemon } from "../lib/daemon";
   import { errorText, refreshServices, refreshSites, toast } from "../lib/state.svelte";
   import type { AvailableResult, InstallResult, ModuleInfo } from "../lib/types";
 
@@ -114,8 +114,8 @@
     });
   }
 
-  function remove(m: ModuleInfo, version: string) {
-    if (!confirm(`Remove ${m.name} ${version}? Its files are deleted; your data and sites stay.`)) return;
+  async function remove(m: ModuleInfo, version: string) {
+    if (!(await confirmed(`Remove ${m.name} ${version}? Its files are deleted; your data and sites stay.`))) return;
     void run(m, `Removing ${version}`, async () => {
       const d = await daemon();
       await d.call("versions.remove", { tool: m.tool, version });

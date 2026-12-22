@@ -34,7 +34,7 @@ const MAX_NAME: usize = 63;
 const LOOPBACK: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     MariaDb,
     Postgres,
 }
@@ -56,12 +56,49 @@ impl Kind {
 }
 
 /// A running database server and how to reach it.
-struct Server {
-    service: String,
-    kind: Kind,
+pub(crate) struct Server {
+    pub service: String,
+    pub kind: Kind,
     client: PathBuf,
     port: u16,
     state: PathBuf,
+}
+
+impl Server {
+    /// Another program of the installed version, by its names from new to old.
+    pub fn program(&self, names: &[&str]) -> Result<PathBuf> {
+        let dir = self.client.parent().unwrap_or(Path::new(""));
+        names
+            .iter()
+            .find_map(|n| find_executable(dir, n))
+            .ok_or_else(|| InstallError::NotFound(format!("{} has no {}", dir.display(), names[0])))
+    }
+
+    /// `program` signed in as the superuser. The password goes through the
+    /// environment, never the command line.
+    pub fn command(&self, program: &Path) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new(program);
+        let password = match self.kind {
+            Kind::MariaDb => {
+                cmd.args(["--no-defaults", "--protocol=TCP", "--host=127.0.0.1"])
+                    .arg(format!("--port={}", self.port))
+                    .arg("--user=root");
+                "MYSQL_PWD"
+            }
+            Kind::Postgres => {
+                cmd.args(["-h", "127.0.0.1", "-U", "postgres", "-w", "-p"])
+                    .arg(self.port.to_string())
+                    .env("PGCONNECT_TIMEOUT", "5");
+                "PGPASSWORD"
+            }
+        };
+        match dbauth::read(&self.state) {
+            Some(p) => cmd.env(password, p),
+            None => cmd.env_remove(password),
+        };
+        crate::process::prepare(&mut cmd);
+        cmd
+    }
 }
 
 fn kind_of(service: &str) -> Result<(Kind, String, u16)> {
@@ -86,7 +123,7 @@ fn kind_of(service: &str) -> Result<(Kind, String, u16)> {
 }
 
 /// The running server behind `service`, with its client program.
-async fn server(paths: &Paths, sup: &Supervisor, service: &str) -> Result<Server> {
+pub(crate) async fn server(paths: &Paths, sup: &Supervisor, service: &str) -> Result<Server> {
     let (kind, tool, port) = kind_of(service)?;
     let info = crate::services::get(paths, sup, service).await?;
     if info.status != "running" {
@@ -151,7 +188,10 @@ fn check_not_reserved(what: &str, name: &str, reserved: &[&str]) -> Result<()> {
     Ok(())
 }
 
-const RESERVED_DATABASES: &[&str] = &[
+/// Makes `psql` end at the first error, with a status that says so.
+pub(crate) const STOP_ON_ERROR: [&str; 2] = ["-v", "ON_ERROR_STOP=1"];
+
+pub(crate) const RESERVED_DATABASES: &[&str] = &[
     "mysql",
     "information_schema",
     "performance_schema",
@@ -163,52 +203,29 @@ const RESERVED_DATABASES: &[&str] = &[
 const RESERVED_USERS: &[&str] = &["root", "postgres", "mysql", "public"];
 
 /// Run `sql` as the superuser and return what the client printed.
-async fn run_sql(server: &Server, sql: &str) -> Result<String> {
-    let password = dbauth::read(&server.state);
-    let port = server.port.to_string();
-    let mut cmd = tokio::process::Command::new(&server.client);
+pub(crate) async fn run_sql(server: &Server, sql: &str) -> Result<String> {
+    let database = match server.kind {
+        Kind::MariaDb => "mysql",
+        Kind::Postgres => "postgres",
+    };
+    run_sql_in(server, database, sql).await
+}
+
+/// [`run_sql`] in `database`, a checked name.
+pub(crate) async fn run_sql_in(server: &Server, database: &str, sql: &str) -> Result<String> {
+    let mut cmd = server.command(&server.client);
     match server.kind {
-        Kind::MariaDb => {
-            cmd.args([
-                "--no-defaults",
-                "--protocol=TCP",
-                "--host=127.0.0.1",
-                &format!("--port={port}"),
-                "--user=root",
-                "--connect-timeout=5",
-                "--batch",
-                "--skip-column-names",
-            ]);
-            match &password {
-                Some(p) => cmd.env("MYSQL_PWD", p),
-                None => cmd.env_remove("MYSQL_PWD"),
-            };
-        }
-        Kind::Postgres => {
-            cmd.args([
-                "-h",
-                "127.0.0.1",
-                "-p",
-                &port,
-                "-U",
-                "postgres",
-                "-d",
-                "postgres",
-                "-X",
-                "-q",
-                "-t",
-                "-A",
-                "-w",
-                "-v",
-                "ON_ERROR_STOP=1",
-            ])
-            .env("PGCONNECT_TIMEOUT", "5");
-            match &password {
-                Some(p) => cmd.env("PGPASSWORD", p),
-                None => cmd.env_remove("PGPASSWORD"),
-            };
-        }
-    }
+        Kind::MariaDb => cmd.args([
+            "--connect-timeout=5",
+            "--batch",
+            "--skip-column-names",
+            "--",
+            database,
+        ]),
+        Kind::Postgres => cmd
+            .args(["-d", database, "-X", "-q", "-t", "-A"])
+            .args(STOP_ON_ERROR),
+    };
     run_client(cmd, &server.client, &server.service, sql, SQL_TIMEOUT).await
 }
 
@@ -220,26 +237,9 @@ pub(crate) async fn upgrade_system_tables(
     service: &str,
 ) -> Result<()> {
     let server = server(paths, sup, service).await?;
-    let dir = server.client.parent().unwrap_or(Path::new(""));
-    let program = find_executable(dir, "mariadb-upgrade").ok_or_else(|| {
-        InstallError::NotFound(format!(
-            "{} has no mariadb-upgrade, so the system tables keep their old format",
-            dir.display()
-        ))
-    })?;
-    let mut cmd = tokio::process::Command::new(&program);
-    cmd.args([
-        "--no-defaults",
-        "--protocol=TCP",
-        "--host=127.0.0.1",
-        &format!("--port={}", server.port),
-        "--user=root",
-        "--upgrade-system-tables",
-    ]);
-    match dbauth::read(&server.state) {
-        Some(p) => cmd.env("MYSQL_PWD", p),
-        None => cmd.env_remove("MYSQL_PWD"),
-    };
+    let program = server.program(&["mariadb-upgrade"])?;
+    let mut cmd = server.command(&program);
+    cmd.arg("--upgrade-system-tables");
     run_client(cmd, &program, service, "", UPGRADE_TIMEOUT).await?;
     Ok(())
 }
@@ -254,13 +254,7 @@ async fn run_client(
 ) -> Result<String> {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+        .stderr(Stdio::piped());
     let name = program
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -285,21 +279,26 @@ async fn run_client(
         })?
         .map_err(|e| InstallError::Failed(format!("waiting for {name}: {e}")))?;
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let msg: Vec<&str> = err
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with("LINE ") && !l.starts_with('^'))
-            .take(2)
-            .collect();
         return Err(InstallError::Failed(format!(
-            "{} refused the change: {}",
+            "{} answered: {}",
             service,
-            msg.join(" / ")
+            client_error(&out.stderr)
         )));
     }
     sent.map_err(|e| InstallError::Failed(format!("sending SQL to {name}: {e}")))?;
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The first lines a client program printed about its failure.
+pub(crate) fn client_error(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("LINE ") && !l.starts_with('^'))
+        .take(2)
+        .collect();
+    lines.join(" / ")
 }
 
 /// MariaDB admin scripts start here: escapes in string literals must mean
@@ -488,6 +487,35 @@ pub async fn set_password(
     Ok(details(&server, &user, Some(password), None))
 }
 
+/// Whether the server has the database `db`, a checked name.
+pub(crate) async fn exists(server: &Server, db: &str) -> Result<bool> {
+    let sql = match server.kind {
+        Kind::MariaDb => format!(
+            "SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '{db}';\n"
+        ),
+        Kind::Postgres => format!("SELECT count(*) FROM pg_database WHERE datname = '{db}';\n"),
+    };
+    Ok(run_sql(server, &sql).await?.trim() != "0")
+}
+
+/// Create the database `db`, a checked name that does not exist.
+pub(crate) async fn create_empty(server: &Server, db: &str) -> Result<()> {
+    let sql = match server.kind {
+        Kind::MariaDb => mariadb_create_db_sql(db),
+        Kind::Postgres => postgres_create_db_sql(db, "postgres"),
+    };
+    run_sql(server, &sql).await.map(drop)
+}
+
+/// Drop the database `db`, a checked name.
+pub(crate) async fn drop_database(server: &Server, db: &str) -> Result<()> {
+    let sql = match server.kind {
+        Kind::MariaDb => format!("DROP DATABASE `{db}`;\n"),
+        Kind::Postgres => format!("DROP DATABASE \"{db}\";\n"),
+    };
+    run_sql(server, &sql).await.map(drop)
+}
+
 /// `db.create`.
 pub async fn create(paths: &Paths, sup: &Supervisor, p: DbCreateParams) -> Result<DbCredentials> {
     let (kind, _, _) = kind_of(&p.service)?;
@@ -511,13 +539,7 @@ pub async fn create(paths: &Paths, sup: &Supervisor, p: DbCreateParams) -> Resul
     };
     let server = server(paths, sup, &p.service).await?;
     let db = p.database.as_str();
-    let exists_sql = match kind {
-        Kind::MariaDb => format!(
-            "SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '{db}';\n"
-        ),
-        Kind::Postgres => format!("SELECT count(*) FROM pg_database WHERE datname = '{db}';\n"),
-    };
-    if run_sql(&server, &exists_sql).await?.trim() != "0" {
+    if exists(&server, db).await? {
         return Err(InstallError::Invalid(format!(
             "database `{db}` already exists in {}",
             p.service
@@ -538,7 +560,7 @@ pub async fn create(paths: &Paths, sup: &Supervisor, p: DbCreateParams) -> Resul
     }
     match (kind, user_pw) {
         (Kind::MariaDb, user_pw) => {
-            run_sql(&server, &mariadb_create_db_sql(db)).await?;
+            create_empty(&server, db).await?;
             if let Some((user, pw)) = user_pw {
                 let before = mariadb_hosts(&server, user).await.unwrap_or_default();
                 let mut hosts = before.clone();
@@ -578,7 +600,7 @@ pub async fn create(paths: &Paths, sup: &Supervisor, p: DbCreateParams) -> Resul
             }
         }
         (Kind::Postgres, None) => {
-            run_sql(&server, &postgres_create_db_sql(db, "postgres")).await?;
+            create_empty(&server, db).await?;
         }
     }
     Ok(match (&p.user, password) {

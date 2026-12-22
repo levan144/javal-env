@@ -1,5 +1,6 @@
 <script lang="ts">
   import { Database, ExternalLink, KeyRound, Plus, RefreshCw } from "@lucide/svelte";
+  import DatabaseList from "../lib/components/DatabaseList.svelte";
   import ServiceActions from "../lib/components/ServiceActions.svelte";
   import Secret from "../lib/components/Secret.svelte";
   import StatusDot from "../lib/components/StatusDot.svelte";
@@ -119,7 +120,7 @@
   <header class="flex items-start justify-between gap-4">
     <div>
       <h1 class="title">Databases</h1>
-      <p class="mt-1.5 text-soft">Connection details, passwords and new databases.</p>
+      <p class="mt-1.5 text-soft">Connection details, passwords, new databases, import and export.</p>
     </div>
     {#if phpMyAdmin}
       <a href={phpMyAdmin.url} target="_blank" rel="noreferrer" class="btn">
@@ -237,6 +238,10 @@
             </button>
           </div>
         </form>
+      {/if}
+
+      {#if s.status === "running"}
+        <DatabaseList service={s.name} version={created[s.name]} />
       {/if}
 
       <footer class="flex gap-2 border-t border-line px-4 py-2.5">

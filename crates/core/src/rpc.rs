@@ -79,6 +79,15 @@ pub mod method {
     /// Create a database, and optionally a user that may only use it.
     /// Params: [`super::DbCreateParams`]. Result: [`super::DbCredentials`].
     pub const DB_CREATE: &str = "db.create";
+    /// The user's databases. Params: [`super::ServiceParams`].
+    /// Result: [`super::DbListResult`].
+    pub const DB_LIST: &str = "db.list";
+    /// Write a database to a file. Params: [`super::DbExportParams`].
+    /// Result: [`super::DbExported`].
+    pub const DB_EXPORT: &str = "db.export";
+    /// Run a dump in a database. Params: [`super::DbImportParams`].
+    /// Result: [`super::DbImported`].
+    pub const DB_IMPORT: &str = "db.import";
     /// All sites with their resolved PHP version. Returns [`super::SitesResult`].
     pub const SITES_LIST: &str = "sites.list";
     /// Look at a folder before adding it as a site
@@ -861,6 +870,59 @@ pub struct DbCreateParams {
     /// (the MCP server below its `full` level).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_new_user: bool,
+}
+
+/// Result of `db.list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbListResult {
+    /// Sorted by name, without the server's own.
+    pub databases: Vec<DbInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbInfo {
+    pub name: String,
+    pub size_bytes: u64,
+}
+
+/// Params of `db.export`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DbExportParams {
+    pub service: String,
+    pub database: String,
+    /// Full path that ends with `.sql`, or `.sql.gz` for a packed file.
+    pub file: String,
+    /// Write over a file that exists; otherwise that is an error.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replace: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbExported {
+    pub file: String,
+    pub bytes: u64,
+}
+
+/// Params of `db.import`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DbImportParams {
+    pub service: String,
+    /// Created first when it does not exist.
+    pub database: String,
+    /// Full path of an SQL file, also packed with gzip, or of an archive that
+    /// `pg_dump -Fc` made.
+    pub file: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbImported {
+    pub database: String,
+    /// The database is new.
+    pub created: bool,
+    /// Tables it has now. None can mean that the dump names another database.
+    pub tables: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

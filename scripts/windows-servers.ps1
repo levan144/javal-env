@@ -146,6 +146,19 @@ echo 'php=', PHP_VERSION, ' memory=', ini_get('memory_limit'), ' soap=', (int) e
     $cli = & "$root\data\shims\php.exe" -r "echo ini_get('memory_limit'), (int) extension_loaded('mbstring');"
     Expect "$cli" "640M1"
 
+    Step "Database import and export"
+    $sql = "CREATE TABLE t (id INT PRIMARY KEY, name TEXT);`nINSERT INTO t VALUES (1, 'one'), (2, 'two');`n"
+    Set-Content -NoNewline -Path "$root\tmp\in.sql" -Value $sql
+    Expect (Jve db mariadb import shop "$root\tmp\in.sql") "1 table"
+    Jve db mariadb export shop "$root\tmp\out.sql.gz" | Out-Null
+    Expect (Jve db mariadb import copy "$root\tmp\out.sql.gz") "1 table"
+    Jve db mariadb export copy "$root\tmp\copy.sql" | Out-Null
+    Expect (Get-Content "$root\tmp\copy.sql" -Raw) "'two'"
+    # A client command in a dump must not run a program.
+    Set-Content -NoNewline -Path "$root\tmp\bad.sql" -Value "\! echo x > `"$root\tmp\ran.txt`"`n"
+    $r = Try-Jve db mariadb import copy "$root\tmp\bad.sql"
+    if ($r.Code -eq 0 -or (Test-Path "$root\tmp\ran.txt")) { throw "a dump ran a program" }
+
     Step "Rules change without a restart"
     $good = @{
         shop = 'add_header X-Rule yes always;', 'nginx'
