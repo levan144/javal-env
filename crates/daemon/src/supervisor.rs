@@ -628,11 +628,19 @@ fn spawn_once(spec: &ServiceSpec) -> Result<Spawned, String> {
     })
 }
 
+/// Whether a failed bind means that another program has the port. Windows
+/// answers "access denied" when that program took it for itself alone, as IIS
+/// does with port 80; it has no ports that need more rights, like Unix.
+pub(crate) fn port_taken(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::AddrInUse
+        || (cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
 /// Refuse a start while something else holds one of the ports.
 pub fn check_ports(spec: &ServiceSpec) -> Result<(), SuperviseError> {
     for port in &spec.ports {
         if let Err(e) = std::net::TcpListener::bind(("127.0.0.1", *port)) {
-            return Err(if e.kind() == std::io::ErrorKind::AddrInUse {
+            return Err(if port_taken(&e) {
                 SuperviseError::PortInUse {
                     service: spec.name.clone(),
                     port: *port,
@@ -818,6 +826,17 @@ pub fn tail(path: &Path, lines: usize) -> std::io::Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_port_taken_exclusively_counts_as_in_use() {
+        use std::io::{Error, ErrorKind};
+        assert!(port_taken(&Error::from(ErrorKind::AddrInUse)));
+        assert_eq!(
+            port_taken(&Error::from(ErrorKind::PermissionDenied)),
+            cfg!(windows)
+        );
+        assert!(!port_taken(&Error::from(ErrorKind::AddrNotAvailable)));
+    }
 
     #[test]
     fn tail_returns_last_lines() {

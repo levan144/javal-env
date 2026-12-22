@@ -160,12 +160,10 @@ impl HeldPorts {
         for port in ports {
             let l = TcpListener::bind((Ipv4Addr::LOCALHOST, *port))
                 .await
-                .map_err(|e| match e.kind() {
-                    io::ErrorKind::AddrInUse => match self.holder_of(*port) {
-                        Some(other) => format!("port {port} is kept for {other}, which sleeps"),
-                        None => format!("port {port} is in use by another program"),
-                    },
-                    _ => format!("port {port}: {e}"),
+                .map_err(|e| match self.holder_of(*port) {
+                    _ if !crate::supervisor::port_taken(&e) => format!("port {port}: {e}"),
+                    Some(other) => format!("port {port} is kept for {other}, which sleeps"),
+                    None => format!("port {port} is in use by another program"),
                 })?;
             listeners.push((*port, l));
         }

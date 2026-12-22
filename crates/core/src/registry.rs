@@ -138,6 +138,11 @@ pub struct Artifact {
     pub size: u64,
     #[serde(default)]
     pub format: ArchiveFormat,
+    /// Top folder of the archive that holds the tool, for archives with
+    /// other files beside it; those are left out. Without it, a single
+    /// wrapping folder named after the tool or version is recognised.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,6 +316,11 @@ fn check_artifact(what: &str, a: &Artifact) -> Result<(), RegistryError> {
     }
     if !relative && !a.url.starts_with("https://") {
         return bad(format!("{what}: url must use https"));
+    }
+    if let Some(root) = &a.root
+        && (matches!(root.as_str(), "" | "." | "..") || root.contains(['/', '\\', ':']))
+    {
+        return bad(format!("{what}: root `{root}` must be one folder name"));
     }
     Ok(())
 }
@@ -538,12 +548,15 @@ mod tests {
         big["artifact"]["size"] = serde_json::json!(MAX_PLUGIN_BYTES + 1);
         let mut long = v("1.0.2", 1, serde_json::json!([]), "b.zip");
         long["name"] = serde_json::json!("x".repeat(65));
+        let mut outside = v("1.0.5", 1, serde_json::json!([]), "c.zip");
+        outside["artifact"]["root"] = serde_json::json!("../mail");
         for bad in [
             v("1.0.3", 1, serde_json::json!([]), "../x.zip"),
             v("1.0.4", 1, serde_json::json!([]), "http://x/a.zip"),
             v("x", 1, serde_json::json!([]), "a.zip"),
             big,
             long,
+            outside,
         ] {
             let index = plugin_index(serde_json::json!([
                 bad,

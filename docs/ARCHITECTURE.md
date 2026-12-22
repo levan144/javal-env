@@ -97,7 +97,8 @@ A registry is two static files under a base URL (default
 `JAVAL_ENV_REGISTRY`):
 
 - `index.json`: `schema`, `serial`, `expires` (unix seconds) and
-  `tools.<tool>.versions[].platforms.<os-arch>` = `{ url, sha256, size, format }`.
+  `tools.<tool>.versions[].platforms.<os-arch>` = `{ url, sha256, size, format, root? }`;
+  `root` names the archive folder to unpack when other files sit beside it (Apache Lounge).
   The platform `any` is for archives that fit every platform (phpMyAdmin); an entry for
   this platform wins over it. Artifact URLs are `https://` or relative to the base URL.
 - `index.json.sig`: `{ "signatures": [{ "key_id", "signature" }] }`, Ed25519 over the

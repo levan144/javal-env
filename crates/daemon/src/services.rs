@@ -782,7 +782,7 @@ pub fn site_layout(paths: &Paths) -> Result<Layout> {
 fn port_free(port: u16) -> bool {
     !matches!(
         std::net::TcpListener::bind(("127.0.0.1", port)),
-        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse
+        Err(e) if crate::supervisor::port_taken(&e)
     )
 }
 
