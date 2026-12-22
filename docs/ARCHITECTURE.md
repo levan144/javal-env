@@ -302,13 +302,30 @@ out. The file is part of the package, so its hash is signed like the templates.
   new instance on its own thread. WASI is linked because language runtimes expect it, with
   nothing behind it: no files, environment, arguments or programs, and every socket and name
   lookup refused.
-- **Limits:** 64 MiB over all memories and tables, 5 s of real time (epoch interruption stops
+- **Access** only for the hooks that do things (`before-start`, `after-stop`, `health`,
+  `run-action`): the service's state folder as `/state`, the plugin's folder as `/plugin`
+  (read-only), TCP to its own ports on 127.0.0.1 with `connect = true`, and `programs.run` for
+  the tool's programs that `[code] programs` lists, under the rules of actions. Both are shown
+  before install. The two hooks that turn settings into an answer get none, so trying out
+  settings has no effect.
+- **The state folder is not trusted:** the daemon keeps its own notes about plugin
+  services in `<data>/run` (a forged run record would make it run any program) and writes to a
+  state folder through a directory handle (`cap-std`) that no link leads out of.
+- **`before-start`** runs right before the process, once arguments and ports are checked, so
+  data is not migrated for a start that cannot happen. **`after-stop`** runs in the
+  supervisor's task before the service counts as stopped, so a restart waits for it, and with
+  the settings the service ran with.
+  **`health`** is asked only while a start waits (at most 15 s, no polling later); what it
+  still waits for becomes the start's message. **`run-action`** serves actions with
+  `code = true`, with the same confirmation and access levels as other actions.
+- **Limits:** 64 MiB over all memories and tables, 5 s of real time, 60 s for
+  `before-start`, 10 s for `after-stop`, `timeout_secs` for actions (epoch interruption stops
   code that computes, a timeout stops code that sleeps), 16 MiB copied out of the sandbox,
   1000 open handles, 200 files with 4 MiB of text, 200 log lines.
 - **`render-files`** runs for one service before its start. It returns `{state}/...` paths
   and text; the daemon applies the checks templates get (plain path inside the state folder,
   no listen-everywhere address, no clash with templates, setup outputs or each other), fills in the path placeholders
-  and writes them. `<state>/.generated-files` lists them, so files that are no longer
+  and writes them. `<data>/run/<service>.files` lists them, so files that are no longer
   returned are deleted, also after an update that drops the hook.
 - **`validate-settings`** runs in `modules.set_settings` after the type checks.
   `render-files` is then tried for every service, so settings that would stop a start are
@@ -427,7 +444,7 @@ Turning a module off stops its services. Daemon shutdown stops all services, unl
 
 Manifests mark MariaDB and PostgreSQL `outlive = true`. Such a service runs in a *named*
 job without `KILL_ON_JOB_CLOSE` (Windows; on Unix its process group simply survives) and
-the daemon writes `services/<name>/run.json` (pid, process start time, full spec) when it
+the daemon writes `services/<name>/run.json` (`run/<name>.json` for plugins) (pid, process start time, full spec) when it
 starts it. So a daemon crash never kills a database mid-write.
 
 - **Clean exit** (`jve daemon stop`, tray Quit, `daemon.shutdown`): the global setting

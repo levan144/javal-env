@@ -42,8 +42,12 @@ describe("plugins", () => {
   it("lists what a plugin will do", () => {
     expect(permissionLines(none)).toEqual(["No services, commands or ports"]);
     expect(permissionLines({ ...none, actions: ["flush"] })).toEqual(["Offers action you run yourself: flush"]);
-    expect(permissionLines({ ...none, code: ["render-files"] })).toEqual([
-      "Runs its own code in a sandbox (no files, network or programs): render-files",
+    expect(
+      permissionLines({ ...none, code: ["health"], code_programs: ["kv-cli"], code_connects: true }),
+    ).toEqual([
+      "Runs its own code in a sandbox, with no files but its services' own: health",
+      "Its code may run the program kv-cli",
+      "Its code may connect to its own ports",
     ]);
     expect(permissionLines({ ...none, web: ["mailpit.test"] })).toEqual(["Serves a web page at mailpit.test"]);
     expect(

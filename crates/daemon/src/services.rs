@@ -2,6 +2,7 @@
 //! manifests), which version runs, and the RPC operations on them.
 
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use javal_env_core::config::Config;
@@ -83,25 +84,35 @@ pub async fn adopt_running(paths: &Paths, sup: &Supervisor) -> Vec<String> {
         return Vec::new();
     };
     let mut adopted = Vec::new();
-    for t in catalog.all().iter().flat_map(|m| &m.services) {
-        if !t.outlive {
-            continue;
-        }
-        let path = run_record_path(paths, &t.name);
-        let Some(record) = crate::supervisor::live_record(&path) else {
-            continue;
-        };
-        match sup.adopt(record).await {
-            Ok(_) => adopted.push(t.name.clone()),
-            Err(e) => tracing::warn!(service = %t.name, error = %e, "cannot take over"),
+    for m in catalog.all() {
+        for t in &m.services {
+            if !t.outlive {
+                continue;
+            }
+            let path = run_record_path(paths, m, &t.name);
+            let Some(mut record) = crate::supervisor::live_record(&path) else {
+                continue;
+            };
+            record.spec.after_stop =
+                crate::plugin_code::after_stop(paths, m, t, record.spec.version_dir.as_deref());
+            match sup.adopt(record).await {
+                Ok(_) => adopted.push(t.name.clone()),
+                Err(e) => tracing::warn!(service = %t.name, error = %e, "cannot take over"),
+            }
         }
     }
     adopted
 }
 
 /// Where a service that outlives the daemon keeps its run record.
-pub fn run_record_path(paths: &Paths, service: &str) -> PathBuf {
-    state_dir(paths, service).join("run.json")
+/// A plugin's code can write to the service's own folder, and a forged
+/// record would make the daemon run anything.
+pub fn run_record_path(paths: &Paths, m: &Manifest, service: &str) -> PathBuf {
+    if m.is_plugin() {
+        paths.records_dir().join(format!("{service}.json"))
+    } else {
+        state_dir(paths, service).join("run.json")
+    }
 }
 
 pub fn log_path(paths: &Paths, service: &str) -> PathBuf {
@@ -465,6 +476,7 @@ pub fn prepare_with_notes(paths: &Paths, name: &str) -> Result<(ServiceSpec, Vec
     {
         check_script_args(&t.name, t.launcher, a)?;
     }
+    let after_stop = crate::plugin_code::after_stop(paths, m, t, Some(&version_dir));
     let spec = ServiceSpec {
         name: t.name.clone(),
         args,
@@ -479,7 +491,8 @@ pub fn prepare_with_notes(paths: &Paths, name: &str) -> Result<(ServiceSpec, Vec
         stop_event: t.stop_event.clone(),
         stop_timeout: t.stop_timeout_secs.map(std::time::Duration::from_secs),
         outlive: (t.outlive && crate::process::OUTLIVE_SUPPORTED)
-            .then(|| run_record_path(paths, &t.name)),
+            .then(|| run_record_path(paths, m, &t.name)),
+        after_stop,
     };
     Ok((spec, notes))
 }
@@ -515,35 +528,91 @@ fn render_files(
         files.push((f.dest.clone(), text));
     }
     let generated = crate::plugin_code::render(paths, dir, m, t, &log_path(paths, &t.name))?;
-    remove_old_generated(state, t, &generated)?;
+    let folder = StateFolder::open(state)?;
+    remove_old_generated(
+        &folder,
+        &generated_record_path(paths, &t.name),
+        t,
+        &generated,
+    )?;
     files.extend(generated.into_iter().map(|g| (g.dest, g.text)));
     for (dest, text) in files {
         let text = expand_arg(&text, version_dir, state, logs);
-        let dest = state_path(state, &dest);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| InstallError::Failed(format!("creating {}: {e}", parent.display())))?;
-        }
-        fs::write(&dest, text)
-            .map_err(|e| InstallError::Failed(format!("writing {}: {e}", dest.display())))?;
+        folder
+            .create(&dest)?
+            .write_all(text.as_bytes())
+            .map_err(|e| InstallError::Failed(format!("writing {dest}: {e}")))?;
     }
     Ok(())
 }
 
-/// Paths the plugin's code made last time, one per line. Its own files can
-/// not take this name: they never start with a dot.
-const GENERATED_RECORD: &str = ".generated-files";
+/// Where the paths the plugin's code made last time are kept, one per line.
+pub fn generated_record_path(paths: &Paths, service: &str) -> PathBuf {
+    paths.records_dir().join(format!("{service}.files"))
+}
+
+/// A service's state folder as the daemon writes to it: nothing here follows
+/// a link out of the folder. Plugin code can make links in it, at any moment,
+/// and the daemon is not in the sandbox.
+struct StateFolder {
+    dir: cap_std::fs::Dir,
+}
+
+impl StateFolder {
+    fn open(state: &Path) -> Result<Self> {
+        let dir = cap_std::fs::Dir::open_ambient_dir(state, cap_std::ambient_authority())
+            .map_err(|e| InstallError::Failed(format!("opening {}: {e}", state.display())))?;
+        Ok(Self { dir })
+    }
+
+    /// Create or empty the file `{state}/a/b`, with the folders it is in.
+    fn create(&self, dest: &str) -> Result<fs::File> {
+        let path = state_path(Path::new(""), dest);
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+        parent
+            .map_or(Ok(()), |p| self.dir.create_dir_all(p))
+            .and_then(|()| self.dir.create(&path))
+            .map(cap_std::fs::File::into_std)
+            .map_err(|e| InstallError::Failed(format!("writing {dest}: {e}")))
+    }
+
+    /// Delete the file `{state}/a/b` if it is there, and the folders that
+    /// held it if they are empty now, so that a file may take the name of
+    /// one. The folder's own `logs` and `temp` stay.
+    fn remove(&self, dest: &str) -> Result<()> {
+        let path = state_path(Path::new(""), dest);
+        match self.dir.remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(InstallError::Failed(format!(
+                    "deleting the old {dest}: {e}"
+                )));
+            }
+            _ => {}
+        }
+        let parents = path.ancestors().skip(1);
+        for dir in parents.take_while(|d| !d.as_os_str().is_empty()) {
+            let own = javal_env_core::plugin::STATE_FOLDERS
+                .iter()
+                .any(|f| state_path(Path::new(""), f) == dir);
+            // Fails when something is left in it.
+            if own || self.dir.remove_dir(dir).is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Delete files the plugin's code made for an earlier start and no longer
 /// makes, so a config folder read with a wildcard holds no leftovers, and
 /// record the ones it makes now.
 fn remove_old_generated(
-    state: &Path,
+    folder: &StateFolder,
+    record: &Path,
     t: &ServiceTemplate,
     now: &[crate::plugin_code::Generated],
 ) -> Result<()> {
-    let record = state.join(GENERATED_RECORD);
-    let old = match fs::read_to_string(&record) {
+    let old = match fs::read_to_string(record) {
         Ok(text) => text,
         Err(_) if now.is_empty() => return Ok(()),
         Err(_) => String::new(),
@@ -553,35 +622,16 @@ fn remove_old_generated(
         // file that a template writes now.
         let gone = !now.iter().any(|g| g.dest.eq_ignore_ascii_case(path));
         if gone && javal_env_core::plugin::check_generated(t, path, "").is_ok() {
-            let path = state_path(state, path);
-            match fs::remove_file(&path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(InstallError::Failed(format!(
-                        "deleting the old {}: {e}",
-                        path.display()
-                    )));
-                }
-                _ => remove_empty_parents(state, &path),
-            }
+            folder.remove(path)?;
         }
     }
     let list: String = now.iter().map(|g| format!("{}\n", g.dest)).collect();
-    fs::write(&record, list)
-        .map_err(|e| InstallError::Failed(format!("writing {}: {e}", record.display())))
-}
-
-/// Delete the folders that held `file` and are empty now, so that a file may
-/// take the name of one. The state folder and its own `logs` and `temp` stay.
-fn remove_empty_parents(state: &Path, file: &Path) {
-    for dir in file.ancestors().skip(1).take_while(|d| *d != state) {
-        let own = javal_env_core::plugin::STATE_FOLDERS
-            .iter()
-            .any(|f| state_path(state, f) == dir);
-        // Fails when something is left in it.
-        if own || fs::remove_dir(dir).is_err() {
-            return;
-        }
+    if let Some(dir) = record.parent() {
+        fs::create_dir_all(dir)
+            .map_err(|e| InstallError::Failed(format!("creating {}: {e}", dir.display())))?;
     }
+    fs::write(record, list)
+        .map_err(|e| InstallError::Failed(format!("writing {}: {e}", record.display())))
 }
 
 /// `{state}/a/b` as a path under `state`.
@@ -661,7 +711,19 @@ fn run_init_steps(
             .unwrap_or(javal_env_core::module::INIT_DEFAULT_TIMEOUT_SECS);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
         let log = state.join("logs").join("init.log");
-        run_bounded_for(&program, &args, env, state, &log, None, deadline, secs).map_err(|e| {
+        let folder = StateFolder::open(state)?;
+        let out = folder.create("{state}/logs/init.log")?;
+        run_bounded_for(
+            &program,
+            &args,
+            env,
+            state,
+            (&log, out),
+            None,
+            deadline,
+            secs,
+        )
+        .map_err(|e| {
             InstallError::Failed(format!(
                 "{} setup step {} failed: {} (see {})",
                 m.name,
@@ -671,13 +733,7 @@ fn run_init_steps(
             ))
         })?;
         if !creates.exists() {
-            if let Some(parent) = creates.parent() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    InstallError::Failed(format!("creating {}: {e}", parent.display()))
-                })?;
-            }
-            fs::write(&creates, b"")
-                .map_err(|e| InstallError::Failed(format!("writing {}: {e}", creates.display())))?;
+            folder.create(&step.creates)?;
         }
     }
     Ok(())
@@ -1098,12 +1154,14 @@ fn run_bounded(
     input: Option<&[u8]>,
     deadline: std::time::Instant,
 ) -> std::result::Result<(), StepFailed> {
+    let out = fs::File::create(log)
+        .map_err(|e| StepFailed(format!("creating {}: {e}", log.display())))?;
     run_bounded_for(
         tool,
         args,
         &[],
         cwd,
-        log,
+        (log, out),
         input,
         deadline,
         INIT_TIMEOUT.as_secs(),
@@ -1117,14 +1175,11 @@ fn run_bounded_for(
     args: &[String],
     env: &[(String, String)],
     cwd: &Path,
-    log: &Path,
+    (log, out): (&Path, fs::File),
     input: Option<&[u8]>,
     deadline: std::time::Instant,
     limit_secs: u64,
 ) -> std::result::Result<(), StepFailed> {
-    use std::io::Write as _;
-    let out = fs::File::create(log)
-        .map_err(|e| StepFailed(format!("creating {}: {e}", log.display())))?;
     let err = out
         .try_clone()
         .map_err(|e| StepFailed(format!("opening {}: {e}", log.display())))?;
@@ -1390,6 +1445,35 @@ pub fn of_module(paths: &Paths, id: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_written_through_links() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let state = tmp.path().join("state");
+        let precious = tmp.path().join("precious");
+        fs::create_dir_all(state.join("conf")).expect("mkdir");
+        fs::write(&precious, "keep").expect("write");
+        std::os::unix::fs::symlink("../..", state.join("conf/up")).expect("link");
+        std::os::unix::fs::symlink(&precious, state.join("a")).expect("link");
+        let folder = StateFolder::open(&state).expect("open");
+        folder.create("{state}/new/a.conf").expect("a plain path");
+        folder.create("{state}/top").expect("without a folder");
+        for bad in [
+            "{state}/conf/up/precious",
+            "{state}/conf/up/new/x",
+            "{state}/a",
+        ] {
+            folder.create(bad).expect_err(bad);
+        }
+        folder
+            .remove("{state}/conf/up/precious")
+            .expect_err("outside");
+        assert_eq!(fs::read_to_string(&precious).expect("still there"), "keep");
+        assert!(!tmp.path().join("new").exists());
+        folder.remove("{state}/new/a.conf").expect("remove");
+        assert!(!state.join("new").exists());
+    }
 
     #[test]
     fn mariadb_spec_and_config() {

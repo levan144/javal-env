@@ -167,7 +167,7 @@ Any other text in braces is left alone, so `{` in your config format is fine.
 ### Code
 
 When templates are not enough (hashing passwords, one file per user, settings that must fit
-together), a plugin can bring its own code: a WebAssembly component named `plugin.wasm`
+together, data to migrate before a start), a plugin can bring its own code: a WebAssembly component named `plugin.wasm`
 beside `plugin.toml`, and the hooks it implements:
 
 ```toml
@@ -179,6 +179,10 @@ hooks = ["render-files", "validate-settings"]
 | --- | --- | --- |
 | `render-files` | before a service starts, and to try out changed settings | config files for that service, or an error |
 | `validate-settings` | before changed settings are saved | nothing, or the reason they are refused |
+| `before-start` | before each start, after config files and setup steps; not when a crashed service is started again | nothing, or an error that stops the start |
+| `after-stop` | when the service was stopped or crashed too often, with the settings it ran with | nothing; an error is only logged |
+| `health` | while the service starts, once its ports answer, until it is content or 15 seconds are over | nothing when ready, or what it is waiting for |
+| `run-action` | when the user runs an [action](#actions) with `code = true` | text to show, or an error |
 
 The interface is [`plugin.wit`](../crates/wasm/wit/plugin.wit) (`javal-env:plugin@1.0.0`).
 In Rust, with the `wit-bindgen` crate, `crate-type = ["cdylib"]` and a copy of that file in
@@ -208,22 +212,49 @@ cargo build --release --target wasm32-wasip2
 cp target/wasm32-wasip2/release/my_plugin.wasm ../plugin.wasm
 ```
 
-Use the world `renders-files`, `validates-settings` or `plugin` (both hooks). Good to know:
+There is a world per hook (`renders-files`, `validates-settings`, `prepares-start`,
+`cleans-up`, `checks-health`, `runs-actions`); `plugin` has all of them. For a few hooks, write
+your own world that `include`s theirs.
+
+The last four hooks can do things, the first two cannot:
+
+- `/state` is the service's folder (`{state}`), to read and write; `/plugin` is the plugin's
+  own folder, read-only. Plain `std::fs` works. An action of a plugin without services gets a
+  folder of its own as `/state`.
+- `connect = true` in `[code]` allows TCP connections to the plugin's own `ports` on
+  127.0.0.1, with plain `std::net::TcpStream`.
+- `programs = ["mything-cli"]` in `[code]` allows `programs.run` to run these programs of the
+  tool. There is no shell; they run in `/state` with the service's `env`, and `{state}`,
+  `{logs}` and `{version}` in arguments become real paths. The rules for action arguments
+  apply. A program still running when the hook's time is up is ended.
+
+```toml
+[code]
+hooks = ["before-start", "health"]
+programs = ["mything-cli"]
+connect = true
+```
+
+Good to know:
 
 - Files go to `{state}/...` paths of letters, digits, `.`, `_` and `-`, and not where a template or a
   setup step writes. `{state}`, `{logs}` and `{version}` in the text are filled in afterwards, as in templates. A file you returned
   last time and not this time is deleted.
-- Each call starts fresh, with 64 MiB of memory and 5 seconds. It sees its settings, the
-  clock and random numbers; there are no files, network, environment variables or programs.
+- Each call starts fresh, with 64 MiB of memory. `render-files`, `validate-settings` and one
+  `health` question have 5 seconds, `after-stop` 10, `before-start` 60 and actions their
+  `timeout_secs`. Besides the above it sees its settings, the clock and random numbers.
+- Javal Env does not follow links out of `/state` when it writes config files.
 - An error you return is shown to the user as is. `logging.log` lines go to the service's
   log. Secret settings are blanked in both, but do not rely on it: a hash or a part of a
-  secret is not recognised.
+  secret is not recognised. What `run-action` returns is shown as it is, secrets included.
 - At most 200 files with 4 MiB of text in all; `plugin.wasm` may be 8 MiB.
 
 ### Actions
 
 Actions are buttons (and `jve action`, and the `run_module_action` MCP tool) that run one
-of the tool's programs on demand.
+of the tool's programs on demand. With `code = true` instead of `binary`, `args` and
+`launcher`, the plugin's own code does the work (hook `run-action`); it needs an installed
+version of the tool only if `[code]` lists `programs`.
 
 ```toml
 [[actions]]
@@ -259,7 +290,8 @@ default = 0
 - At most 32 actions; templates and settings must refer to settings that exist.
 
 Before install, users see what the plugin will do: ports, added commands, setup steps,
-actions, web page names, hooks run by its own code, and whether it keeps running after exit. A registry entry must declare the same.
+actions, web page names, hooks run by its own code with the programs and connections it may use,
+and whether it keeps running after exit. A registry entry must declare the same.
 
 ## Programs
 
@@ -282,8 +314,3 @@ looked up in the folder and its `bin/`.
 
 Official plugins live in this repository under `plugins/` and are checked by
 `cargo test -p javal-env-core --test official_plugins`.
-
-## Not possible yet
-
-A plugin's code cannot yet read or write files itself, open connections, run the plugin's
-programs, prepare data before a start, check a service's health or implement actions.

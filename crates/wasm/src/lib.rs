@@ -5,9 +5,10 @@
 //! fresh instance that sees nothing of this computer: no files, no network,
 //! no environment variables and no programs. It is given the plugin's
 //! settings, a log, the clock and random numbers, and hands back a value
-//! that the caller checks like any other plugin input.
+//! that the caller checks like any other plugin input. Hooks that do things
+//! ([`CodeHook::has_access`]) get exactly what [`Access`] names on top.
 //!
-//! Limits per call: [`MAX_MEMORY`] in total, [`TIME_LIMIT`] of real time
+//! Limits per call: [`MAX_MEMORY`] in total, a [`Budget`] of real time
 //! (waiting included) and capped sizes for everything it returns or logs.
 //!
 //! Nothing stays around between calls. Compiling is the slow part, so
@@ -17,24 +18,80 @@
 mod run;
 mod stderr;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use javal_env_core::module::CodeHook;
 use javal_env_core::plugin::{Secrets, SettingValue};
 use wasmtime::component::{Component, InstancePre, Linker};
-use wasmtime::{Cache, CacheConfig, Config, Engine};
+use wasmtime::{Cache, CacheConfig, Config, Engine, Store};
 
 use run::Sandbox;
 
 /// Memory one call may use, over all its linear memories and tables.
 pub const MAX_MEMORY: usize = 64 * 1024 * 1024;
-/// Longest one call may take.
+/// Longest a call may take that only turns settings into an answer.
 pub const TIME_LIMIT: Duration = Duration::from_secs(5);
-/// When a call that starts now has to be done. Calls that belong together
-/// share one, so many of them cannot add up to a long wait.
-pub fn deadline() -> Instant {
-    Instant::now() + TIME_LIMIT
+/// The time for a call, counted from when this is made. Calls that belong
+/// together share one, so many of them cannot add up to a long wait.
+#[derive(Debug, Clone, Copy)]
+pub struct Budget {
+    limit: Duration,
+    deadline: Instant,
+}
+
+impl Budget {
+    pub fn new(limit: Duration) -> Self {
+        Self {
+            limit,
+            deadline: Instant::now() + limit,
+        }
+    }
+
+    pub fn left(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+}
+
+/// What a program that plugin code ran gave back.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProgramOutput {
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// A program run that is under way. Dropping it must end the program.
+pub type Running<'a> = Pin<Box<dyn Future<Output = Result<ProgramOutput, String>> + Send + 'a>>;
+
+/// Runs programs for plugin code. It decides which ones the plugin may run.
+pub trait Programs: Send + Sync {
+    /// Run `program` and wait for it, for `limit` at most.
+    fn run<'a>(&'a self, program: &'a str, args: &'a [String], limit: Duration) -> Running<'a>;
+}
+
+/// What a call may touch. The default is nothing.
+#[derive(Clone, Default)]
+pub struct Access {
+    /// Seen as `/state`, to read and write.
+    pub state: Option<PathBuf>,
+    /// Seen as `/plugin`, read-only.
+    pub plugin: Option<PathBuf>,
+    /// Ports on 127.0.0.1 it may connect to.
+    pub ports: Vec<u16>,
+    pub programs: Option<Arc<dyn Programs>>,
+}
+
+impl std::fmt::Debug for Access {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Access")
+            .field("state", &self.state)
+            .field("plugin", &self.plugin)
+            .field("ports", &self.ports)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Most files one `render-files` call may return.
@@ -50,6 +107,7 @@ mod bindings {
     wasmtime::component::bindgen!({
         path: "wit",
         world: "plugin",
+        imports: { "javal-env:plugin/programs.run": async },
         exports: { default: async },
     });
 }
@@ -66,7 +124,10 @@ pub enum CodeError {
     /// The plugin answered with an error; the text is the plugin's own.
     #[error("{0}")]
     Refused(String),
-    /// It crashed, ran out of time or memory, or returned too much.
+    /// It did not finish within its [`Budget`].
+    #[error("the plugin's code failed: it took longer than {0:?}")]
+    TimedOut(Duration),
+    /// It crashed, ran out of memory, or returned too much.
     #[error("the plugin's code failed: {0}")]
     Failed(String),
 }
@@ -159,6 +220,10 @@ impl PluginCode {
         match hook {
             CodeHook::RenderFiles => hooks::render::GuestIndices::new(&self.pre).map(|_| ()),
             CodeHook::ValidateSettings => hooks::validate::GuestIndices::new(&self.pre).map(|_| ()),
+            CodeHook::BeforeStart => hooks::before_start::GuestIndices::new(&self.pre).map(|_| ()),
+            CodeHook::AfterStop => hooks::after_stop::GuestIndices::new(&self.pre).map(|_| ()),
+            CodeHook::Health => hooks::health::GuestIndices::new(&self.pre).map(|_| ()),
+            CodeHook::RunAction => hooks::actions::GuestIndices::new(&self.pre).map(|_| ()),
         }
         .map_err(|e| no_hook(hook, &e))
     }
@@ -168,10 +233,10 @@ impl PluginCode {
         &self,
         service: &str,
         settings: &[(String, SettingValue)],
-        deadline: Instant,
+        budget: Budget,
     ) -> Call<Vec<GeneratedFile>> {
         let settings = settings_in(settings);
-        let mut call = run::call(&self.engine, &self.secrets, deadline, async |store| {
+        let mut call = self.call(&Access::default(), budget, async |store| {
             let guest = hooks::render::GuestIndices::new(&self.pre)?;
             let instance = self.pre.instantiate_async(&mut *store).await?;
             guest
@@ -198,10 +263,10 @@ impl PluginCode {
     pub fn validate_settings(
         &self,
         settings: &[(String, SettingValue)],
-        deadline: Instant,
+        budget: Budget,
     ) -> Call<()> {
         let settings = settings_in(settings);
-        run::call(&self.engine, &self.secrets, deadline, async |store| {
+        self.call(&Access::default(), budget, async |store| {
             let guest = hooks::validate::GuestIndices::new(&self.pre)?;
             let instance = self.pre.instantiate_async(&mut *store).await?;
             guest
@@ -209,6 +274,95 @@ impl PluginCode {
                 .call_validate_settings(&mut *store, &settings)
                 .await
         })
+    }
+
+    /// Hook `before-start`: prepare for `service` to start.
+    pub fn before_start(
+        &self,
+        service: &str,
+        settings: &[(String, SettingValue)],
+        access: &Access,
+        budget: Budget,
+    ) -> Call<()> {
+        let settings = settings_in(settings);
+        self.call(access, budget, async |store| {
+            let guest = hooks::before_start::GuestIndices::new(&self.pre)?;
+            let instance = self.pre.instantiate_async(&mut *store).await?;
+            guest
+                .load(&mut *store, &instance)?
+                .call_before_start(&mut *store, service, &settings)
+                .await
+        })
+    }
+
+    /// Hook `after-stop`: clean up after `service` ended.
+    pub fn after_stop(
+        &self,
+        service: &str,
+        settings: &[(String, SettingValue)],
+        access: &Access,
+        budget: Budget,
+    ) -> Call<()> {
+        let settings = settings_in(settings);
+        self.call(access, budget, async |store| {
+            let guest = hooks::after_stop::GuestIndices::new(&self.pre)?;
+            let instance = self.pre.instantiate_async(&mut *store).await?;
+            guest
+                .load(&mut *store, &instance)?
+                .call_after_stop(&mut *store, service, &settings)
+                .await
+        })
+    }
+
+    /// Hook `health`: whether `service` is ready; the error says why not.
+    pub fn check_health(
+        &self,
+        service: &str,
+        settings: &[(String, SettingValue)],
+        access: &Access,
+        budget: Budget,
+    ) -> Call<()> {
+        let settings = settings_in(settings);
+        self.call(access, budget, async |store| {
+            let guest = hooks::health::GuestIndices::new(&self.pre)?;
+            let instance = self.pre.instantiate_async(&mut *store).await?;
+            guest
+                .load(&mut *store, &instance)?
+                .call_check_health(&mut *store, service, &settings)
+                .await
+        })
+    }
+
+    /// Hook `run-action`: do action `id`. The inner result is the plugin's
+    /// own, as it wrote it: the user asked for this text.
+    pub fn run_action(
+        &self,
+        id: &str,
+        service: Option<&str>,
+        inputs: &[(String, SettingValue)],
+        settings: &[(String, SettingValue)],
+        access: &Access,
+        budget: Budget,
+    ) -> Call<Result<String, String>> {
+        let (inputs, settings) = (settings_in(inputs), settings_in(settings));
+        self.call(access, budget, async |store| {
+            let guest = hooks::actions::GuestIndices::new(&self.pre)?;
+            let instance = self.pre.instantiate_async(&mut *store).await?;
+            guest
+                .load(&mut *store, &instance)?
+                .call_run_action(&mut *store, id, service, &inputs, &settings)
+                .await
+                .map(Ok)
+        })
+    }
+
+    fn call<T: Send>(
+        &self,
+        access: &Access,
+        budget: Budget,
+        f: impl AsyncFnOnce(&mut Store<Sandbox>) -> wasmtime::Result<Result<T, String>> + Send,
+    ) -> Call<T> {
+        run::call(&self.engine, &self.secrets, access, budget, f)
     }
 }
 

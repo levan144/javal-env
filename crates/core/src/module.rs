@@ -220,6 +220,12 @@ pub struct CodeDef {
     /// The hooks it implements. Nothing else in it is ever called, so the
     /// manifest alone says what the code is used for.
     pub hooks: Vec<CodeHook>,
+    /// Programs from the plugin's tool that the code may run.
+    #[serde(default)]
+    pub programs: Vec<String>,
+    /// Whether the code may connect to the plugin's own ports on 127.0.0.1.
+    #[serde(default)]
+    pub connect: bool,
 }
 
 /// A point where the daemon calls plugin code.
@@ -230,6 +236,14 @@ pub enum CodeHook {
     RenderFiles,
     /// Accepts or refuses settings before they are saved.
     ValidateSettings,
+    /// Prepares data before a service starts.
+    BeforeStart,
+    /// Cleans up after a service stopped.
+    AfterStop,
+    /// Says when a starting service is ready.
+    Health,
+    /// Does the work of actions with `code = true`.
+    RunAction,
 }
 
 impl CodeHook {
@@ -238,7 +252,17 @@ impl CodeHook {
         match self {
             Self::RenderFiles => "render-files",
             Self::ValidateSettings => "validate-settings",
+            Self::BeforeStart => "before-start",
+            Self::AfterStop => "after-stop",
+            Self::Health => "health",
+            Self::RunAction => "run-action",
         }
+    }
+
+    /// Whether it may use files, programs and connections. The others only
+    /// turn settings into an answer, so that trying them has no effect.
+    pub fn has_access(self) -> bool {
+        !matches!(self, Self::RenderFiles | Self::ValidateSettings)
     }
 }
 
@@ -339,8 +363,13 @@ pub struct ActionDef {
     pub label: Option<LocalText>,
     #[serde(default)]
     pub description: Option<LocalText>,
-    /// Program from the module's tool version, like a service's.
+    /// Program from the module's tool version, like a service's. Left out
+    /// with `code`.
+    #[serde(default)]
     pub binary: String,
+    /// The plugin's own code does it (hook `run-action`), not a program.
+    #[serde(default)]
+    pub code: bool,
     #[serde(default)]
     pub launcher: Launcher,
     /// May use `{version}`, `{state}`, `{logs}`, `{settings.<key>}` and
@@ -625,7 +654,14 @@ fn check_actions(m: &Manifest) -> Result<(), String> {
         if !ids.insert(id) {
             return Err(format!("action `{id}` is listed twice"));
         }
-        if !is_valid_name(&a.binary) || a.binary.contains('.') {
+        if a.code {
+            if !a.binary.is_empty() || !a.args.is_empty() || a.launcher != Launcher::Exe {
+                return Err(format!(
+                    "action `{id}` has `code = true`, so it cannot have `binary`, `args` or \
+                     `launcher`"
+                ));
+            }
+        } else if !is_valid_name(&a.binary) || a.binary.contains('.') {
             return Err(format!(
                 "action `{id}`: binary must be a plain program name"
             ));

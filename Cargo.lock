@@ -545,6 +545,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cap-std"
+version = "4.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c1ec78e242cfa2cfe276807ac2ecc00315a6c97786977414bcd1c3963b6c91b8"
+dependencies = [
+ "cap-primitives",
+ "io-extras",
+ "io-lifetimes 3.0.2",
+ "rustix",
+]
+
+[[package]]
 name = "cargo-platform"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2540,6 +2552,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "bytes",
+ "cap-std",
  "clap",
  "ed25519-dalek",
  "getrandom 0.3.4",

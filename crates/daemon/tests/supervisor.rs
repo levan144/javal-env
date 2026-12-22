@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use javal_env_daemon::supervisor::{
-    RunRecord, ServiceSpec, Status, SuperviseError, Supervisor, live_record, tail,
+    AfterStop, RunRecord, ServiceSpec, Status, SuperviseError, Supervisor, live_record, tail,
 };
 
 const FAKE_ENV: &str = "JAVAL_ENV_TEST_FAKE";
@@ -48,6 +48,7 @@ fn spec(dir: &Path, name: &str, mode: &str, ports: Vec<u16>) -> ServiceSpec {
         stop_event: None,
         stop_timeout: None,
         outlive: None,
+        after_stop: None,
     }
 }
 
@@ -231,6 +232,35 @@ async fn status_changes_are_announced() {
     assert_eq!(rx.recv().await.expect("stopped"), "ev");
     assert_eq!(sup.status("ev").await, Status::Stopped);
     assert!(sup.usage().await.is_empty());
+}
+
+#[tokio::test]
+async fn after_stop_is_called_once_the_service_ended() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (tx, called) = std::sync::mpsc::channel();
+    let sup = Supervisor::new(Duration::from_millis(10), Duration::from_secs(2));
+    let with_hook = |name: &'static str, mode: &str| {
+        let tx = tx.clone();
+        ServiceSpec {
+            after_stop: Some(AfterStop::new(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                tx.send(name).expect("test is listening");
+            })),
+            ..spec(dir.path(), name, mode, vec![])
+        }
+    };
+    // It is done before the service counts as stopped.
+    sup.start(with_hook("web", "run")).await.expect("start");
+    assert!(called.try_recv().is_err());
+    sup.stop("web").await;
+    assert_eq!(called.try_recv().expect("called"), "web");
+    // Once for a service given up on, not for each crash.
+    sup.start(with_hook("bad", "crash")).await.expect("start");
+    // Meanwhile it does not look like it runs.
+    wait_for(&sup, "bad", "stopping").await;
+    wait_for(&sup, "bad", "failed").await;
+    assert_eq!(called.try_recv().expect("called"), "bad");
+    assert!(called.try_recv().is_err());
 }
 
 fn kill_pid(pid: u32) {

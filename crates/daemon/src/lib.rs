@@ -1160,6 +1160,7 @@ async fn run_service_action(
                     .filter(|p| !spec.idle_ports.contains(p))
                     .map(|p| (spec.name.clone(), *p))
                     .collect();
+                let version_dir = spec.version_dir.clone();
                 // The daemon may hold its ports; let go at the last moment,
                 // so that connections wait instead of being refused.
                 state.held.release(name).await;
@@ -1174,6 +1175,19 @@ async fn run_service_action(
                         ));
                     }
                 }
+                // Last, so that data is only prepared for a start that can
+                // happen, and with the ports free for the plugin to use.
+                if let Some(dir) = version_dir.clone() {
+                    let (paths, spec) = (state.paths.clone(), spec.clone());
+                    blocking(move || {
+                        if !plugin_code::prepares_start(&paths, &spec.name)? {
+                            return Ok(());
+                        }
+                        supervisor::check_ports(&spec).map_err(services::map_supervise)?;
+                        plugin_code::before_start(&paths, &spec.name, &dir)
+                    })
+                    .await?;
+                }
                 state
                     .supervisor
                     .start(spec)
@@ -1184,10 +1198,10 @@ async fn run_service_action(
                 if behind_proxy {
                     problems.extend(sync_proxy(state).await);
                 }
-                Ok::<_, RpcError>((targets, problems))
+                Ok::<_, RpcError>((targets, problems, version_dir))
             }
             .await;
-            let (targets, problems) = match started {
+            let (targets, mut problems, version_dir) = match started {
                 Ok(v) => v,
                 Err(e) => {
                     // The server is down (a restart stopped it, or it never
@@ -1209,6 +1223,7 @@ async fn run_service_action(
             // Report back once it accepts connections (databases take a
             // moment), so a script can use it right after `jve start`.
             wait_listening(state, &targets, Duration::from_secs(15)).await;
+            problems.extend(wait_healthy(state, name, version_dir).await);
             let mut info = services::get(&state.paths, &state.supervisor, name)
                 .await
                 .map_err(rpc_err)?;
@@ -1269,6 +1284,23 @@ async fn wait_listening(state: &State, targets: &[(String, u16)], limit: Duratio
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
+}
+
+/// Wait (bounded) until the plugin's own `health` hook, if it has one, says
+/// the service is ready. Returns what it still waits for otherwise.
+async fn wait_healthy(state: &State, name: &str, version_dir: Option<PathBuf>) -> Option<String> {
+    let (paths, sup, name) = (
+        state.paths.clone(),
+        state.supervisor.clone(),
+        name.to_owned(),
+    );
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let running = || matches!(runtime.block_on(sup.status(&name)), Status::Running { .. });
+        plugin_code::wait_healthy(&paths, &name, version_dir.as_deref(), &running)
+    })
+    .await
+    .unwrap_or_else(|e| Some(format!("its health check failed: {e}")))
 }
 
 async fn stop_pool(state: &State, pool: &str) {

@@ -5,7 +5,8 @@
 //! service's version when it runs, else the newest installed) with the
 //! manifest's arguments, `{input.<key>}` filled from checked inputs. It gets
 //! the service's environment and runs in its state folder. There is no
-//! shell: each argument is passed as one argument.
+//! shell: each argument is passed as one argument. Actions with
+//! `code = true` run the plugin's own code instead ([`crate::plugin_code`]).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -199,6 +200,64 @@ fn find(
     Ok((m.clone(), a.clone(), inputs))
 }
 
+/// The tool version an action uses.
+fn version_dir_of(
+    paths: &Paths,
+    m: &Manifest,
+    a: &ActionDef,
+    running: Option<ServiceSpec>,
+) -> Result<PathBuf> {
+    let version = match (running.and_then(|r| r.version_dir), a.service_of(m)) {
+        (Some(dir), _) => return Ok(dir),
+        // The version the service would run (a database folder may need a
+        // particular major).
+        (None, Some(t)) => crate::services::service_version(paths, m, t)?,
+        (None, None) => crate::services::highest_version(paths, &m.tool)?.ok_or_else(|| {
+            InstallError::NotFound(format!(
+                "no version of {} is installed; try `jve install {}`",
+                m.name, m.tool
+            ))
+        })?,
+    };
+    Ok(paths.versions_dir().join(&m.tool).join(version))
+}
+
+/// Run an action the plugin's own code does. Blocks until it is done.
+fn run_code(
+    paths: &Paths,
+    m: &Manifest,
+    a: &ActionDef,
+    inputs: &BTreeMap<String, SettingValue>,
+    running: Option<ServiceSpec>,
+) -> Result<ActionResult> {
+    info!(module = %m.id, action = %a.id, "running action");
+    let started = Instant::now();
+    // Only programs need an installed version.
+    let runs_programs = m.code.as_ref().is_some_and(|c| !c.programs.is_empty());
+    let version_dir = if runs_programs {
+        Some(version_dir_of(paths, m, a, running)?)
+    } else {
+        None
+    };
+    let result = crate::plugin_code::run_action(paths, m, a, inputs, version_dir.as_deref())?;
+    let ok = result.is_ok();
+    let (Ok(text) | Err(text)) = result;
+    let mut output = text.into_bytes();
+    let truncated = output.len() > MAX_OUTPUT;
+    if truncated {
+        output.drain(..output.len() - MAX_OUTPUT);
+    }
+    Ok(ActionResult {
+        module: m.id.clone(),
+        action: a.id.clone(),
+        ok,
+        exit_code: None,
+        output: String::from_utf8_lossy(&output).into_owned(),
+        truncated,
+        millis: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    })
+}
+
 /// Pick the version, program, folder and arguments.
 fn prepare(
     paths: &Paths,
@@ -208,24 +267,7 @@ fn prepare(
     running: Option<ServiceSpec>,
 ) -> Result<Prepared> {
     let service = a.service_of(m);
-    let version_dir = match (running.and_then(|r| r.version_dir), service) {
-        (Some(dir), _) => dir,
-        // The version the service would run (a database folder may need a
-        // particular major).
-        (None, Some(t)) => paths
-            .versions_dir()
-            .join(&m.tool)
-            .join(crate::services::service_version(paths, m, t)?),
-        (None, None) => {
-            let v = crate::services::highest_version(paths, &m.tool)?.ok_or_else(|| {
-                InstallError::NotFound(format!(
-                    "no version of {} is installed; try `jve install {}`",
-                    m.name, m.tool
-                ))
-            })?;
-            paths.versions_dir().join(&m.tool).join(v)
-        }
-    };
+    let version_dir = version_dir_of(paths, m, a, running)?;
     let program = find_program(&version_dir, &a.binary, a.launcher).ok_or_else(|| {
         InstallError::NotFound(format!(
             "{} has no `{}` {}",
@@ -307,6 +349,10 @@ pub(crate) async fn run(state: &crate::State, p: RunActionParams) -> Result<Acti
             a.service_of(&m).map_or("its service", |s| s.name.as_str())
         )));
     }
+    if a.code {
+        let paths = paths.clone();
+        return blocking(move || run_code(&paths, &m, &a, &inputs, running)).await;
+    }
     let job = {
         let paths = paths.clone();
         blocking(move || prepare(&paths, &m, &a, &inputs, running)).await?
@@ -318,20 +364,70 @@ async fn execute(job: Prepared) -> Result<ActionResult> {
     let a = &job.action;
     info!(module = %job.module, action = %a.id, "running action");
     let started = Instant::now();
-    let mut cmd = tokio::process::Command::new(&job.program);
-    cmd.args(&job.args)
-        .envs(job.env.iter().map(|(k, v)| (k, v)))
-        .current_dir(&job.cwd)
+    let done = run_program(&job.program, &job.args, &job.env, &job.cwd, a.timeout())
+        .await
+        .map_err(|e| InstallError::Failed(format!("action `{}`: {e}", a.id)))?;
+    let mut output = done.stdout;
+    output.extend_from_slice(&done.stderr);
+    let mut truncated = done.truncated;
+    if output.len() > MAX_OUTPUT {
+        output.drain(..output.len() - MAX_OUTPUT);
+        truncated = true;
+    }
+    Ok(ActionResult {
+        module: job.module.clone(),
+        action: a.id.clone(),
+        ok: done.status.success(),
+        exit_code: done.status.code(),
+        output: String::from_utf8_lossy(&output).into_owned(),
+        truncated,
+        millis: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    })
+}
+
+/// How a program ended and the last [`MAX_OUTPUT`] bytes of each stream.
+pub(crate) struct Finished {
+    pub status: std::process::ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub truncated: bool,
+}
+
+/// Ends a program and its children unless they finished: also when whoever
+/// waits for them gives up.
+struct EndOnDrop(Option<Group>);
+
+impl Drop for EndOnDrop {
+    fn drop(&mut self) {
+        if let Some(g) = &self.0 {
+            g.kill();
+        }
+    }
+}
+
+/// Run a program without a shell and wait for it, for `limit` at most.
+pub(crate) async fn run_program(
+    program: &Path,
+    args: &[String],
+    env: &[(String, String)],
+    cwd: &Path,
+    limit: std::time::Duration,
+) -> std::result::Result<Finished, String> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     prepare_service(&mut cmd);
     let mut child = cmd
         .spawn()
-        .map_err(|e| InstallError::Failed(format!("starting {}: {e}", job.program.display())))?;
+        .map_err(|e| format!("starting {}: {e}", program.display()))?;
     // The whole tree, so a script's own children end on timeout too.
-    let group = Group::adopt(&child, false)
-        .map_err(|e| InstallError::Failed(format!("starting {}: {e}", job.program.display())))?;
+    let group =
+        Group::adopt(&child, false).map_err(|e| format!("starting {}: {e}", program.display()))?;
+    let mut group = EndOnDrop(Some(group));
     let out = Tail::default();
     let err = Tail::default();
     let readers = [
@@ -344,20 +440,17 @@ async fn execute(job: Prepared) -> Result<ActionResult> {
             .take()
             .map(|r| tokio::spawn(err.clone().fill(r))),
     ];
-    let status = match tokio::time::timeout(a.timeout(), child.wait()).await {
-        Ok(status) => {
-            status.map_err(|e| InstallError::Failed(format!("waiting for {}: {e}", a.id)))?
-        }
+    let status = match tokio::time::timeout(limit, child.wait()).await {
+        Ok(status) => status.map_err(|e| format!("waiting for {}: {e}", program.display()))?,
         Err(_) => {
-            group.kill();
             for r in readers.into_iter().flatten() {
                 r.abort();
             }
-            return Err(InstallError::Failed(format!(
-                "action `{}` did not finish within {} s and was stopped",
-                a.id,
-                a.timeout().as_secs()
-            )));
+            return Err(format!(
+                "{} did not finish within {} s and was stopped",
+                program.file_name().unwrap_or_default().to_string_lossy(),
+                limit.as_secs()
+            ));
         }
     };
     // A program it left running in the background may hold the pipes open:
@@ -368,22 +461,15 @@ async fn execute(job: Prepared) -> Result<ActionResult> {
             abort.abort();
         }
     }
-    let (mut output, cut_out) = out.take();
-    let (err_bytes, cut_err) = err.take();
-    output.extend_from_slice(&err_bytes);
-    let mut truncated = cut_out || cut_err;
-    if output.len() > MAX_OUTPUT {
-        output.drain(..output.len() - MAX_OUTPUT);
-        truncated = true;
-    }
-    Ok(ActionResult {
-        module: job.module.clone(),
-        action: a.id.clone(),
-        ok: status.success(),
-        exit_code: status.code(),
-        output: String::from_utf8_lossy(&output).into_owned(),
-        truncated,
-        millis: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    // What it left running on purpose is not ours to end here.
+    let _finished = group.0.take();
+    let (stdout, cut_out) = out.take();
+    let (stderr, cut_err) = err.take();
+    Ok(Finished {
+        status,
+        stdout,
+        stderr,
+        truncated: cut_out || cut_err,
     })
 }
 

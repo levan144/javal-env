@@ -133,10 +133,15 @@ impl Paths {
         self.data.join("plugins")
     }
 
-    /// Service and daemon logs.
     /// Compiled plugin code; safe to delete at any time.
     pub fn code_cache_dir(&self) -> PathBuf {
         self.data_dir().join("cache").join("wasm")
+    }
+
+    /// What the daemon notes down about services for itself. Kept out of the
+    /// services' own folders, which plugin code can write to.
+    pub fn records_dir(&self) -> PathBuf {
+        self.data_dir().join("run")
     }
 
     pub fn logs_dir(&self) -> PathBuf {

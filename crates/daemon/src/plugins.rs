@@ -429,6 +429,7 @@ pub fn remove(
             {
                 warn!(path = %state.display(), error = %e, "could not delete service data");
             }
+            let _ = fs::remove_file(crate::services::generated_record_path(paths, s));
         }
         let own = crate::actions::module_dir(paths, id);
         if own.exists()

@@ -1475,9 +1475,18 @@ fn permissions_text(m: &javal_env_core::rpc::PluginPermissions) -> String {
     }
     if !m.code.is_empty() {
         out.push(format!(
-            "  runs its own code in a sandbox (no files, network or programs): {}",
+            "  runs its own code in a sandbox, with no files but its services' own: {}",
             m.code.join(", ")
         ));
+    }
+    if !m.code_programs.is_empty() {
+        out.push(format!(
+            "  its code may run the programs {}",
+            m.code_programs.join(", ")
+        ));
+    }
+    if m.code_connects {
+        out.push("  its code may connect to its own ports".to_owned());
     }
     if out.is_empty() {
         out.push("  no services, commands or ports".to_owned());

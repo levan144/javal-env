@@ -2,7 +2,16 @@
 ///
 /// A plugin exports only the interfaces for the hooks its `plugin.toml` lists
 /// in `[code]`. Every call runs in a fresh sandbox: nothing is kept between
-/// calls, memory is capped at 64 MiB and a call may take 5 seconds.
+/// calls, memory is capped at 64 MiB and each hook has a time limit.
+///
+/// The hooks `before-start`, `after-stop`, `health` and `run-action` also get,
+/// through WASI (in Rust, plain `std::fs` and `std::net`):
+///
+/// - `/state`: the service's own folder (`{state}` in `plugin.toml`), to read
+///   and write;
+/// - `/plugin`: the installed plugin's folder, read-only;
+/// - with `connect = true` in `[code]`, TCP connections to the plugin's own
+///   ports on 127.0.0.1.
 ///
 /// Version 1 only grows: new interfaces and worlds may be added, existing ones
 /// never change. A breaking change would be a new major version beside it.
@@ -72,6 +81,64 @@ interface validate {
     validate-settings: func(settings: list<setting>) -> result<_, string>;
 }
 
+/// Runs programs from the plugin's tool. Only for the hooks that get files.
+interface programs {
+    record output {
+        /// Absent when the program was ended by a signal.
+        exit-code: option<s32>,
+        /// The last 64 KiB of each.
+        stdout: string,
+        stderr: string,
+    }
+
+    /// Run one of the `programs` that `[code]` lists and wait for it, in the
+    /// service's folder and with its environment. There is no shell. `{state}`,
+    /// `{logs}` and `{version}` in the arguments are replaced with real paths.
+    /// The error says why it did not run; a program that ran and failed is a
+    /// result with its exit code.
+    run: func(program: string, args: list<string>) -> result<output, string>;
+}
+
+/// Hook `before-start`: prepare or migrate data.
+interface before-start {
+    use types.{setting};
+
+    /// Called each time before `service` starts, after its config files are
+    /// written and its setup steps are done (60 seconds). Not called when it is
+    /// started again after a crash. An error stops the start.
+    before-start: func(service: string, settings: list<setting>) -> result<_, string>;
+}
+
+/// Hook `after-stop`: clean up.
+interface after-stop {
+    use types.{setting};
+
+    /// Called after `service` ended for good: it was stopped, or it crashed too
+    /// often (10 seconds). Not called when the computer or Javal Env is ended
+    /// by force. An error is only logged.
+    after-stop: func(service: string, settings: list<setting>) -> result<_, string>;
+}
+
+/// Hook `health`: say when a service is ready.
+interface health {
+    use types.{setting};
+
+    /// Called while `service` starts, once its ports accept connections, again
+    /// and again until it returns without an error or 15 seconds are over. The
+    /// error says what it is waiting for. Not called later.
+    check-health: func(service: string, settings: list<setting>) -> result<_, string>;
+}
+
+/// Hook `run-action`: actions with `code = true`.
+interface actions {
+    use types.{setting};
+
+    /// Called when the user runs the action `id` (its `timeout_secs`). Gets the
+    /// checked `inputs`. The text is shown to the user, an error as a failure.
+    /// `service` is absent when the plugin has none.
+    run-action: func(id: string, service: option<string>, inputs: list<setting>, settings: list<setting>) -> result<string, string>;
+}
+
 /// For plugins with the `render-files` hook.
 world renders-files {
     import logging;
@@ -84,8 +151,40 @@ world validates-settings {
     export validate;
 }
 
+/// For plugins with the `before-start` hook.
+world prepares-start {
+    import logging;
+    import programs;
+    export before-start;
+}
+
+/// For plugins with the `after-stop` hook.
+world cleans-up {
+    import logging;
+    import programs;
+    export after-stop;
+}
+
+/// For plugins with the `health` hook.
+world checks-health {
+    import logging;
+    import programs;
+    export health;
+}
+
+/// For plugins with the `run-action` hook.
+world runs-actions {
+    import logging;
+    import programs;
+    export actions;
+}
+
 /// Everything version 1 has.
 world plugin {
     include renders-files;
     include validates-settings;
+    include prepares-start;
+    include cleans-up;
+    include checks-health;
+    include runs-actions;
 }
