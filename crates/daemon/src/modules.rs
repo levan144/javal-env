@@ -182,8 +182,9 @@ pub fn sync_shims_or_warn(paths: &Paths, shim_exe: Option<&Path>) {
 
 /// Make the shims folder match the enabled modules and installed versions.
 /// Without `shim_exe` (tests, unusual installs) only `shims.json` is
-/// written.
+/// written. Also writes the `php.ini` files the `php` shim points to.
 pub fn sync_shims(paths: &Paths, shim_exe: Option<&Path>) -> Result<()> {
+    crate::php::write_all(paths);
     let dir = paths.shims_dir();
     fs::create_dir_all(&dir).map_err(io_err(format!("creating {}", dir.display())))?;
     let desired = desired_shims(paths)?;

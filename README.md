@@ -90,6 +90,14 @@ jve use nginx latest        # follow the newest again
 A database stays on the release that last used its data until you choose a newer one, because
 its files cannot go back. PHP is chosen per site (`jve site set shop --php 8.3`).
 
+PHP limits and extensions are per version, for its sites and for `php` on the command line:
+
+```sh
+jve php 8.4                                  # show them
+jve php 8.4 --memory 1024 --upload 512       # in MB; running sites get them at once
+jve php 8.4 --on xdebug --off intl           # Xdebug is downloaded when it is missing
+```
+
 Services can run **on demand**: they sleep until something needs them, start within a
 moment, and stop again after some idle time. Web servers wake when a browser asks for one of
 their sites (this needs the front proxy, on by default); databases, caches, mail catchers and

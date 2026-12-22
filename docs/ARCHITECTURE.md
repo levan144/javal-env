@@ -669,9 +669,9 @@ no PHP-FPM and php-cgi cannot fork workers there, so a pool is N plain `php-cgi 
 processes (`[php] workers`, default 4, max 8), each supervised on its own port
 (`20000 + major*100 + minor*10 + worker`, so 8.3 uses 20830-20837) and balanced by an
 Nginx `upstream`. The same design runs on every OS. `PHP_FCGI_MAX_REQUESTS=0` keeps
-workers from exiting on their own. Each pool gets a managed `php.ini` (rewritten every
-start; enables common extensions the build ships) and `conf.d/custom.ini` for the user,
-which is never overwritten and loads last via `PHP_INI_SCAN_DIR`.
+workers from exiting on their own. Each pool gets a managed `php.ini` (see "PHP settings") and
+`conf.d/custom.ini` for the user, which is never overwritten and loads last via
+`PHP_INI_SCAN_DIR`.
 
 Pools run only while the PHP module is on and a web server that has one of the pool's sites
 runs: they start before that server and stop when the last such server stops (a restart
@@ -846,6 +846,30 @@ for every service.
   `jve on-demand <service> [on|off] [--idle MINUTES]`; MCP `set_service_on_demand`
   (change); app Services page (switch and idle time per service); the tray offers
   "Start … (sleeping)".
+
+## PHP settings
+
+`[php.versions."8.4"]` in `config.toml` holds what the user changed for one minor version:
+`memory_mb` (512), `upload_mb` (128), `max_seconds` (120) and `extensions`, a table of names
+turned on or off. The common extensions a build ships are on by default (`php.rs`). The
+daemon writes `services/php-8.4/php.ini` from it at every start, install, removal and change.
+
+- **An extension** comes with PHP (its `ext` folder) or is a tool of its own in the registry,
+  named `php-<minor>-<extension>` (`php-8.4-xdebug`), whose archive holds the library file at
+  its root. So a new one needs a registry entry and no code. Turning it on installs it.
+- **`php.set`** (`PhpSetParams`; returns `PhpInfo`) first runs `php-cgi -m` with the new
+  extensions; one that does not load is refused with PHP's own message and nothing is saved.
+  Then it saves, writes the file and restarts the version's running workers. `php.list`
+  shows every installed minor version.
+- **Command line.** The shim points `php` to the same files (`PHPRC`, `PHP_INI_SCAN_DIR`),
+  unless the user set these variables, so Composer and Artisan see the extensions the sites
+  have.
+- **Xdebug** is an extension with fixed settings: it debugs only requests that ask for it
+  (`start_with_request = trigger`) and connects to `127.0.0.1:9003`.
+- **Web servers** set no limits of their own: Nginx's 1 MB body limit is off, and both wait
+  an hour for PHP, which also lets a page stop at a breakpoint.
+- CLI `jve php [version] [--memory --upload --time --on --off]`; MCP `php_settings` (read)
+  and `set_php_settings` (change); app: the settings button of a PHP version on Services.
 
 ## Service versions
 

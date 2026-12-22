@@ -11,6 +11,8 @@ import type {
   HostsStatus,
   MetricSample,
   ModuleInfo,
+  PhpInfo,
+  PhpSetParams,
   PluginInfo,
   PluginSourceInfo,
   ServiceInfo,
@@ -54,6 +56,23 @@ export function mockTransport(): Transport {
       message: "kept stopping (exit code 1), gave up after 5 tries",
     },
   ];
+  const php: PhpInfo = {
+    php: "8.3",
+    version: "8.3.14",
+    memory_mb: 512,
+    upload_mb: 128,
+    max_seconds: 120,
+    extensions: [
+      ...["bz2", "curl", "exif", "ffi", "fileinfo", "ftp", "gd", "gettext", "gmp", "intl", "ldap", "mbstring"],
+      ...["mysqli", "opcache", "openssl", "pdo_mysql", "pdo_pgsql", "pdo_sqlite", "pgsql", "soap", "sockets"],
+      ...["sodium", "sqlite3", "tidy", "xdebug", "xsl", "zip"],
+    ].map((name) => ({
+      name,
+      installed: name !== "xdebug",
+      on: !["bz2", "ffi", "ftp", "gettext", "gmp", "ldap", "opcache", "soap", "sockets", "tidy", "xdebug", "xsl"].includes(name),
+    })),
+    custom_ini: "C:\\Users\\dev\\AppData\\Local\\Javal\\Env\\services\\php-8.3\\conf.d\\custom.ini",
+  };
   const sites: SiteInfo[] = [
     {
       name: "shop",
@@ -132,6 +151,8 @@ export function mockTransport(): Transport {
     postgresql: ["17.2", "16.6"],
     phpmyadmin: ["5.2.3"],
     composer: ["2.8.4"],
+    "php-8.3-xdebug": ["3.4.1"],
+    "php-8.3-redis": ["6.1.0"],
   };
   const moduleFor = (tool: string): ModuleInfo => {
     const m = modules.find((x) => x.tool === tool);
@@ -417,6 +438,20 @@ export function mockTransport(): Transport {
       if (p.version) cur.chosen_version = p.version;
       else delete cur.chosen_version;
       return setStatus(p.service, cur.status);
+    },
+    "php.list": () => ({ versions: [structuredClone(php)] }),
+    "php.set": async (p: PhpSetParams) => {
+      const { php: _, extensions = {}, ...limits } = p;
+      for (const [name, on] of Object.entries(extensions)) {
+        let e = php.extensions.find((x) => x.name === name);
+        if (!e) php.extensions.push((e = { name, on: false, installed: false }));
+        // The download.
+        if (on && !e.installed) await new Promise((r) => setTimeout(r, 1500));
+        e.on = on;
+        e.installed ||= on;
+      }
+      Object.assign(php, limits);
+      return structuredClone(php);
     },
     "services.stop": (p) => setStatus(p.service, "stopped"),
     "services.restart": (p) => setStatus(p.service, "running"),

@@ -25,6 +25,7 @@ use javal_env_core::version::{Version, VersionRequest, best_match, installed_ver
 
 use crate::installer::InstallError;
 use crate::modules;
+use crate::php;
 use crate::phpmyadmin;
 use crate::services::{log_path, state_dir};
 use crate::supervisor::ServiceSpec;
@@ -39,25 +40,6 @@ pub const POOL_PREFIX: &str = "php-";
 /// else there is the user's and is left alone.
 const SITE_FILE_PREFIX: &str = "site-";
 const UPSTREAMS_FILE: &str = "_php-upstreams.conf";
-
-/// Extensions switched on when the PHP build ships them.
-const WANTED_EXTENSIONS: &[&str] = &[
-    "curl",
-    "exif",
-    "fileinfo",
-    "gd",
-    "intl",
-    "mbstring",
-    "mysqli",
-    "openssl",
-    "pdo_mysql",
-    "pdo_pgsql",
-    "pdo_sqlite",
-    "pgsql",
-    "sodium",
-    "sqlite3",
-    "zip",
-];
 
 fn site_err(e: SiteError) -> InstallError {
     match e {
@@ -194,6 +176,19 @@ pub fn needed_pools(paths: &Paths, servers: &[String]) -> Result<Vec<Pool>> {
     pools.sort_by(|a, b| a.name.cmp(&b.name));
     pools.dedup_by(|a, b| a.name == b.name);
     Ok(pools)
+}
+
+/// The pool of every installed PHP minor version, newest first.
+pub fn all_pools(paths: &Paths) -> Result<Vec<Pool>> {
+    let installed = all_installed_php(paths)?;
+    let n = workers(paths)?;
+    let mut minors: Vec<Version> = installed.iter().filter_map(|v| Version::parse(v)).collect();
+    minors.sort_by(|a, b| b.cmp(a));
+    minors.dedup_by_key(|v| pool_name(v));
+    Ok(minors
+        .iter()
+        .filter_map(|v| pool_for(paths, v, &installed, n))
+        .collect())
 }
 
 /// Pool by service name (`php-8.3`), whether or not a site needs it.
@@ -775,31 +770,17 @@ pub fn render_sites(
     Ok(Rendered { https, warnings })
 }
 
-/// Specs for every worker of `pool`. Writes the pool's managed `php.ini`
-/// (every start) and creates `conf.d/custom.ini` for the user's own
-/// settings once; files in `conf.d` load after `php.ini`, so they win.
+/// Specs for every worker of `pool`. Writes its `php.ini`, so a start always
+/// has the current settings.
 pub fn pool_specs(paths: &Paths, pool: &Pool) -> Result<Vec<ServiceSpec>> {
     let program = find_executable(&pool.version_dir, "php-cgi").ok_or_else(|| {
         InstallError::NotFound(format!("PHP {} has no php-cgi executable", pool.version))
     })?;
-    let state = state_dir(paths, &pool.name);
-    let conf_d = state.join("conf.d");
-    for dir in [&conf_d, &paths.logs_dir()] {
-        fs::create_dir_all(dir)
-            .map_err(|e| InstallError::Failed(format!("creating {}: {e}", dir.display())))?;
-    }
-    let ini = state.join("php.ini");
-    fs::write(&ini, managed_ini(pool))
-        .map_err(|e| InstallError::Failed(format!("writing {}: {e}", ini.display())))?;
-    let custom = conf_d.join("custom.ini");
-    if !custom.exists() {
-        fs::write(
-            &custom,
-            "; Your PHP settings for this version. Javal Env never overwrites this file.\n\
-             ; Example: memory_limit = 1G\n",
-        )
-        .map_err(|e| InstallError::Failed(format!("writing {}: {e}", custom.display())))?;
-    }
+    let logs = paths.logs_dir();
+    fs::create_dir_all(&logs)
+        .map_err(|e| InstallError::Failed(format!("creating {}: {e}", logs.display())))?;
+    let ini = php::write_ini(paths, pool)?;
+    let conf_d = php::conf_d(paths, pool);
     let ini_arg = ini.to_string_lossy().into_owned();
     Ok(pool
         .ports
@@ -826,7 +807,7 @@ pub fn pool_specs(paths: &Paths, pool: &Pool) -> Result<Vec<ServiceSpec>> {
                     conf_d.to_string_lossy().into_owned(),
                 ),
             ],
-            cwd: state.clone(),
+            cwd: state_dir(paths, &pool.name),
             stop: None,
             ports: vec![*port],
             log: log_path(paths, &pool.name),
@@ -837,41 +818,6 @@ pub fn pool_specs(paths: &Paths, pool: &Pool) -> Result<Vec<ServiceSpec>> {
             after_stop: None,
         })
         .collect())
-}
-
-fn managed_ini(pool: &Pool) -> String {
-    let mut s = format!(
-        "; Written by Javal Env for PHP {} on every start; edits are lost.\n\
-         ; Put your own settings in conf.d/custom.ini next to this file.\n\
-         memory_limit = 512M\n\
-         upload_max_filesize = 128M\n\
-         post_max_size = 128M\n\
-         max_execution_time = 120\n\
-         display_errors = On\n\
-         display_startup_errors = On\n\
-         error_reporting = E_ALL\n\
-         log_errors = On\n\
-         cgi.fix_pathinfo = 1\n",
-        pool.version
-    );
-    let ext = pool.version_dir.join("ext");
-    if ext.is_dir() {
-        s.push_str(&format!(
-            "extension_dir = \"{}\"\n",
-            slashes(&ext.to_string_lossy())
-        ));
-        for name in WANTED_EXTENSIONS {
-            let file = if cfg!(windows) {
-                format!("php_{name}.dll")
-            } else {
-                format!("{name}.so")
-            };
-            if ext.join(file).is_file() {
-                s.push_str(&format!("extension = {name}\n"));
-            }
-        }
-    }
-    s
 }
 
 #[cfg(test)]
@@ -1360,8 +1306,8 @@ mod tests {
         assert_eq!(specs[1].name, "php-8.2-w2");
         assert!(specs[1].args.contains(&"127.0.0.1:20821".to_owned()));
         let ini = fs::read_to_string(state_dir(&paths, "php-8.2").join("php.ini")).expect("ini");
-        assert!(ini.contains("extension = mbstring"));
-        assert!(!ini.contains("extension = openssl"));
+        assert!(ini.contains("extension = \"mbstring\""));
+        assert!(!ini.contains("openssl"));
         let custom = state_dir(&paths, "php-8.2").join("conf.d/custom.ini");
         fs::write(&custom, "memory_limit = 1G\n").expect("edit");
         pool_specs(&paths, &pool).expect("again");

@@ -76,7 +76,7 @@ pub(crate) fn enabled(paths: &Paths) -> Result<Vec<String>> {
 
 /// Folder for a service's generated config, pid files and temp files.
 pub fn state_dir(paths: &Paths, service: &str) -> PathBuf {
-    paths.data_dir().join("services").join(service)
+    paths.service_dir(service)
 }
 
 /// Take over services an earlier daemon left running (databases), so a

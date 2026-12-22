@@ -21,13 +21,14 @@ use javal_env_core::rpc::{
     ActionResult, AvailableResult, DbCreateParams, DbCredentials, DbPasswordParams, Event,
     HostsStatus, InstallParams, InstallResult, InstalledResult, LogsParams, LogsResult,
     ModuleActions, ModuleInfo, ModuleParams, ModuleSettings, ModuleSettingsPatch, ModulesResult,
-    OnDemandParams, PluginIdParams, PluginInfo, PluginInstallLocalParams, PluginInstallParams,
-    PluginRemoveParams, PluginSourceAddParams, PluginSourceRemoveParams, PluginSourcesResult,
-    PluginsAvailableResult, PluginsResult, ProxyStatus, RemoveParams, RunActionParams, ServiceInfo,
-    ServiceParams, ServiceVersionParams, ServicesResult, Settings, SettingsPatch, SiteAddParams,
-    SiteConfig, SiteDetectParams, SiteDetected, SiteInfo, SiteParams, SiteRemoved,
-    SiteRoutesParams, SiteRulesParams, SiteUpdateParams, SitesResult, StatusResult, TlsStatus,
-    ToolFilter, TopicsParams, method, topic,
+    OnDemandParams, PhpInfo, PhpResult, PhpSetParams, PluginIdParams, PluginInfo,
+    PluginInstallLocalParams, PluginInstallParams, PluginRemoveParams, PluginSourceAddParams,
+    PluginSourceRemoveParams, PluginSourcesResult, PluginsAvailableResult, PluginsResult,
+    ProxyStatus, RemoveParams, RunActionParams, ServiceInfo, ServiceParams, ServiceVersionParams,
+    ServicesResult, Settings, SettingsPatch, SiteAddParams, SiteConfig, SiteDetectParams,
+    SiteDetected, SiteInfo, SiteParams, SiteRemoved, SiteRoutesParams, SiteRulesParams,
+    SiteUpdateParams, SitesResult, StatusResult, TlsStatus, ToolFilter, TopicsParams, method,
+    topic,
 };
 use serde_json::Value;
 
@@ -113,6 +114,28 @@ enum Cmd {
         service: String,
         /// An installed version or the start of one.
         version: Option<String>,
+    },
+    /// Limits and extensions of a PHP version, for its sites and for `php`
+    /// here: `jve php 8.4 --memory 1024 --on xdebug`. Without options, show
+    /// them. Running sites get the change at once.
+    Php {
+        /// Minor version, `8.4`; without it, every installed one is shown.
+        version: Option<String>,
+        /// Memory a page may use, in MB.
+        #[arg(long, value_name = "MB", requires = "version")]
+        memory: Option<u32>,
+        /// Largest uploaded file, in MB.
+        #[arg(long, value_name = "MB", requires = "version")]
+        upload: Option<u32>,
+        /// Longest time a page may take, in seconds; 0 for no limit.
+        #[arg(long, value_name = "SECONDS", requires = "version")]
+        time: Option<u32>,
+        /// Extensions to turn on; one that PHP does not ship is downloaded.
+        #[arg(long, value_name = "NAME", value_delimiter = ',', requires = "version")]
+        on: Vec<String>,
+        /// Extensions to turn off.
+        #[arg(long, value_name = "NAME", value_delimiter = ',', requires = "version")]
+        off: Vec<String>,
     },
     /// Let a web server, database or other service start on its first
     /// request or connection and stop after idle time:
@@ -760,6 +783,61 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 println!("{}", version_text(&s));
             }
             Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Php {
+            version,
+            memory,
+            upload,
+            time,
+            on,
+            off,
+        } => {
+            let mut c = client(&endpoint).await?;
+            let change = memory.or(upload).or(time).is_some() || !on.is_empty() || !off.is_empty();
+            let shown: Vec<PhpInfo> = match version {
+                Some(php) if change => {
+                    if let Some(name) = on.iter().find(|n| off.contains(n)) {
+                        anyhow::bail!("`{name}` is in both --on and --off");
+                    }
+                    let p = PhpSetParams {
+                        php,
+                        memory_mb: memory,
+                        upload_mb: upload,
+                        max_seconds: time,
+                        extensions: on
+                            .into_iter()
+                            .map(|n| (n, true))
+                            .chain(off.into_iter().map(|n| (n, false)))
+                            .collect(),
+                    };
+                    vec![c.call_as(method::PHP_SET, serde_json::to_value(p)?).await?]
+                }
+                version => {
+                    let r: PhpResult = c.call_as(method::PHP_LIST, Value::Null).await?;
+                    let mut all = r.versions;
+                    if let Some(v) = version {
+                        all.retain(|p| p.php == v);
+                        if all.is_empty() {
+                            anyhow::bail!("PHP {v} is not installed; try `jve install php {v}`");
+                        }
+                    }
+                    all
+                }
+            };
+            if cli.json {
+                println!("{}", serde_json::to_string(&shown)?);
+            } else if shown.is_empty() {
+                println!("No PHP is installed; try `jve install php`.");
+            } else {
+                for p in &shown {
+                    println!("{}", php_text(p));
+                }
+            }
+            Ok(if shown.iter().any(|p| p.message.is_some()) {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            })
         }
         Cmd::OnDemand {
             service,
@@ -2001,6 +2079,41 @@ fn version_text(s: &ServiceInfo) -> String {
     }
 }
 
+/// One version of `jve php`.
+fn php_text(p: &PhpInfo) -> String {
+    let names = |on: bool| {
+        let names: Vec<&str> = p
+            .extensions
+            .iter()
+            .filter(|e| e.installed && e.on == on)
+            .map(|e| e.name.as_str())
+            .collect();
+        if names.is_empty() {
+            "none".to_owned()
+        } else {
+            names.join(", ")
+        }
+    };
+    let time = match p.max_seconds {
+        0 => "no limit".to_owned(),
+        s => format!("{s} s"),
+    };
+    let mut s = format!(
+        "PHP {}\n  memory {} MB, uploads up to {} MB, time {time}\n  on:  {}\n  off: {}\n  \
+         your own settings: {}",
+        p.version,
+        p.memory_mb,
+        p.upload_mb,
+        names(true),
+        names(false),
+        p.custom_ini
+    );
+    if let Some(m) = &p.message {
+        s.push_str(&format!("\n  {m}"));
+    }
+    s
+}
+
 /// The on-demand line of `jve on-demand`.
 fn on_demand_text(s: &ServiceInfo) -> String {
     match &s.on_demand {
@@ -2255,6 +2368,7 @@ fn spawn_daemon(endpoint: &Endpoint) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+    use javal_env_core::rpc::PhpExtension;
 
     #[test]
     fn cli_definition_is_valid() {
@@ -2456,6 +2570,55 @@ mod tests {
         ));
         let c = Cli::try_parse_from(["jve", "use", "nginx"]).expect("show");
         assert!(matches!(c.command, Cmd::Use { version: None, .. }));
+    }
+
+    #[test]
+    fn php_command_parses_and_prints() {
+        let c = Cli::try_parse_from([
+            "jve",
+            "php",
+            "8.4",
+            "--memory",
+            "1024",
+            "--on",
+            "xdebug,redis",
+            "--off",
+            "intl",
+        ])
+        .expect("set");
+        assert!(matches!(
+            c.command,
+            Cmd::Php { version: Some(v), memory: Some(1024), on, off, .. }
+                if v == "8.4" && on == ["xdebug", "redis"] && off == ["intl"]
+        ));
+        assert!(Cli::try_parse_from(["jve", "php"]).is_ok());
+        assert!(Cli::try_parse_from(["jve", "php", "--memory", "512"]).is_err());
+
+        let extension = |name: &str, on, installed| PhpExtension {
+            name: name.into(),
+            on,
+            installed,
+        };
+        let text = php_text(&PhpInfo {
+            php: "8.4".into(),
+            version: "8.4.15".into(),
+            memory_mb: 512,
+            upload_mb: 128,
+            max_seconds: 0,
+            extensions: vec![
+                extension("curl", true, true),
+                extension("xdebug", false, false),
+            ],
+            custom_ini: "custom.ini".into(),
+            message: Some("saved, but it did not start".into()),
+        });
+        assert!(text.contains("time no limit"), "{text}");
+        assert!(text.contains("on:  curl"), "{text}");
+        assert!(
+            text.contains("off: none"),
+            "not installed is not off: {text}"
+        );
+        assert!(text.contains("did not start"), "{text}");
     }
 
     #[test]

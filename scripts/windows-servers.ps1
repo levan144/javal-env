@@ -108,7 +108,7 @@ try {
 <?php
 $password = file_get_contents(__DIR__ . '/../tmp/password.txt');
 $db = new mysqli('127.0.0.1', 'root', $password, '', 3307);
-echo 'php=', PHP_VERSION, ' https=', $_SERVER['HTTPS'] ?? 'off',
+echo 'php=', PHP_VERSION, ' memory=', ini_get('memory_limit'), ' soap=', (int) extension_loaded('soap'), ' https=', $_SERVER['HTTPS'] ?? 'off',
      ' server=', $_SERVER['SERVER_SOFTWARE'],
      ' db=', $db->query('SELECT VERSION() v')->fetch_object()->v;
 '@
@@ -136,6 +136,15 @@ echo 'php=', PHP_VERSION, ' https=', $_SERVER['HTTPS'] ?? 'off',
         Expect $page "db=11.8"
         Expect (Get-Page "https://$site" $site) "https=on"
     }
+
+    Step "PHP limits and extensions"
+    Expect (Get-Page "http://shop.test" "shop.test") "memory=512M soap=0"
+    Jve php 8.4 --memory 640 --on soap | Out-Null
+    foreach ($site in "shop.test", "old.test") {
+        Expect (Get-Page "http://$site" $site) "memory=640M soap=1"
+    }
+    $cli = & "$root\data\shims\php.exe" -r "echo ini_get('memory_limit'), (int) extension_loaded('mbstring');"
+    Expect "$cli" "640M1"
 
     Step "Rules change without a restart"
     $good = @{

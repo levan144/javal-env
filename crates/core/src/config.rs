@@ -113,6 +113,24 @@ pub struct ServicesConfig {
 pub struct PhpConfig {
     /// php-cgi workers per PHP version (1-8, default 4).
     pub workers: Option<u16>,
+    /// Settings by minor version: `[php.versions."8.4"]`.
+    #[serde(default)]
+    pub versions: std::collections::BTreeMap<String, PhpSettings>,
+}
+
+/// Settings of one PHP minor version; what is missing has a default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhpSettings {
+    /// `memory_limit` in MB.
+    pub memory_mb: Option<u32>,
+    /// Largest uploaded file in MB.
+    pub upload_mb: Option<u32>,
+    /// `max_execution_time` in seconds; 0 for no limit.
+    pub max_seconds: Option<u32>,
+    /// Extensions turned on or off: `{ xdebug = true, intl = false }`.
+    #[serde(default)]
+    pub extensions: std::collections::BTreeMap<String, bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

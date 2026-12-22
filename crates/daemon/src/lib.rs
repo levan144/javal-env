@@ -16,6 +16,7 @@ pub mod installer;
 pub mod metrics;
 pub mod modules;
 pub mod ondemand;
+mod php;
 pub mod phpmyadmin;
 pub mod plugin_code;
 pub mod plugin_registry;
@@ -38,13 +39,14 @@ use javal_env_core::paths::Paths;
 use javal_env_core::rpc::{
     DbCreateParams, DbPasswordParams, Event, Id, InstallParams, InstalledResult, LogsParams,
     LogsResult, METRICS_INTERVAL_MS, MetricsHistoryParams, MetricsHistoryResult, ModuleParams,
-    ModuleSettingsPatch, ModulesResult, Notification, OnDemandParams, PingResult, PluginIdParams,
-    PluginInstallLocalParams, PluginInstallParams, PluginRemoveParams, PluginSourceAddParams,
-    PluginSourceRemoveParams, PluginSourcesResult, PluginsResult, ProxyStatus, RemoveParams,
-    Request, Response, RpcError, RunActionParams, ServiceParams, ServiceVersionParams,
-    ServicesResult, SettingsPatch, SiteAddParams, SiteConfig, SiteDetectParams, SiteInfo,
-    SiteParams, SiteRemoved, SiteRoutesParams, SiteRulesParams, SiteUpdateParams, SitesResult,
-    StatusResult, ToolFilter, TopicsParams, TopicsResult, code, method,
+    ModuleSettingsPatch, ModulesResult, Notification, OnDemandParams, PhpInfo, PhpResult,
+    PhpSetParams, PingResult, PluginIdParams, PluginInstallLocalParams, PluginInstallParams,
+    PluginRemoveParams, PluginSourceAddParams, PluginSourceRemoveParams, PluginSourcesResult,
+    PluginsResult, ProxyStatus, RemoveParams, Request, Response, RpcError, RunActionParams,
+    ServiceParams, ServiceVersionParams, ServicesResult, SettingsPatch, SiteAddParams, SiteConfig,
+    SiteDetectParams, SiteInfo, SiteParams, SiteRemoved, SiteRoutesParams, SiteRulesParams,
+    SiteUpdateParams, SitesResult, StatusResult, ToolFilter, TopicsParams, TopicsResult, code,
+    method,
 };
 use javal_env_core::site;
 use plugin_code::Preparation;
@@ -456,6 +458,9 @@ async fn handle(req: Request, state: &State) -> Response {
                         )),
                     );
                 }
+                if let Some(why) = php::extension_in_use(&state.paths, &p.tool) {
+                    return respond(req.id, Err(RpcError::new(code::INVALID_PARAMS, why)));
+                }
                 let paths = state.paths.clone();
                 let shim = state.shim_exe.clone();
                 let tool = p.tool.clone();
@@ -531,6 +536,16 @@ async fn handle(req: Request, state: &State) -> Response {
                 }
                 to_value(ServicesResult { services })
             }),
+        method::PHP_LIST => {
+            let paths = state.paths.clone();
+            blocking(move || php::list(&paths))
+                .await
+                .and_then(|versions| to_value(PhpResult { versions }))
+        }
+        method::PHP_SET => match params::<PhpSetParams>(req.params) {
+            Ok(p) => set_php(state, p).await.and_then(to_value),
+            Err(e) => Err(e),
+        },
         method::SERVICES_START | method::SERVICES_STOP | method::SERVICES_RESTART => {
             match params::<ServiceParams>(req.params) {
                 Ok(p) => service_action(state, &req.method, &p.service)
@@ -1867,6 +1882,34 @@ async fn set_service_version(
                 .unwrap_or_else(|| format!("see its log, {}", info.log)),
         );
         return Err(saved(why, &format!("does not stay up on {next}")));
+    }
+    Ok(info)
+}
+
+/// `php.set`: try the change, save it and restart the version's workers.
+async fn set_php(state: &State, p: PhpSetParams) -> Result<PhpInfo, RpcError> {
+    let _guard = state.changes.lock().await;
+    let paths = state.paths.clone();
+    let change = blocking(move || php::plan(&paths, &p)).await?;
+    php::check(&state.paths, &change).await.map_err(rpc_err)?;
+    let pool = change.pool.clone();
+    let paths = state.paths.clone();
+    let mut info = blocking(move || {
+        php::save(&paths, &change)?;
+        php::info(&paths, &change.pool)
+    })
+    .await?;
+    if !services::pool_workers(&state.supervisor, &pool.name)
+        .await
+        .is_empty()
+    {
+        stop_pool(state, &pool.name).await;
+        if let Err(e) = start_pool(state, &pool).await {
+            info.message = Some(format!(
+                "saved, but {} did not start: {}",
+                pool.name, e.message
+            ));
+        }
     }
     Ok(info)
 }
