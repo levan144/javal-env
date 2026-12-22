@@ -22,6 +22,7 @@ pub mod plugin_registry;
 pub mod plugins;
 pub mod process;
 pub mod proxy;
+pub mod service_version;
 pub mod services;
 pub mod settings;
 pub mod sites;
@@ -40,10 +41,10 @@ use javal_env_core::rpc::{
     ModuleSettingsPatch, ModulesResult, Notification, OnDemandParams, PingResult, PluginIdParams,
     PluginInstallLocalParams, PluginInstallParams, PluginRemoveParams, PluginSourceAddParams,
     PluginSourceRemoveParams, PluginSourcesResult, PluginsResult, ProxyStatus, RemoveParams,
-    Request, Response, RpcError, RunActionParams, ServiceParams, ServicesResult, SettingsPatch,
-    SiteAddParams, SiteConfig, SiteDetectParams, SiteInfo, SiteParams, SiteRemoved,
-    SiteRoutesParams, SiteRulesParams, SiteUpdateParams, SitesResult, StatusResult, ToolFilter,
-    TopicsParams, TopicsResult, code, method,
+    Request, Response, RpcError, RunActionParams, ServiceParams, ServiceVersionParams,
+    ServicesResult, SettingsPatch, SiteAddParams, SiteConfig, SiteDetectParams, SiteInfo,
+    SiteParams, SiteRemoved, SiteRoutesParams, SiteRulesParams, SiteUpdateParams, SitesResult,
+    StatusResult, ToolFilter, TopicsParams, TopicsResult, code, method,
 };
 use javal_env_core::site;
 use plugin_code::Preparation;
@@ -356,6 +357,7 @@ fn may_change_ports(method: &str) -> bool {
             | method::PLUGINS_INSTALL_LOCAL
             | method::PLUGINS_UPDATE
             | method::PLUGINS_REMOVE
+            | method::SERVICES_SET_VERSION
             | method::VERSIONS_INSTALL
             | method::VERSIONS_REMOVE
     )
@@ -592,6 +594,10 @@ async fn handle(req: Request, state: &State) -> Response {
                     Err(e) => Err(e),
                 }
             }
+            Err(e) => Err(e),
+        },
+        method::SERVICES_SET_VERSION => match params::<ServiceVersionParams>(req.params) {
+            Ok(p) => set_service_version(state, p).await.and_then(to_value),
             Err(e) => Err(e),
         },
         method::SERVICES_SET_ON_DEMAND => match params::<OnDemandParams>(req.params) {
@@ -1244,6 +1250,14 @@ async fn run_service_action(
                     .start(spec)
                     .await
                     .map_err(|e| rpc_err(services::map_supervise(e)))?;
+                if let Some(version) = version_dir.as_deref().and_then(dir_name) {
+                    let (paths, owned) = (state.paths.clone(), name.to_owned());
+                    if let Err(e) =
+                        blocking(move || service_version::note_used(&paths, &owned, &version)).await
+                    {
+                        problems.push(e.message);
+                    }
+                }
                 // Routes and certificates now, so the proxy does not answer
                 // "no such site" while the server comes up.
                 if behind_proxy {
@@ -1752,6 +1766,45 @@ async fn sync_proxy(state: &State) -> Vec<String> {
         ondemand::watch_idle(state);
     }
     problems
+}
+
+fn dir_name(dir: &std::path::Path) -> Option<String> {
+    dir.file_name().map(|n| n.to_string_lossy().into_owned())
+}
+
+/// `services.set_version`: save the choice, and move a running service to it.
+async fn set_service_version(
+    state: &State,
+    p: ServiceVersionParams,
+) -> Result<javal_env_core::rpc::ServiceInfo, RpcError> {
+    let guard = state.changes.lock().await;
+    let paths = state.paths.clone();
+    let service = p.service.clone();
+    blocking(move || service_version::set(&paths, &p)).await?;
+    let running = state
+        .supervisor
+        .active_spec(&service)
+        .await
+        .and_then(|s| s.version_dir.as_deref().and_then(dir_name));
+    let Some(running) = running else {
+        return service_info(state, &service).await;
+    };
+    // Checked before the stop: a service that could not start again stays up.
+    let (paths, name) = (state.paths.clone(), service.clone());
+    let next = blocking(move || services::check_startable(&paths, &name)).await;
+    let problem = match next {
+        Ok(next) if next == running => return service_info(state, &service).await,
+        Ok(_) => {
+            match service_action_locked(state, &guard, method::SERVICES_RESTART, &service).await {
+                Ok(info) => return Ok(info),
+                Err(e) => format!("{service} did not start again: {}", e.message),
+            }
+        }
+        Err(e) => format!("{service} still runs {running}: {}", e.message),
+    };
+    let mut info = service_info(state, &service).await?;
+    info.message = Some(format!("saved, but {problem}"));
+    Ok(info)
 }
 
 /// `services.set_on_demand`: save the setting, then let the proxy know

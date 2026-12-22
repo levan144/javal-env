@@ -80,6 +80,16 @@ jve restart nginx
 jve stop nginx
 ```
 
+A service runs the newest version you installed. To run another one:
+
+```sh
+jve use nginx 1.28          # any installed 1.28; a running Nginx restarts on it
+jve use nginx latest        # follow the newest again
+```
+
+A database stays on the release that last used its data until you choose a newer one, because
+its files cannot go back. PHP is chosen per site (`jve site set shop --php 8.3`).
+
 Services can run **on demand**: they sleep until something needs them, start within a
 moment, and stop again after some idle time. Web servers wake when a browser asks for one of
 their sites (this needs the front proxy, on by default); databases, caches, mail catchers and

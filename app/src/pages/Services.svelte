@@ -10,7 +10,10 @@
   import { idleChoices, idleLabel } from "../lib/ondemand";
   import { href, type Route } from "../lib/route";
   import { shownServices, stateText, tone } from "../lib/services";
-  import { app, setOnDemand } from "../lib/state.svelte";
+  import { daemon } from "../lib/daemon";
+  import { app, setOnDemand, setVersion } from "../lib/state.svelte";
+  import type { ModuleInfo, ServiceInfo } from "../lib/types";
+  import { upgradesData, versionChoices } from "../lib/versions";
 
   let { route }: { route: Route } = $props();
   /** The service whose log is open; a part of the address, so links lead to it. */
@@ -24,6 +27,28 @@
     } finally {
       busy[name] = false;
     }
+  }
+
+  let modules = $state<ModuleInfo[]>([]);
+  $effect(() => {
+    // Without the list there is only no version to choose.
+    void daemon()
+      .then((d) => d.call<{ modules: ModuleInfo[] }>("modules.list"))
+      .then((r) => (modules = r.modules))
+      .catch(() => undefined);
+  });
+
+  async function useVersion(s: ServiceInfo, select: HTMLSelectElement) {
+    const version = select.value;
+    const category = modules.find((m) => m.id === s.module)?.category;
+    const question = `Move ${serviceLabel(s.name)} to ${version}? Your databases move with it and cannot go back to ${s.version}.`;
+    if (!upgradesData(s.name, category, s.version, version) || confirm(question)) {
+      busy[s.name] = true;
+      await setVersion(s.name, version);
+      busy[s.name] = false;
+    }
+    // Show what holds now, also after a refusal.
+    select.value = app.services.find((x) => x.name === s.name)?.chosen_version ?? "";
   }
   const shown = $derived(shownServices(app));
   const hidden = $derived(app.services.length - shown.length);
@@ -53,6 +78,7 @@
       <tbody class="divide-y divide-line border-t border-line">
         {#each shown as s (s.name)}
           {@const l = s.status === "running" ? latest(app, s.name) : undefined}
+          {@const versions = versionChoices(modules.find((m) => m.id === s.module)?.installed ?? [], s.chosen_version, s.version)}
           {@const why = app.startErrors[s.name] ?? s.message}
           <tr class:bg-accent-soft={logOf === s.name}>
             <td class="w-full max-w-0 min-w-52 px-5 py-2.5">
@@ -61,7 +87,18 @@
                 <div class="min-w-0">
                   <div class="truncate text-[15px] font-medium">
                     {serviceLabel(s.name)}
-                    {#if s.version}<span class="ml-1 text-[13px] font-normal text-muted">{s.version}</span>{/if}
+                    {#if versions.length && !s.name.startsWith("php-")}
+                      <select
+                        class="ml-1 cursor-pointer rounded-md bg-transparent text-[13px] font-normal text-muted hover:text-fg"
+                        value={s.chosen_version ?? ""}
+                        disabled={!!busy[s.name]}
+                        onchange={(e) => void useVersion(s, e.currentTarget)}
+                        aria-label="Version of {serviceLabel(s.name)}"
+                        title="Version it runs; a running service restarts on a new one"
+                      >
+                        {#each versions as v (v.value)}<option value={v.value}>{v.label}</option>{/each}
+                      </select>
+                    {:else if s.version}<span class="ml-1 text-[13px] font-normal text-muted">{s.version}</span>{/if}
                   </div>
                   <div class="flex items-center gap-2 text-[13px] text-muted">
                     <StateDot tone={tone(app, s)} /><span class="truncate">{stateText(app, s)}</span>

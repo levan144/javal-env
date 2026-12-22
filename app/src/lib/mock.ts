@@ -111,10 +111,10 @@ export function mockTransport(): Transport {
     installed,
   });
   const modules: ModuleInfo[] = [
-    mod("nginx", "Nginx", "web-server", "Fast web server; serves sites on ports 80 and 443.", true, ["1.27.3"]),
+    mod("nginx", "Nginx", "web-server", "Fast web server; serves sites on ports 80 and 443.", true, ["1.27.3", "1.26.2"]),
     mod("apache", "Apache", "web-server", "Apache HTTP Server on ports 8080 and 8443.", true, ["2.4.62"]),
     mod("php", "PHP", "language", "PHP for your sites and the command line.", true, ["8.3.14", "8.2.26"]),
-    mod("mariadb", "MariaDB", "database", "MySQL-compatible database on port 3307.", true, ["11.4.4"]),
+    mod("mariadb", "MariaDB", "database", "MySQL-compatible database on port 3307.", true, ["11.8.2", "11.4.4"]),
     mod("postgresql", "PostgreSQL", "database", "PostgreSQL database on port 5432.", true, ["17.2"]),
     mod("phpmyadmin", "phpMyAdmin", "web-app", "Manage MariaDB in the browser at phpmyadmin.test.", true, ["5.2.3"]),
     mod("composer", "Composer", "tool", "PHP dependency manager.", false, []),
@@ -352,6 +352,7 @@ export function mockTransport(): Transport {
     const next = {
       ...service(name, asleep ? "sleeping" : status, cur.version ?? "", cur.ports),
       ...(cur.on_demand ? { on_demand: cur.on_demand } : {}),
+      ...(cur.chosen_version ? { chosen_version: cur.chosen_version } : {}),
     };
     services[i] = next;
     emit({ topic: "service", service: next });
@@ -396,6 +397,24 @@ export function mockTransport(): Transport {
       else delete cur.on_demand;
       const running = cur.status === "running" || cur.status === "restarting";
       return setStatus(p.service, running ? cur.status : "stopped");
+    },
+    "services.set_version": (p) => {
+      const cur = services.find((s) => s.name === p.service);
+      const installed = modules.find((m) => m.id === cur?.module)?.installed ?? [];
+      // Without a choice a database stays on the release of its data.
+      const wanted = p.version ?? (cur?.name === "mariadb" ? cur.version : installed[0]);
+      const version = installed.find((v) => v === wanted || v.startsWith(`${wanted}.`));
+      if (!cur || !version) throw new DaemonError({ code: -32002, message: `unknown service \`${p.service}\`` });
+      if (cur.name === "mariadb" && version < (cur.version ?? "")) {
+        throw new DaemonError({
+          code: -32602,
+          message: `MariaDB ${version} cannot open the data folder: MariaDB ${cur.version} used it, and database files cannot go back to an older release`,
+        });
+      }
+      cur.version = version;
+      if (p.version) cur.chosen_version = p.version;
+      else delete cur.chosen_version;
+      return setStatus(p.service, cur.status);
     },
     "services.stop": (p) => setStatus(p.service, "stopped"),
     "services.restart": (p) => setStatus(p.service, "running"),

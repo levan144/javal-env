@@ -27,7 +27,7 @@ fn io_err(what: impl std::fmt::Display) -> impl FnOnce(io::Error) -> InstallErro
     move |e| InstallError::Failed(format!("{what}: {e}"))
 }
 
-fn load_config(paths: &Paths) -> Result<Config> {
+pub(crate) fn load_config(paths: &Paths) -> Result<Config> {
     Config::load(&paths.config_file()).map_err(|e| InstallError::Invalid(e.to_string()))
 }
 

@@ -12,6 +12,8 @@ export interface ServiceInfo {
   /** Unix seconds when the current process started. */
   since?: number;
   version?: string;
+  /** Version the user chose, as written (`11.4`); without one the newest installed runs. */
+  chosen_version?: string;
   ports: number[];
   message?: string;
   log: string;

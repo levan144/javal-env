@@ -847,6 +847,21 @@ for every service.
   (change); app Services page (switch and idle time per service); the tray offers
   "Start … (sleeping)".
 
+## Service versions
+
+A service runs the newest installed version unless the user chose one:
+`[service_versions] nginx = "1.28"` in `config.toml` (a version or the start of one).
+`services.set_version` (`ServiceVersionParams`: `service`, `version`; returns `ServiceInfo`
+with `chosen_version`) refuses what is not installed, and restarts a running service only
+when its version changes. A chosen version that was removed is an error on start, never
+silently replaced. CLI `jve use <service> [version|latest]`; MCP `set_service_version`
+(change); app Services page.
+
+Database files only move forward (`service_version.rs`). PostgreSQL needs the major in
+`PG_VERSION`. Other databases note the newest version that started on their data in
+`data/.javal-env-version`: without a choice they stay on that release (first two numbers),
+so installing a newer one never upgrades data by itself, and an older release is refused.
+
 ## HTTPS (local CA)
 
 Every site is served on `127.0.0.1:80` and `127.0.0.1:443`, and a default HTTPS server

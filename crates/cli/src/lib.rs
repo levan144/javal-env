@@ -24,10 +24,10 @@ use javal_env_core::rpc::{
     OnDemandParams, PluginIdParams, PluginInfo, PluginInstallLocalParams, PluginInstallParams,
     PluginRemoveParams, PluginSourceAddParams, PluginSourceRemoveParams, PluginSourcesResult,
     PluginsAvailableResult, PluginsResult, ProxyStatus, RemoveParams, RunActionParams, ServiceInfo,
-    ServiceParams, ServicesResult, Settings, SettingsPatch, SiteAddParams, SiteConfig,
-    SiteDetectParams, SiteDetected, SiteInfo, SiteParams, SiteRemoved, SiteRoutesParams,
-    SiteRulesParams, SiteUpdateParams, SitesResult, StatusResult, TlsStatus, ToolFilter,
-    TopicsParams, method, topic,
+    ServiceParams, ServiceVersionParams, ServicesResult, Settings, SettingsPatch, SiteAddParams,
+    SiteConfig, SiteDetectParams, SiteDetected, SiteInfo, SiteParams, SiteRemoved,
+    SiteRoutesParams, SiteRulesParams, SiteUpdateParams, SitesResult, StatusResult, TlsStatus,
+    ToolFilter, TopicsParams, method, topic,
 };
 use serde_json::Value;
 
@@ -106,6 +106,14 @@ enum Cmd {
     Stop { service: String },
     /// Restart a service.
     Restart { service: String },
+    /// Choose which installed version a service runs: `jve use nginx 1.28`,
+    /// or `latest` to follow the newest. Without a version, show the choice.
+    /// A running service restarts on it.
+    Use {
+        service: String,
+        /// An installed version or the start of one.
+        version: Option<String>,
+    },
     /// Let a web server, database or other service start on its first
     /// request or connection and stop after idle time:
     /// `jve on-demand mariadb on --idle 15`.
@@ -735,6 +743,24 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Use { service, version } => {
+            let mut c = client(&endpoint).await?;
+            let s = match version {
+                None => one_service(&mut c, &service).await?,
+                Some(_) => {
+                    let p = ServiceVersionParams { service, version };
+                    c.call_as(method::SERVICES_SET_VERSION, serde_json::to_value(p)?)
+                        .await?
+                }
+            };
+            if cli.json {
+                println!("{}", serde_json::to_string(&s)?);
+            } else {
+                print_service(&s);
+                println!("{}", version_text(&s));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::OnDemand {
             service,
             state,
@@ -742,13 +768,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         } => {
             let mut c = client(&endpoint).await?;
             let s: ServiceInfo = match (state, idle) {
-                (None, None) => {
-                    let r: ServicesResult = c.call_as(method::SERVICES_LIST, Value::Null).await?;
-                    r.services
-                        .into_iter()
-                        .find(|s| s.name == service)
-                        .ok_or_else(|| anyhow::anyhow!("unknown service `{service}`"))?
-                }
+                (None, None) => one_service(&mut c, &service).await?,
                 (state, idle) => {
                     c.call_as(
                         method::SERVICES_SET_ON_DEMAND,
@@ -1960,6 +1980,27 @@ fn minutes(n: u16) -> String {
     }
 }
 
+async fn one_service(c: &mut launch::DaemonClient, name: &str) -> anyhow::Result<ServiceInfo> {
+    let r: ServicesResult = c.call_as(method::SERVICES_LIST, Value::Null).await?;
+    r.services
+        .into_iter()
+        .find(|s| s.name == name)
+        .ok_or_else(|| anyhow::anyhow!("unknown service `{name}`"))
+}
+
+/// The version line of `jve use`.
+fn version_text(s: &ServiceInfo) -> String {
+    match &s.chosen_version {
+        Some(v) => format!(
+            "version: {v}, chosen; `jve use {} latest` goes back to the newest",
+            s.name
+        ),
+        None => {
+            "version: the newest installed (a database stays on the release of its data)".into()
+        }
+    }
+}
+
 /// The on-demand line of `jve on-demand`.
 fn on_demand_text(s: &ServiceInfo) -> String {
     match &s.on_demand {
@@ -2407,6 +2448,17 @@ mod tests {
     }
 
     #[test]
+    fn use_command_parses() {
+        let c = Cli::try_parse_from(["jve", "use", "nginx", "1.28"]).expect("set");
+        assert!(matches!(
+            c.command,
+            Cmd::Use { service, version: Some(v) } if service == "nginx" && v == "1.28"
+        ));
+        let c = Cli::try_parse_from(["jve", "use", "nginx"]).expect("show");
+        assert!(matches!(c.command, Cmd::Use { version: None, .. }));
+    }
+
+    #[test]
     fn on_demand_command_parses_and_prints() {
         let c =
             Cli::try_parse_from(["jve", "on-demand", "nginx", "on", "--idle", "5"]).expect("on");
@@ -2433,6 +2485,7 @@ mod tests {
             pid: None,
             since: None,
             version: None,
+            chosen_version: None,
             ports: vec![18080],
             message: None,
             log: String::new(),

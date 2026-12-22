@@ -215,6 +215,44 @@ async fn admin_on_a_running_server(state: &State, bin: &Path, svc: &Path) {
     assert_eq!(e.code, code::NOT_FOUND);
 }
 
+/// A newer release waits until it is chosen, a running server moves to it,
+/// and its data cannot go back.
+async fn other_versions(state: &State, paths: &Paths) {
+    let newer = paths.versions_dir().join("mariadb/11.8.2/bin");
+    exe(&newer, "mariadbd");
+    let info = |r: Response| -> ServiceInfo {
+        serde_json::from_value(r.result.expect("info")).expect("info")
+    };
+    let old = info(call(state, method::SERVICES_START).await);
+    assert_eq!(old.version.as_deref(), Some("11.4.4"));
+    let new = info(
+        admin(
+            state,
+            method::SERVICES_SET_VERSION,
+            json!({"version": "11.8"}),
+        )
+        .await,
+    );
+    assert_eq!(new.status, "running", "{new:?}");
+    assert_eq!(new.version.as_deref(), Some("11.8.2"));
+    assert_eq!(new.chosen_version.as_deref(), Some("11.8"));
+    assert_ne!(new.pid, old.pid);
+    let e = admin(
+        state,
+        method::SERVICES_SET_VERSION,
+        json!({"version": "11.4"}),
+    )
+    .await
+    .error
+    .expect("older release");
+    assert!(e.message.contains("cannot go back"), "{}", e.message);
+    // The same version by another name does not restart it.
+    let same = info(admin(state, method::SERVICES_SET_VERSION, json!({})).await);
+    assert_eq!((same.pid, same.chosen_version), (new.pid, None));
+    let r = call(state, method::SERVICES_STOP).await;
+    assert_eq!(info(r).version.as_deref(), Some("11.8.2"));
+}
+
 async fn first_start_creates_data_and_waits_for_port() {
     let tmp = tempfile::tempdir().expect("tmp");
     let paths = Paths::under(tmp.path());
@@ -315,6 +353,8 @@ async fn first_start_creates_data_and_waits_for_port() {
     )
     .await;
     assert!(r.error.is_none(), "{r:?}");
+
+    other_versions(&state, &paths).await;
 
     // A server that dies at once does not hold the call for the full wait.
     std::fs::write(svc.join("crash-server"), "").expect("marker");

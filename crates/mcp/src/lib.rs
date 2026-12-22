@@ -75,7 +75,7 @@ impl std::str::FromStr for Level {
 
 /// Level each tool needs. A tool missing here needs [`Level::Full`], so a
 /// new tool is never offered at a lower level by mistake.
-const NEEDS: [(&str, Level); 46] = [
+const NEEDS: [(&str, Level); 47] = [
     ("status", Level::Read),
     ("list_services", Level::Read),
     ("service_logs", Level::Read),
@@ -97,6 +97,7 @@ const NEEDS: [(&str, Level); 46] = [
     ("stop_service", Level::Change),
     ("restart_service", Level::Change),
     ("set_service_on_demand", Level::Change),
+    ("set_service_version", Level::Change),
     ("add_site", Level::Change),
     ("remove_site", Level::Change),
     ("set_site_routes", Level::Change),
@@ -218,6 +219,15 @@ pub struct OnDemandArg {
     /// Minutes without requests before it stops (1-1440, default 15).
     #[serde(default)]
     pub idle_minutes: Option<u16>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ServiceVersionArg {
+    /// Service name as `list_services` shows it (not PHP: sites choose theirs).
+    pub service: String,
+    /// An installed version or the start of one (`11.4`); `latest` for the
+    /// newest installed.
+    pub version: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1423,6 +1433,27 @@ impl JavalEnvMcp {
             "set_service_on_demand",
             method::SERVICES_SET_ON_DEMAND,
             params,
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Choose which installed version a service runs; a running service restarts on it. A database cannot go back to an older release once a newer one has used its data, so ask the user before moving a database to a newer release.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn set_service_version(
+        &self,
+        Parameters(a): Parameters<ServiceVersionArg>,
+    ) -> Result<CallToolResult, McpError> {
+        self.simple(
+            "set_service_version",
+            method::SERVICES_SET_VERSION,
+            json!({ "service": a.service, "version": a.version }),
         )
         .await
     }

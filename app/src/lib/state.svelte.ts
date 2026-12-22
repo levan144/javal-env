@@ -102,21 +102,31 @@ export async function startDaemon(): Promise<void> {
   }
 }
 
-/** Turn on-demand on or off (or change its idle time) and report the outcome. */
-export async function setOnDemand(name: string, enabled: boolean, idleMinutes?: number): Promise<void> {
+/** Change a setting of one service and report the outcome. */
+async function setOnService(method: string, params: Record<string, unknown>): Promise<void> {
   const d = await daemon();
   try {
-    const info = await d.call<ServiceInfo>("services.set_on_demand", {
-      service: name,
-      enabled,
-      ...(idleMinutes === undefined ? {} : { idle_minutes: idleMinutes }),
-    });
+    const info = await d.call<ServiceInfo>(method, params);
     const i = app.services.findIndex((s) => s.name === info.name);
     if (i >= 0) app.services[i] = info;
     if (info.message) toast("error", info.message);
   } catch (e) {
     toast("error", errorText(e));
   }
+}
+
+/** Turn on-demand on or off (or change its idle time). */
+export function setOnDemand(name: string, enabled: boolean, idleMinutes?: number): Promise<void> {
+  return setOnService("services.set_on_demand", {
+    service: name,
+    enabled,
+    ...(idleMinutes === undefined ? {} : { idle_minutes: idleMinutes }),
+  });
+}
+
+/** Choose the version a service runs; empty for the newest installed. */
+export function setVersion(name: string, version: string): Promise<void> {
+  return setOnService("services.set_version", { service: name, ...(version ? { version } : {}) });
 }
 
 /** Run a service action and report the outcome. */

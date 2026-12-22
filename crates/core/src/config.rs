@@ -58,6 +58,10 @@ pub struct Config {
     /// service name: `[on_demand.nginx] idle_minutes = 15`.
     #[serde(default)]
     pub on_demand: std::collections::BTreeMap<String, OnDemandConfig>,
+    /// Version a service runs instead of the newest installed, by service
+    /// name: `[service_versions] mariadb = "11.4"`.
+    #[serde(default)]
+    pub service_versions: std::collections::BTreeMap<String, String>,
 }
 
 /// Idle time before an on-demand service stops when nothing names one.
