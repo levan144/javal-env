@@ -1,0 +1,32 @@
+# All fields: https://github.com/levan144/javal-env/blob/main/docs/PLUGINS.md
+api = 1
+id = "dev.example.mything"
+name = "My Thing"
+version = "0.1.0"
+# Registry tool whose versions this plugin runs.
+tool = "mything"
+# language, web-server, database, web-app, tool, cache, mail, storage, search,
+# queue or other
+category = "other"
+# Commands to add to the PATH, such as ["mything"].
+binaries = []
+
+[description]
+en = "One sentence on what it does."
+
+[settings.port]
+type = "port"
+label = "Port"
+default = 7070
+
+[[services]]
+name = "mything"
+# Program in the tool's folder, or in its bin/.
+binary = "mything"
+args = ["--config", "{state}/mything.conf"]
+ports = ["{settings.port}"]
+
+# Written before every start, with settings and paths filled in.
+[[services.files]]
+template = "templates/mything.conf"
+dest = "{state}/mything.conf"
