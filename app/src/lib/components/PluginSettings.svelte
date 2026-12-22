@@ -87,11 +87,11 @@
 </script>
 
 {#if loadError}
-  <p class="selectable text-xs text-err" role="alert">{loadError}</p>
+  <p class="selectable text-[13px] text-err" role="alert">{loadError}</p>
 {:else if settings === null}
-  <p class="text-xs text-muted">Loading settings…</p>
+  <p class="text-[13px] text-muted">Loading settings…</p>
 {:else if settings.length === 0}
-  <p class="text-xs text-muted">{name} has no settings.</p>
+  <p class="text-[13px] text-muted">{name} has no settings.</p>
 {:else}
   <form class="flex flex-col gap-3" onsubmit={save}>
     <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
@@ -118,11 +118,11 @@
             {@const fields = s.fields ?? []}
             <div {id} class="flex flex-col gap-2" role="group" aria-describedby="{id}-help">
               {#if rows(s.key).length === 0}
-                <p class="text-xs text-muted">None yet.</p>
+                <p class="text-[13px] text-muted">None yet.</p>
               {:else}
                 <table class="w-full text-sm">
                   <thead>
-                    <tr class="text-left text-xs text-muted">
+                    <tr class="text-left text-[13px] text-muted">
                       {#each fields as f (f.key)}<th class="pb-1 pr-2 font-medium">{f.label || f.key}</th>{/each}
                       <th class="w-8"><span class="sr-only">Remove</span></th>
                     </tr>
@@ -192,14 +192,14 @@
               aria-describedby="{id}-help"
             />
           {/if}
-          <p id="{id}-help" class="text-xs {'error' in r ? 'text-err' : 'text-muted'}">
+          <p id="{id}-help" class="text-[13px] {'error' in r ? 'text-err' : 'text-muted'}">
             {"error" in r ? r.error : s.description}
           </p>
         </div>
       {/each}
     </div>
     <div class="flex items-center justify-end gap-2">
-      <span class="text-xs text-muted">Running services restart to apply changes.</span>
+      <span class="text-[13px] text-muted">Running services restart to apply changes.</span>
       <button class="btn btn-primary" disabled={!valid || !dirty || saving}>
         {#if saving}<LoaderCircle class="size-4 animate-spin" />{/if}
         Save

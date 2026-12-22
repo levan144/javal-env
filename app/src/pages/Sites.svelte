@@ -1,10 +1,13 @@
 <script lang="ts">
-  import { ExternalLink, FolderOpen, Lock, Plus, Route, Trash2, TriangleAlert, X } from "@lucide/svelte";
+  import { ExternalLink, FolderOpen, Lock, Plus, Route as RouteIcon, Trash2, TriangleAlert, X } from "@lucide/svelte";
   import { daemon } from "../lib/daemon";
+  import { href, type Route } from "../lib/route";
   import { app, errorText, refreshSites, toast } from "../lib/state.svelte";
   import type { InstalledVersion, PathRoute, SiteAddParams, SiteInfo } from "../lib/types";
 
-  let adding = $state(false);
+  let { route }: { route: Route } = $props();
+  /** `#/sites/new` opens the form, so any button in the app can. */
+  const adding = $derived(route.detail === "new");
   let saving = $state(false);
   let formError = $state<string | null>(null);
   let phpVersions = $state<string[]>([]);
@@ -26,8 +29,16 @@
   const NAME = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
   const nameOk = $derived(form.name === "" || NAME.test(form.name));
 
+  $effect(() => {
+    if (adding) void openForm();
+  });
+
+  /** Close the form, unless the user has already gone elsewhere. */
+  function close() {
+    if (adding) location.hash = href("sites");
+  }
+
   async function openForm() {
-    adding = true;
     formError = null;
     try {
       const d = await daemon();
@@ -70,7 +81,7 @@
       await refreshSites();
       toast("ok", `${site.domain} is ready`);
       for (const w of site.warnings ?? []) toast("error", w);
-      adding = false;
+      close();
       Object.assign(form, { name: "", root: "", domain: "", port: "" });
     } catch (err) {
       formError = errorText(err);
@@ -122,22 +133,17 @@
   }
 </script>
 
-<div class="flex flex-col gap-4 p-6">
-  <header class="flex items-start justify-between gap-4">
-    <div>
-      <h1 class="text-lg font-semibold">Sites</h1>
-      <p class="text-[13px] text-muted">
-        Folders and local dev servers at <code>.test</code> names, over HTTP and HTTPS.
-      </p>
-    </div>
-    {#if !adding}
-      <button class="btn btn-primary" onclick={openForm}><Plus class="size-4" /> Add site</button>
-    {/if}
+<div class="page flex flex-col gap-5">
+  <header>
+    <h1 class="title">Sites</h1>
+    <p class="mt-1.5 text-soft">
+      Folders and local dev servers at <code>.test</code> names, over HTTP and HTTPS.
+    </p>
   </header>
 
   {#if adding}
     <form class="card grid grid-cols-1 gap-3 p-4 md:grid-cols-2" onsubmit={save} aria-label="Add site">
-      <fieldset class="flex gap-4 text-[13px] md:col-span-2">
+      <fieldset class="flex gap-4 text-sm md:col-span-2">
         <legend class="label">Serves</legend>
         <label class="flex items-center gap-1.5">
           <input type="radio" name="kind" value="folder" bind:group={form.kind} /> A folder (Nginx or Apache, PHP)
@@ -158,7 +164,7 @@
         <div class="md:col-span-2">
           <label class="label" for="port">Port</label>
           <input id="port" class="field w-32" bind:value={form.port} inputmode="numeric" placeholder="3000" required />
-          <p class="mt-1 text-xs text-muted">
+          <p class="mt-1 text-[13px] text-muted">
             Your dev server on 127.0.0.1 (Vite, Next.js, Go, Django). Needs the front proxy, on by default.
           </p>
         </div>
@@ -166,7 +172,7 @@
       <div>
         <label class="label" for="name">Name</label>
         <input id="name" class="field" bind:value={form.name} placeholder="shop" required aria-invalid={!nameOk} />
-        <p class="mt-1 text-xs {nameOk ? 'text-muted' : 'text-err'}">
+        <p class="mt-1 text-[13px] {nameOk ? 'text-muted' : 'text-err'}">
           {nameOk ? `Opens at ${form.domain.trim() || `${form.name || "name"}.test`}` : "Lowercase letters, digits and dashes"}
         </p>
       </div>
@@ -191,10 +197,10 @@
         </div>
       {/if}
       {#if formError}
-        <p class="selectable text-[13px] text-err md:col-span-2" role="alert">{formError}</p>
+        <p class="selectable text-sm text-err md:col-span-2" role="alert">{formError}</p>
       {/if}
       <div class="flex justify-end gap-2 md:col-span-2">
-        <button type="button" class="btn" onclick={() => (adding = false)}>Cancel</button>
+        <button type="button" class="btn" onclick={close}>Cancel</button>
         <button class="btn btn-primary" disabled={saving || !nameOk || !formReady}>
           {saving ? "Adding…" : "Add site"}
         </button>
@@ -206,23 +212,23 @@
     {#each app.sites as site (site.name)}
       <li class="flex flex-wrap items-center gap-4 px-4 py-3">
         <div class="min-w-0 flex-1">
-          <div class="flex items-center gap-2 text-[13px]">
+          <div class="flex items-center gap-2 text-sm">
             <span class="font-semibold">{site.domain}</span>
-            {#if site.module}<span class="rounded bg-panel-2 px-1.5 py-0.5 text-[11px] text-muted">built in</span>{/if}
+            {#if site.module}<span class="rounded bg-panel-2 px-1.5 py-0.5 text-xs text-muted">built in</span>{/if}
           </div>
           {#if site.proxy}
-            <div class="selectable mt-0.5 text-xs text-muted">App on 127.0.0.1:{site.proxy}</div>
+            <div class="selectable mt-0.5 text-[13px] text-muted">App on 127.0.0.1:{site.proxy}</div>
           {:else}
-            <div class="selectable mt-0.5 truncate text-xs text-muted" title={site.root}>{site.root}</div>
+            <div class="selectable mt-0.5 truncate text-[13px] text-muted" title={site.root}>{site.root}</div>
           {/if}
           {#each site.routes ?? [] as r (r.path)}
-            <div class="selectable mt-0.5 text-xs text-muted">{r.path} → 127.0.0.1:{r.port}</div>
+            <div class="selectable mt-0.5 text-[13px] text-muted">{r.path} → 127.0.0.1:{r.port}</div>
           {/each}
           {#each site.warnings ?? [] as w (w)}
-            <div class="mt-1 flex items-center gap-1 text-xs text-warn"><TriangleAlert class="size-3.5" /> {w}</div>
+            <div class="mt-1 flex items-center gap-1 text-[13px] text-warn"><TriangleAlert class="size-3.5" /> {w}</div>
           {/each}
         </div>
-        <span class="hidden text-xs text-muted md:inline">
+        <span class="hidden text-[13px] text-muted md:inline">
           {#if site.proxy}
             app
           {:else}
@@ -247,7 +253,7 @@
             aria-expanded={routesOf === site.name}
             onclick={() => (routesOf = routesOf === site.name ? null : site.name)}
           >
-            <Route class="size-4" />
+            <RouteIcon class="size-4" />
           </button>
           <button
             class="btn-icon hover:text-err"
@@ -260,7 +266,7 @@
           </button>
         </div>
         {#if routesOf === site.name}
-          <div class="w-full rounded bg-panel-2 p-3 text-xs">
+          <div class="w-full rounded bg-panel-2 p-3 text-[13px]">
             <p class="text-muted">
               Send a path and everything below it to another port on 127.0.0.1, such as <code>/socket</code> to a
               WebSocket server. The path is passed on unchanged.
@@ -288,7 +294,7 @@
         {/if}
       </li>
     {:else}
-      <li class="px-4 py-8 text-center text-[13px] text-muted">No sites yet. Add a folder to serve it at a .test name.</li>
+      <li class="px-4 py-8 text-center text-sm text-muted">No sites yet. Add a folder to serve it at a .test name.</li>
     {/each}
   </ul>
 </div>

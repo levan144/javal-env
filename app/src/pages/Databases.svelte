@@ -115,11 +115,11 @@
   }
 </script>
 
-<div class="flex flex-col gap-4 p-6">
+<div class="page flex flex-col gap-5">
   <header class="flex items-start justify-between gap-4">
     <div>
-      <h1 class="text-lg font-semibold">Databases</h1>
-      <p class="text-[13px] text-muted">Connection details, passwords and new databases.</p>
+      <h1 class="title">Databases</h1>
+      <p class="mt-1.5 text-soft">Connection details, passwords and new databases.</p>
     </div>
     {#if phpMyAdmin}
       <a href={phpMyAdmin.url} target="_blank" rel="noreferrer" class="btn">
@@ -135,34 +135,34 @@
       <header class="flex items-center gap-3 border-b border-line px-4 py-3">
         <Database class="size-4 text-muted" />
         <div class="min-w-0 flex-1">
-          <div class="flex items-center gap-2 text-[13px]">
+          <div class="flex items-center gap-2 text-sm">
             <span class="font-semibold">{label}</span>
-            {#if s.version}<span class="text-xs text-muted">{s.version}</span>{/if}
+            {#if s.version}<span class="text-[13px] text-muted">{s.version}</span>{/if}
           </div>
-          <div class="flex items-center gap-1.5 text-xs text-muted"><StatusDot status={s.status} /></div>
+          <div class="flex items-center gap-1.5 text-[13px] text-muted"><StatusDot status={s.status} /></div>
         </div>
         <ServiceActions service={s} />
       </header>
 
-      <div class="grid grid-cols-[7rem_1fr] items-center gap-x-4 gap-y-2 px-4 py-3 text-[13px]">
+      <div class="grid grid-cols-[7rem_1fr] items-center gap-x-4 gap-y-2 px-4 py-3 text-sm">
         {#if !c}
-          <span class="col-span-2 text-xs text-muted">Loading…</span>
+          <span class="col-span-2 text-[13px] text-muted">Loading…</span>
         {:else if "error" in c}
-          <span class="selectable col-span-2 text-xs text-err">{c.error}</span>
+          <span class="selectable col-span-2 text-[13px] text-err">{c.error}</span>
         {:else}
           <span class="text-muted">Host</span><Secret value="{c.host}:{c.port}" label="Address" hidden={false} />
           <span class="text-muted">User</span><Secret value={c.user} label="User name" hidden={false} />
           <span class="text-muted">Password</span>
-          {#if c.password}<Secret value={c.password} label="Password" />{:else}<span class="text-xs text-muted">Not known</span>{/if}
+          {#if c.password}<Secret value={c.password} label="Password" />{:else}<span class="text-[13px] text-muted">Not known</span>{/if}
           <span class="text-muted">URL</span><Secret value={c.url} label="Connection URL" />
-          {#if c.note}<p class="col-span-2 text-xs text-muted">{c.note}</p>{/if}
+          {#if c.note}<p class="col-span-2 text-[13px] text-muted">{c.note}</p>{/if}
         {/if}
       </div>
 
       {#if created[s.name]}
         {@const n = created[s.name]!}
-        <div class="mx-4 mb-3 rounded-md border border-line bg-panel-2 px-3 py-2 text-[13px]">
-          <p class="mb-2 text-xs text-muted">
+        <div class="mx-4 mb-3 rounded-lg border border-line bg-panel-2 px-3 py-2 text-sm">
+          <p class="mb-2 text-[13px] text-muted">
             Database <strong class="text-fg">{n.database}</strong> is ready. Copy the password now; it is not
             shown again.
           </p>
@@ -190,10 +190,10 @@
               </button>
             </div>
             {#if f.password && !PASSWORD.test(f.password)}
-              <p class="mt-1 text-xs text-err">Up to 128 characters, no spaces</p>
+              <p class="mt-1 text-[13px] text-err">Up to 128 characters, no spaces</p>
             {/if}
           </div>
-          {#if formError[s.name]}<p class="selectable text-[13px] text-err md:col-span-2" role="alert">{formError[s.name]}</p>{/if}
+          {#if formError[s.name]}<p class="selectable text-sm text-err md:col-span-2" role="alert">{formError[s.name]}</p>{/if}
           <div class="flex justify-end gap-2 md:col-span-2">
             <button type="button" class="btn" onclick={() => (open[s.name] = undefined)}>Cancel</button>
             <button class="btn btn-primary" disabled={working[s.name] || !PASSWORD.test(f.password)}>
@@ -208,7 +208,7 @@
           <div>
             <label class="label" for="db-name-{s.name}">Database name</label>
             <input id="db-name-{s.name}" class="field" bind:value={f.name} placeholder="shop" required aria-invalid={!nameOk} />
-            {#if !nameOk}<p class="mt-1 text-xs text-err">Lowercase letters, digits and _</p>{/if}
+            {#if !nameOk}<p class="mt-1 text-[13px] text-err">Lowercase letters, digits and _</p>{/if}
           </div>
           <div>
             <label class="label" for="db-user-{s.name}">Own user (optional)</label>
@@ -223,10 +223,10 @@
               </button>
             </div>
           </div>
-          <p class="text-xs text-muted md:col-span-3">
+          <p class="text-[13px] text-muted md:col-span-3">
             With a user, it gets all rights on this database only. Without one, use the superuser.
           </p>
-          {#if formError[s.name]}<p class="selectable text-[13px] text-err md:col-span-3" role="alert">{formError[s.name]}</p>{/if}
+          {#if formError[s.name]}<p class="selectable text-sm text-err md:col-span-3" role="alert">{formError[s.name]}</p>{/if}
           <div class="flex justify-end gap-2 md:col-span-3">
             <button type="button" class="btn" onclick={() => (open[s.name] = undefined)}>Cancel</button>
             <button
@@ -247,8 +247,8 @@
       </footer>
     </section>
   {:else}
-    <p class="card px-4 py-8 text-center text-[13px] text-muted">
-      No database module is on. Turn on MariaDB or PostgreSQL in <a class="text-accent hover:underline" href="#/modules">Modules</a>.
+    <p class="card px-4 py-8 text-center text-sm text-muted">
+      No database module is on. Turn on MariaDB or PostgreSQL in <a class="link" href="#/modules">Modules</a>.
     </p>
   {/each}
 </div>

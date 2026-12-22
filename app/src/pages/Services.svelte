@@ -2,13 +2,19 @@
   import { ScrollText, TriangleAlert } from "@lucide/svelte";
   import LogView from "../lib/components/LogView.svelte";
   import ServiceActions from "../lib/components/ServiceActions.svelte";
-  import StatusDot from "../lib/components/StatusDot.svelte";
-  import { bytes, percent, serviceLabel } from "../lib/format";
+  import StateDot from "../lib/components/StateDot.svelte";
+  import { memory, percent, serviceLabel } from "../lib/format";
+  import ServiceTile from "../lib/components/ServiceTile.svelte";
+  import Switch from "../lib/components/Switch.svelte";
   import { latest } from "../lib/model";
   import { idleChoices, idleLabel } from "../lib/ondemand";
+  import { href, type Route } from "../lib/route";
+  import { shownServices, stateText, tone } from "../lib/services";
   import { app, setOnDemand } from "../lib/state.svelte";
 
-  let logOf = $state<string | null>(null);
+  let { route }: { route: Route } = $props();
+  /** The service whose log is open; a part of the address, so links lead to it. */
+  const logOf = $derived(route.detail);
   let busy = $state<Record<string, boolean>>({});
 
   async function onDemand(name: string, enabled: boolean, idle?: number) {
@@ -19,72 +25,64 @@
       busy[name] = false;
     }
   }
-  const shown = $derived(app.services.filter((s) => s.module_enabled));
+  const shown = $derived(shownServices(app));
   const hidden = $derived(app.services.length - shown.length);
 </script>
 
-<div class="flex h-full min-h-0 flex-col gap-4 p-6">
+<div class="page flex min-h-full flex-col gap-5">
   <header>
-    <h1 class="text-lg font-semibold">Services</h1>
-    <p class="text-[13px] text-muted">
+    <h1 class="title">Services</h1>
+    <p class="mt-1.5 text-soft">
       Start, stop and watch each service. Any service with a port can run on
       demand: it sleeps until something asks for it, and stops again when nobody uses it.
       {#if hidden}{hidden} more belong to modules that are off.{/if}
     </p>
   </header>
 
-  <div class="card overflow-hidden">
-    <table class="w-full text-[13px]">
-      <thead class="bg-panel-2 text-left text-xs text-muted">
+  <div class="card relative overflow-x-auto">
+    <table class="w-full text-sm">
+      <thead class="text-left text-[13px] text-muted">
         <tr>
-          <th class="px-4 py-2 font-medium">Service</th>
-          <th class="px-4 py-2 font-medium">Status</th>
-          <th class="px-4 py-2 font-medium">Version</th>
-          <th class="px-4 py-2 font-medium">Ports</th>
-          <th class="px-4 py-2 font-medium">On demand</th>
-          <th class="px-4 py-2 text-right font-medium">CPU</th>
-          <th class="px-4 py-2 text-right font-medium">Memory</th>
-          <th class="px-4 py-2"><span class="sr-only">Actions</span></th>
+          <th class="px-5 pt-3.5 pb-2.5 font-normal">Service</th>
+          <th class="px-3 pt-3.5 pb-2.5 font-normal">On demand</th>
+          <th class="hidden px-3 pt-3.5 pb-2.5 text-right font-normal lg:table-cell">CPU</th>
+          <th class="px-3 pt-3.5 pb-2.5 text-right font-normal">Memory</th>
+          <th class="px-5 pt-3.5 pb-2.5"><span class="sr-only">Actions</span></th>
         </tr>
       </thead>
-      <tbody class="divide-y divide-line">
+      <tbody class="divide-y divide-line border-t border-line">
         {#each shown as s (s.name)}
           {@const l = s.status === "running" ? latest(app, s.name) : undefined}
+          {@const why = app.startErrors[s.name] ?? s.message}
           <tr class:bg-accent-soft={logOf === s.name}>
-            <td class="px-4 py-2.5 font-medium">{serviceLabel(s.name)}</td>
-            <td class="px-4 py-2.5">
-              <StatusDot status={s.status} />
-              {#if s.message}<div class="mt-0.5 max-w-xs truncate text-xs text-err" title={s.message}>{s.message}</div>{/if}
+            <td class="w-full max-w-0 min-w-52 px-5 py-2.5">
+              <div class="flex items-center gap-3.5">
+                <ServiceTile name={s.name} lit={s.status === "running"} />
+                <div class="min-w-0">
+                  <div class="truncate text-[15px] font-medium">
+                    {serviceLabel(s.name)}
+                    {#if s.version}<span class="ml-1 text-[13px] font-normal text-muted">{s.version}</span>{/if}
+                  </div>
+                  <div class="flex items-center gap-2 text-[13px] text-muted">
+                    <StateDot tone={tone(app, s)} /><span class="truncate">{stateText(app, s)}</span>
+                  </div>
+                  {#if why}<div class="selectable line-clamp-2 text-[13px] text-warn" title={why}>{why}</div>{/if}
+                </div>
+              </div>
             </td>
-            <td class="px-4 py-2.5 text-muted">{s.version ?? "not installed"}</td>
-            <td class="px-4 py-2.5 text-muted tabular-nums">{s.ports.join(", ")}</td>
-            <td class="px-4 py-2.5">
+            <td class="px-3 py-2.5">
               {#if s.on_demand_capable || s.on_demand}
-                <div class="flex items-center gap-2">
-                  <label class="flex cursor-pointer items-center" title="Start on the first request or connection, stop when idle">
-                    <input
-                      type="checkbox"
-                      role="switch"
-                      class="peer sr-only"
-                      checked={!!s.on_demand}
-                      disabled={!!busy[s.name]}
-                      onchange={(e) => {
-                        // Show the real state until the daemon has answered.
-                        e.currentTarget.checked = !!s.on_demand;
-                        void onDemand(s.name, !s.on_demand);
-                      }}
-                      aria-label="Run {serviceLabel(s.name)} on demand"
-                    />
-                    <span
-                      class="relative h-5 w-9 rounded-full bg-line transition-colors peer-checked:bg-accent
-                        peer-focus-visible:ring-2 peer-focus-visible:ring-accent peer-disabled:opacity-50
-                        after:absolute after:top-0.5 after:left-0.5 after:size-4 after:rounded-full after:bg-white
-                        after:shadow after:transition-transform peer-checked:after:translate-x-4"
-                    ></span>
-                  </label>
+                <div class="flex flex-wrap items-center gap-2">
+                  <Switch
+                    checked={!!s.on_demand}
+                    disabled={!!busy[s.name]}
+                    title="Start on the first request or connection, stop when idle"
+                    label="Run {serviceLabel(s.name)} on demand"
+                    onchange={(on) => void onDemand(s.name, on)}
+                  />
                   {#if s.on_demand}
                     <select
-                      class="field w-28 py-0.5 text-xs"
+                      class="field h-8 w-28 px-2 text-[13px]"
                       value={s.on_demand.idle_minutes}
                       disabled={!!busy[s.name]}
                       onchange={(e) => void onDemand(s.name, true, Number(e.currentTarget.value))}
@@ -110,13 +108,13 @@
                 <span class="text-muted">–</span>
               {/if}
             </td>
-            <td class="px-4 py-2.5 text-right tabular-nums">{l ? percent(l.cpu_percent) : "–"}</td>
-            <td class="px-4 py-2.5 text-right tabular-nums">{l ? bytes(l.memory_bytes) : "–"}</td>
-            <td class="px-2 py-2.5">
-              <div class="flex items-center justify-end gap-0.5">
+            <td class="hidden px-3 py-2.5 text-right whitespace-nowrap tabular-nums lg:table-cell">{l ? percent(l.cpu_percent) : "–"}</td>
+            <td class="px-3 py-2.5 text-right whitespace-nowrap tabular-nums">{l ? memory(l.memory_bytes) : "–"}</td>
+            <td class="py-2.5 pr-5 pl-2">
+              <div class="flex items-center justify-end gap-1">
                 <button
                   class="btn-icon"
-                  onclick={() => (logOf = logOf === s.name ? null : s.name)}
+                  onclick={() => (location.hash = href("services", logOf === s.name ? undefined : s.name))}
                   title="Log"
                   aria-label="Show log of {serviceLabel(s.name)}"
                   aria-pressed={logOf === s.name}
@@ -128,15 +126,15 @@
             </td>
           </tr>
         {:else}
-          <tr><td colspan="8" class="px-4 py-6 text-center text-muted">No modules are on yet.</td></tr>
+          <tr><td colspan="5" class="px-4 py-6 text-center text-muted">No modules are on yet.</td></tr>
         {/each}
       </tbody>
     </table>
   </div>
 
   {#if logOf}
-    <div class="flex min-h-64 flex-1 flex-col">
-      <LogView service={logOf} onclose={() => (logOf = null)} />
+    <div class="flex h-96 flex-col" {@attach (el) => el.scrollIntoView({ block: "nearest" })}>
+      <LogView service={logOf} onclose={() => (location.hash = href("services"))} />
     </div>
   {/if}
 </div>

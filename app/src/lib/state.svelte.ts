@@ -3,6 +3,7 @@
 
 import { daemon } from "./daemon";
 import { applyEvent, emptyModel, pushSamples } from "./model";
+import { toStart, toStop } from "./services";
 import type { MetricSample, ServiceInfo, SiteInfo } from "./types";
 
 export const app = $state(emptyModel());
@@ -28,6 +29,7 @@ export async function refreshServices(): Promise<void> {
   const d = await daemon();
   const r = await d.call<{ services: ServiceInfo[] }>("services.list");
   app.services = r.services;
+  for (const s of r.services) if (s.status === "running") delete app.startErrors[s.name];
 }
 
 export async function refreshSites(): Promise<void> {
@@ -123,6 +125,7 @@ export async function serviceAction(
   name: string,
 ): Promise<void> {
   const d = await daemon();
+  delete app.startErrors[name];
   const seen = statusSeen.get(name) ?? 0;
   try {
     const info = await d.call<ServiceInfo>(`services.${action}`, { service: name });
@@ -132,5 +135,29 @@ export async function serviceAction(
     if (i >= 0) app.services[i] = info;
   } catch (e) {
     toast("error", errorText(e));
+    // Kept beside the service too: the toast is gone in seconds.
+    if (action !== "stop") app.startErrors[name] = errorText(e);
+  }
+}
+
+/** Set while "Start all" or "Stop all" works through its list. */
+export const all = $state<{ running: "start" | "stop" | null }>({ running: null });
+
+/** Start or stop everything, one service at a time. */
+export async function allServices(action: "start" | "stop"): Promise<void> {
+  if (all.running) return;
+  all.running = action;
+  try {
+    // Looked up again each time: stopping a web server also stops its pools.
+    const left = action === "start" ? toStart : toStop;
+    const tried = new Set<string>();
+    for (;;) {
+      const next = left(app).find((name) => !tried.has(name));
+      if (!next || !app.connected) break;
+      tried.add(next);
+      await serviceAction(action, next);
+    }
+  } finally {
+    all.running = null;
   }
 }

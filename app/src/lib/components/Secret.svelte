@@ -17,7 +17,7 @@
 </script>
 
 <span class="flex min-w-0 items-center gap-1">
-  <code class="selectable min-w-0 truncate rounded bg-panel-2 px-1.5 py-0.5 text-xs" title={hidden && !shown ? undefined : value}>
+  <code class="selectable min-w-0 truncate rounded bg-panel-2 px-1.5 py-0.5 text-[13px]" title={hidden && !shown ? undefined : value}>
     {hidden && !shown ? "•".repeat(Math.min(value.length, 16)) : value}
   </code>
   {#if hidden}

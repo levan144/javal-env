@@ -14,12 +14,14 @@ export interface Model {
   error: string | null;
   services: ServiceInfo[];
   sites: SiteInfo[];
+  /** Why the last start of a service was refused, until it runs. */
+  startErrors: Record<string, string>;
   /** Per service, oldest first. */
   metrics: Record<string, MetricSample[]>;
 }
 
 export function emptyModel(): Model {
-  return { connected: false, error: null, services: [], sites: [], metrics: {} };
+  return { connected: false, error: null, services: [], sites: [], startErrors: {}, metrics: {} };
 }
 
 /** What the UI must fetch again after an event. */
@@ -30,6 +32,7 @@ export function applyEvent(m: Model, ev: DaemonEvent): Refetch {
   switch (ev.topic) {
     case "service":
       upsertService(m.services, ev.service);
+      if (ev.service.status === "running") delete m.startErrors[ev.service.name];
       return null;
     case "metrics":
       pushSamples(m.metrics, ev.samples);
@@ -69,6 +72,19 @@ export function pushSamples(
   }
 }
 
+/** The last `samples` memory readings as at most `points` averages. */
+export function recentMemory(m: Model, service: string, samples = 300, points = 50): number[] {
+  const h = (m.metrics[service] ?? []).slice(-samples);
+  const size = Math.max(1, Math.ceil(h.length / points));
+  const out: number[] = [];
+  // Whole groups counted from the newest, so the line does not wobble.
+  for (let end = h.length; end > 0; end -= size) {
+    const part = h.slice(Math.max(0, end - size), end);
+    out.unshift(part.reduce((sum, s) => sum + s.memory_bytes, 0) / part.length);
+  }
+  return out;
+}
+
 /** Latest sample of a service that is running, if any. */
 export function latest(m: Model, service: string): MetricSample | undefined {
   const h = m.metrics[service];
@@ -83,7 +99,7 @@ export interface Summary {
   memory: number;
 }
 
-/** Totals for the dashboard tiles (enabled modules only). */
+/** Totals for the overview (enabled modules only). */
 export function summary(m: Model): Summary {
   const shown = m.services.filter((s) => s.module_enabled);
   let cpu = 0;
