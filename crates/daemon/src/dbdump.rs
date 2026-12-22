@@ -21,8 +21,11 @@ use javal_env_core::paths::Paths;
 use javal_env_core::rpc::{
     DbExportParams, DbExported, DbImportParams, DbImported, DbInfo, DbListResult,
 };
+use tempfile::NamedTempFile;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::process::{ChildStdin, Command};
+use tokio::process::{ChildStdin, ChildStdout, Command};
+use tokio::runtime::Handle;
+use tokio::sync::Mutex;
 use tracing::info;
 
 use crate::dbadmin::{self, Kind, RESERVED_DATABASES, STOP_ON_ERROR, Server};
@@ -30,6 +33,10 @@ use crate::installer::InstallError;
 use crate::supervisor::Supervisor;
 
 type Result<T> = std::result::Result<T, InstallError>;
+
+/// One import at a time: a new database whose import fails is dropped, so
+/// nobody else may be filling it.
+static IMPORTING: Mutex<()> = Mutex::const_new(());
 
 const CHUNK: usize = 64 * 1024;
 const GZIP: [u8; 2] = [0x1f, 0x8b];
@@ -71,7 +78,12 @@ fn check_existing_name(name: &str) -> Result<()> {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'$'));
-    if !ok || RESERVED_DATABASES.contains(&name) {
+    // MariaDB on Windows does not tell `MySQL` from `mysql`.
+    if !ok
+        || RESERVED_DATABASES
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(name))
+    {
         return Err(InstallError::Invalid(format!(
             "cannot export or import a database named `{name}`"
         )));
@@ -132,44 +144,44 @@ pub async fn export(paths: &Paths, sup: &Supervisor, p: DbExportParams) -> Resul
         Kind::Postgres => {
             cmd = server.command(&server.program(&["pg_dump"])?);
             // Owners and rights are this computer's; elsewhere the users
-            // they name do not exist.
-            cmd.args(["--no-owner", "--no-privileges", "-d"])
+            // they name do not exist. Like MariaDB's, the dump replaces the
+            // tables it has, so it can restore the database it came from.
+            cmd.args(["--no-owner", "--no-privileges", "--clean", "--if-exists"])
+                .arg("-d")
                 .arg(&p.database);
         }
     }
 
-    let folder = file.parent().unwrap_or(Path::new(""));
     let write_err = |e: std::io::Error| file_err("writing", &file, &e);
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".javal-env-export-")
-        .tempfile_in(folder)
-        .map_err(write_err)?;
-    let packed = p.file.to_ascii_lowercase().ends_with(".gz");
+    let folder = file.parent().unwrap_or(Path::new("")).to_owned();
+    let tmp = blocking(move || {
+        tempfile::Builder::new()
+            .prefix(".javal-env-export-")
+            .tempfile_in(folder)
+    })
+    .await?
+    .map_err(write_err)?;
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| InstallError::Failed(format!("starting the export: {e}")))?;
-    let mut stdout = child.stdout.take().expect_pipe()?;
+    let stdout = child.stdout.take().expect_pipe()?;
     let mut stderr = child.stderr.take().expect_pipe()?;
+    let packed = p.file.to_ascii_lowercase().ends_with(".gz");
     let copy = async {
-        let mut out: Box<dyn FinishWrite> = if packed {
-            Box::new(GzEncoder::new(tmp.as_file_mut(), Compression::default()))
-        } else {
-            Box::new(tmp.as_file_mut())
-        };
-        let mut buf = vec![0; CHUNK];
-        loop {
-            match stdout.read(&mut buf).await? {
-                0 => return out.finish_write(),
-                n => out.write_all(&buf[..n])?,
-            }
+        let rt = Handle::current();
+        let copied = blocking(move || save(&rt, stdout, tmp, packed)).await;
+        if !matches!(copied, Ok(Ok(_))) {
+            // It would wait for a reader for ever.
+            let _ = child.start_kill();
         }
+        copied
     };
     let mut said = Vec::new();
     let (copied, _) = tokio::join!(copy, stderr.read_to_end(&mut said));
-    copied.map_err(write_err)?;
+    let tmp = copied?.map_err(write_err)?;
     let status = child.wait().await.map_err(write_err)?;
     if !status.success() {
         return Err(InstallError::Failed(format!(
@@ -178,12 +190,15 @@ pub async fn export(paths: &Paths, sup: &Supervisor, p: DbExportParams) -> Resul
         )));
     }
     let bytes = tmp.as_file().metadata().map_err(write_err)?.len();
-    let saved = if p.replace {
-        tmp.persist(&file)
-    } else {
-        tmp.persist_noclobber(&file)
-    };
-    saved.map_err(|e| match e.error.kind() {
+    let target = file.clone();
+    let saved = blocking(move || {
+        if p.replace {
+            tmp.persist(target)
+        } else {
+            tmp.persist_noclobber(target)
+        }
+    });
+    saved.await?.map_err(|e| match e.error.kind() {
         std::io::ErrorKind::AlreadyExists => exists_already(),
         _ => write_err(e.error),
     })?;
@@ -192,6 +207,37 @@ pub async fn export(paths: &Paths, sup: &Supervisor, p: DbExportParams) -> Resul
         file: file.display().to_string(),
         bytes,
     })
+}
+
+/// File work, off the threads that serve everything else: a slow drive must
+/// not hold up the proxy.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| InstallError::Failed(format!("reading or writing the file: {e}")))
+}
+
+/// Write what the export program says to `tmp`.
+fn save(
+    rt: &Handle,
+    mut stdout: ChildStdout,
+    mut tmp: NamedTempFile,
+    packed: bool,
+) -> std::io::Result<NamedTempFile> {
+    let mut out: Box<dyn FinishWrite> = if packed {
+        Box::new(GzEncoder::new(tmp.as_file_mut(), Compression::default()))
+    } else {
+        Box::new(tmp.as_file_mut())
+    };
+    let mut buf = vec![0; CHUNK];
+    loop {
+        match rt.block_on(stdout.read(&mut buf))? {
+            0 => break,
+            n => out.write_all(&buf[..n])?,
+        }
+    }
+    out.finish_write()?;
+    Ok(tmp)
 }
 
 fn unknown_database(service: &str, database: &str) -> InstallError {
@@ -288,7 +334,11 @@ pub async fn import(paths: &Paths, sup: &Supervisor, p: DbImportParams) -> Resul
             p.file
         )));
     }
-    let (dump, content) = open_dump(&path)?;
+    let _one = IMPORTING.lock().await;
+    let (dump, content) = {
+        let path = path.clone();
+        blocking(move || open_dump(&path)).await??
+    };
     let server = dbadmin::server(paths, sup, &p.service).await?;
     if content == Content::PostgresArchive && server.kind != Kind::Postgres {
         return Err(InstallError::Invalid(format!(
@@ -302,20 +352,30 @@ pub async fn import(paths: &Paths, sup: &Supervisor, p: DbImportParams) -> Resul
         dbadmin::create_empty(&server, &p.database).await?;
     }
     if let Err(e) = run_dump(&server, &p.database, dump, content).await {
+        // A dump can name other databases and commit on its own, so this
+        // says only what is known.
         let left = if created {
-            // Nothing of the user's is in it yet.
             match dbadmin::drop_database(&server, &p.database).await {
-                Ok(()) => "nothing was imported",
+                Ok(()) => "the new database was removed again",
                 Err(_) => "the new database holds what came before that",
             }
         } else if server.kind == Kind::Postgres {
-            "nothing was imported"
+            "what it did was undone, except what the file itself committed"
         } else {
             "what came before that is in the database"
         };
         return Err(InstallError::Failed(format!(
             "the import stopped, and {left}: {e}"
         )));
+    }
+    if server.kind == Kind::Postgres {
+        dbadmin::run_sql_in(&server, &p.database, TO_OWNER)
+            .await
+            .map_err(|e| {
+                InstallError::Failed(format!(
+                    "the dump was imported, but its tables still belong to the superuser: {e}"
+                ))
+            })?;
     }
     let tables = count_tables(&server, &p.database).await?;
     info!(service = %p.service, database = %p.database, tables, "imported a database");
@@ -325,6 +385,46 @@ pub async fn import(paths: &Paths, sup: &Supervisor, p: DbImportParams) -> Resul
         tables,
     })
 }
+
+/// Gives what the superuser owns in a database to the owner of the database,
+/// whose user could not use it otherwise. Parts of extensions stay, and so do
+/// sequences that belong to a column (they follow the table).
+const TO_OWNER: &str = r"
+SET search_path = pg_catalog;
+DO $$
+DECLARE
+  me oid := (SELECT oid FROM pg_roles WHERE rolname = current_user);
+  owner name := (SELECT pg_get_userbyid(datdba) FROM pg_database
+                 WHERE datname = current_database());
+  mine regnamespace[] := ARRAY(SELECT oid FROM pg_namespace
+    WHERE nspname !~ '^pg_' AND nspname <> 'information_schema');
+  part oid[] := ARRAY(SELECT objid FROM pg_depend WHERE deptype = 'e');
+  todo text;
+BEGIN
+  IF owner = current_user THEN RETURN; END IF;
+  FOR todo IN
+    SELECT format('SCHEMA %s', n.oid::regnamespace) FROM pg_namespace n
+      WHERE n.nspowner = me AND n.oid = ANY (mine) AND n.oid <> ALL (part)
+    UNION ALL
+    SELECT format('TABLE %s', c.oid::regclass) FROM pg_class c
+      WHERE c.relowner = me AND c.relnamespace = ANY (mine) AND c.oid <> ALL (part)
+        AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+        AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.objid = c.oid
+          AND d.classid = 'pg_class'::regclass AND d.refobjsubid > 0
+          AND c.relkind = 'S' AND d.deptype IN ('a', 'i'))
+    UNION ALL
+    SELECT format('ROUTINE %s', p.oid::regprocedure) FROM pg_proc p
+      WHERE p.proowner = me AND p.pronamespace = ANY (mine) AND p.oid <> ALL (part)
+    UNION ALL
+    SELECT format('TYPE %s', t.oid::regtype) FROM pg_type t
+      LEFT JOIN pg_class c ON c.oid = t.typrelid
+      WHERE t.typowner = me AND t.typnamespace = ANY (mine) AND t.oid <> ALL (part)
+        AND (t.typtype IN ('d', 'e', 'r') OR c.relkind = 'c')
+  LOOP
+    EXECUTE format('ALTER %s OWNER TO %I', todo, owner);
+  END LOOP;
+END $$;
+";
 
 async fn count_tables(server: &Server, database: &str) -> Result<u64> {
     let count = match server.kind {
@@ -344,7 +444,7 @@ async fn count_tables(server: &Server, database: &str) -> Result<u64> {
 }
 
 /// The program that reads the dump from its stdin.
-async fn reader(server: &Server, database: &str, content: Content) -> Result<Command> {
+fn reader(server: &Server, database: &str, content: Content) -> Result<Command> {
     if server.kind == Kind::MariaDb {
         let mut cmd = server.command(&server.program(&["mariadb", "mysql"])?);
         // Binary mode also turns off the client's own commands.
@@ -358,12 +458,6 @@ async fn reader(server: &Server, database: &str, content: Content) -> Result<Com
         .arg(database);
         return Ok(cmd);
     }
-    // New tables belong to the owner of the database, or its user could not
-    // use them.
-    let sql =
-        format!("SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = '{database}';\n");
-    let owner = dbadmin::run_sql(server, &sql).await?;
-    let owner = owner.trim();
     let mut cmd = match content {
         Content::PostgresArchive => {
             let mut cmd = server.command(&server.program(&["pg_restore"])?);
@@ -372,8 +466,9 @@ async fn reader(server: &Server, database: &str, content: Content) -> Result<Com
                 "--no-privileges",
                 "--single-transaction",
                 "--exit-on-error",
-            ])
-            .arg(format!("--role={owner}"));
+                "--clean",
+                "--if-exists",
+            ]);
             cmd
         }
         Content::Sql => {
@@ -382,8 +477,6 @@ async fn reader(server: &Server, database: &str, content: Content) -> Result<Com
                 .args(STOP_ON_ERROR)
                 .arg("-c")
                 .arg(format!("\\restrict {}", crate::dbauth::generate()?))
-                .arg("-c")
-                .arg(format!("SET ROLE \"{}\"", owner.replace('"', "\"\"")))
                 .args(["-f", "-"]);
             cmd
         }
@@ -401,7 +494,7 @@ async fn run_dump(
     dump: Box<dyn BufRead + Send>,
     content: Content,
 ) -> Result<()> {
-    let mut cmd = reader(server, database, content).await?;
+    let mut cmd = reader(server, database, content)?;
     let failed = |e: std::io::Error| InstallError::Failed(e.to_string());
     let mut child = cmd
         .stdin(Stdio::piped())
@@ -414,18 +507,33 @@ async fn run_dump(
     let mut said = Vec::new();
     let no_restrict = server.kind == Kind::Postgres && content == Content::Sql;
     let send = async {
-        let sent = feed(dump, stdin, no_restrict).await;
+        let rt = Handle::current();
+        let (sent, stdin) = blocking(move || {
+            let mut stdin = stdin;
+            (feed(&rt, dump, &mut stdin, no_restrict), stdin)
+        })
+        .await?;
         if matches!(sent, Err(Feed::Read(_))) {
-            // The program would take what it has for all of it.
-            let _ = child.start_kill();
+            // Before its input ends: it would take what it has for all of
+            // the dump, and commit it.
+            let _ = child.kill().await;
         }
-        sent
+        drop(stdin);
+        Ok::<_, InstallError>(sent)
     };
     let (sent, _) = tokio::join!(send, stderr.read_to_end(&mut said));
+    let sent = sent?;
     let status = child.wait().await.map_err(failed)?;
     match sent {
         Err(Feed::Read(e)) => Err(InstallError::Failed(format!("reading the file: {e}"))),
         // A program that stops early closes its stdin; it says why.
+        _ if first_error(&said).contains("invalid command \\restrict") => {
+            Err(InstallError::Failed(
+                "this PostgreSQL release cannot read a dump safely; install a release \
+                 of the same major version from August 2025 or later"
+                    .into(),
+            ))
+        }
         _ if !status.success() => Err(InstallError::Failed(first_error(&said))),
         Err(Feed::Write(e)) => Err(failed(e)),
         Ok(()) => Ok(()),
@@ -440,36 +548,44 @@ enum Feed {
 /// Pass the dump on. `no_restrict` empties the lines `\restrict <key>` and
 /// `\unrestrict <key>` that newer `pg_dump`s write around a dump: `psql` is
 /// already restricted, with a key that no file knows.
-async fn feed(
+fn feed(
+    rt: &Handle,
     mut dump: Box<dyn BufRead + Send>,
-    mut stdin: ChildStdin,
+    stdin: &mut ChildStdin,
     no_restrict: bool,
 ) -> std::result::Result<(), Feed> {
     let mut key: Option<Vec<u8>> = None;
     let mut buf = Vec::with_capacity(2 * CHUNK);
+    // Whether the next bytes begin a line; a long one comes in parts.
+    let mut line_start = true;
     loop {
         buf.clear();
         while buf.len() < CHUNK {
             let start = buf.len();
-            if !no_restrict {
+            if no_restrict {
+                (&mut dump)
+                    .take(CHUNK as u64)
+                    .read_until(b'\n', &mut buf)
+                    .map_err(Feed::Read)?;
+                if line_start && is_restrict_line(&buf[start..], &mut key) {
+                    buf.truncate(start);
+                    buf.push(b'\n');
+                }
+                line_start = buf.ends_with(b"\n");
+            } else {
                 let more = dump.fill_buf().map_err(Feed::Read)?;
                 let n = more.len();
                 buf.extend_from_slice(more);
                 dump.consume(n);
-            } else if dump.read_until(b'\n', &mut buf).map_err(Feed::Read)? > 0
-                && is_restrict_line(&buf[start..], &mut key)
-            {
-                buf.truncate(start);
-                buf.push(b'\n');
             }
             if buf.len() == start {
                 break;
             }
         }
         if buf.is_empty() {
-            return stdin.shutdown().await.map_err(Feed::Write);
+            return rt.block_on(stdin.shutdown()).map_err(Feed::Write);
         }
-        stdin.write_all(&buf).await.map_err(Feed::Write)?;
+        rt.block_on(stdin.write_all(&buf)).map_err(Feed::Write)?;
     }
 }
 
@@ -506,7 +622,9 @@ mod tests {
         for ok in ["shop", "Shop-2", "wp_1$"] {
             check_existing_name(ok).expect(ok);
         }
-        for bad in ["", "-h", "a b", "host=x", "a;b", "mysql", "postgres"] {
+        for bad in [
+            "", "-h", "a b", "host=x", "a;b", "mysql", "MySQL", "postgres",
+        ] {
             assert!(check_existing_name(bad).is_err(), "{bad}");
         }
         let root = if cfg!(windows) { "C:\\" } else { "/" };

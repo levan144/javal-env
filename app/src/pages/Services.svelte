@@ -11,7 +11,7 @@
   import { idleChoices, idleLabel } from "../lib/ondemand";
   import { href, type Route } from "../lib/route";
   import { shownServices, stateText, tone } from "../lib/services";
-  import { daemon } from "../lib/daemon";
+  import { confirmed, daemon } from "../lib/daemon";
   import { app, setOnDemand, setVersion } from "../lib/state.svelte";
   import type { ModuleInfo, ServiceInfo } from "../lib/types";
   import { upgradesData, versionChoices } from "../lib/versions";
@@ -42,7 +42,7 @@
   async function useVersion(s: ServiceInfo, select: HTMLSelectElement) {
     const version = select.value;
     const question = `Move ${serviceLabel(s.name)} to ${version}? Your databases move with it and cannot go back to ${s.data_version}.`;
-    if (!upgradesData(s.data_version, version) || confirm(question)) {
+    if (!upgradesData(s.data_version, version) || (await confirmed(question))) {
       busy[s.name] = true;
       await setVersion(s.name, version);
       busy[s.name] = false;

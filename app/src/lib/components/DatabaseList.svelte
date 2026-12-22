@@ -49,8 +49,8 @@
       const d = await daemon();
       const file = await d.pickDump();
       if (!file) return;
-      const question = `Import ${file} into ${database}? Tables that are also in the file are usually replaced. Import only files you trust: they run with all rights on ${serviceLabel(service)}.`;
-      if (!confirm(question)) return;
+      const question = `Import ${file} into ${database}? Tables that are also in the file are usually replaced. Import only files you trust: they can do anything on ${serviceLabel(service)}.`;
+      if (!(await d.confirm(question))) return;
       busy = { name: database, what: "Importing" };
       const r = await d.call<DbImported>("db.import", { service, database, file });
       toast("ok", `Imported. ${database} has ${r.tables} ${r.tables === 1 ? "table" : "tables"} now`);

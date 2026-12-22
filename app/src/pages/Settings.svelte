@@ -2,7 +2,7 @@
   import { Database, Globe, Info, Lock, Network, Palette, ShieldCheck, TriangleAlert } from "@lucide/svelte";
   import Secret from "../lib/components/Secret.svelte";
   import Switch from "../lib/components/Switch.svelte";
-  import { daemon } from "../lib/daemon";
+  import { confirmed, daemon } from "../lib/daemon";
   import { duration } from "../lib/format";
   import { errorText, refreshServices, refreshSites, toast } from "../lib/state.svelte";
   import { savedTheme, setTheme, type Theme } from "../lib/theme";
@@ -86,14 +86,14 @@
   }
 
   const trust = () => act<TlsStatus>("Trusting the local CA", "tls.trust", (r) => (tls = r), "Browsers now trust your .test sites");
-  const untrust = () => {
-    if (!confirm("Remove the local CA from the trust store? HTTPS sites will show certificate warnings.")) return;
+  const untrust = async () => {
+    if (!(await confirmed("Remove the local CA from the trust store? HTTPS sites will show certificate warnings."))) return;
     void act<TlsStatus>("Removing the local CA", "tls.untrust", (r) => (tls = r), "Local CA removed from the trust store");
   };
   const installHelper = () =>
     act<HostsStatus>("Installing the helper", "helper.install", (r) => (hosts = r), "Site names now resolve on this computer");
-  const removeHelper = () => {
-    if (!confirm("Remove the helper? Your .test names stop resolving and their hosts entries are removed.")) return;
+  const removeHelper = async () => {
+    if (!(await confirmed("Remove the helper? Your .test names stop resolving and their hosts entries are removed."))) return;
     void act<HostsStatus>("Removing the helper", "helper.uninstall", (r) => (hosts = r), "Helper removed");
   };
   const syncHosts = () => act<HostsStatus>("Updating site names", "hosts.sync", (r) => (hosts = r), "Site names updated");

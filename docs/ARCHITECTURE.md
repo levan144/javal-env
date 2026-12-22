@@ -637,17 +637,24 @@ is never held in memory.
   first bytes: gzip, plain SQL, or a `pg_dump -Fc` archive. Empty files, zip and UTF-16 (what
   PowerShell's `>` writes) are refused before the server sees them.
 - **Export** writes to a temporary file in the target folder and renames it when it is
-  whole. A file that exists needs `replace`.
+  whole. A file that exists needs `replace`. The dump drops the tables it has before it makes
+  them, so it can restore the database it came from.
 - **Import** makes the database when it does not exist, and drops it again when the dump
-  fails. PostgreSQL runs a dump in one transaction, so a failed one changes nothing. MariaDB
-  has no such thing for tables: what ran before the error stays, and the message says so.
-  In PostgreSQL the new tables belong to the database's owner, not to the superuser.
+  fails. PostgreSQL runs a dump in one transaction, so a failed one is undone, unless the
+  file commits on its own. MariaDB has no such thing for tables: what ran before the error
+  stays, and the message says so. One import runs at a time; a second one waits.
+- **PostgreSQL owners:** the dump runs as the superuser, so that extensions and tables that
+  belong to someone else are no obstacle. Afterwards everything in the database that belongs
+  to the superuser goes to the database's owner, or its user could not use the new tables.
 - **Trust:** the clients' own commands (`\!`, `\copy`, `source`) do not work in a dump
-  (`--binary-mode`, `\restrict`). This is not a sandbox: the superuser signs in, so SQL written
-  for harm can do what a superuser can, as in phpMyAdmin. The app says so before an import,
-  and MCP offers export and import only at `full`.
+  (`--binary-mode`; `\restrict`, which `psql` has since August 2025: an older one is
+  refused). This is not a sandbox: the superuser signs in, so SQL written for harm can do
+  what a superuser can, as in phpMyAdmin. The app says so before an import, and MCP offers export
+  and import only at `full`.
 - Neither holds the change lock, because a large dump takes minutes. Stopping the server
-  meanwhile makes the call fail with the client's message.
+  meanwhile makes the call fail with the client's message. An import that is cut off by the
+  daemon's exit leaves a new MariaDB database with what came before; importing again
+  replaces it.
 
 ## Sites and PHP pools
 

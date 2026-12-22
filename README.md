@@ -141,7 +141,7 @@ jve db mariadb export shop                 # shop.sql here, or name a .sql or .s
 jve db mariadb import shop dump.sql.gz     # makes the database when it is new
 ```
 
-A dump runs with the superuser's rights, so import only files you trust. Own settings go in
+Import only files you trust: SQL written for harm can do anything on the server. Own settings go in
 `services\mariadb\conf.d\custom.cnf` under the data folder.
 
 ### PostgreSQL

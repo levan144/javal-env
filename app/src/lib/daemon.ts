@@ -33,6 +33,8 @@ export interface Transport {
   pickDump(): Promise<string | null>;
   /** Choose where to write an SQL dump; asks before a file is replaced. */
   saveDump(name: string): Promise<string | null>;
+  /** Ask a yes or no question. */
+  confirm(question: string): Promise<boolean>;
   /** Open a local site in the default browser. */
   openUrl(url: string): Promise<void>;
   /** Programs on this computer that can open a site's folder. */
@@ -120,6 +122,10 @@ async function tauriTransport(): Promise<Transport> {
       const { save } = await import("@tauri-apps/plugin-dialog");
       return save({ defaultPath: name, filters: DUMPS });
     },
+    async confirm(question) {
+      const { confirm } = await import("@tauri-apps/plugin-dialog");
+      return confirm(question, { title: "Javal Env", kind: "warning" });
+    },
   };
 }
 
@@ -128,4 +134,12 @@ let transport: Promise<Transport> | null = null;
 export function daemon(): Promise<Transport> {
   transport ??= inTauri() ? tauriTransport() : import("./mock").then((m) => m.mockTransport());
   return transport;
+}
+
+/**
+ * Ask before something that cannot be undone. Never `window.confirm`: in the
+ * app it answers with a promise, which counts as yes.
+ */
+export async function confirmed(question: string): Promise<boolean> {
+  return (await daemon()).confirm(question);
 }

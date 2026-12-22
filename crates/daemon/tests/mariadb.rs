@@ -297,7 +297,10 @@ async fn files_of_a_running_server(state: &State, bin: &Path, tmp: &Path) {
     let p = json!({"database": "half", "file": file});
     let e = admin(state, method::DB_IMPORT, p).await.error;
     let e = e.expect("refused").message;
-    assert!(e.contains("nothing was imported: ERROR 1064"), "{e}");
+    assert!(
+        e.contains("the new database was removed again: ERROR 1064"),
+        "{e}"
+    );
     assert!(last_script(bin).contains("DROP DATABASE `half`"));
 }
 

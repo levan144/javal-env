@@ -711,6 +711,9 @@ export function mockTransport(): Transport {
     async saveDump(name: string) {
       return `C:\\dumps\\${name}`;
     },
+    async confirm(question: string) {
+      return window.confirm(question);
+    },
     async openUrl(url: string) {
       window.open(url, "_blank", "noreferrer");
     },

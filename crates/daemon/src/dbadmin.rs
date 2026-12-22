@@ -280,7 +280,7 @@ async fn run_client(
         .map_err(|e| InstallError::Failed(format!("waiting for {name}: {e}")))?;
     if !out.status.success() {
         return Err(InstallError::Failed(format!(
-            "{} refused the change: {}",
+            "{} answered: {}",
             service,
             client_error(&out.stderr)
         )));
