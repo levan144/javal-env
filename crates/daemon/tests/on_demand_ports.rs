@@ -302,7 +302,7 @@ async fn held_ports_follow_changes() {
     assert_eq!(info.status, "stopped");
     assert!(!info.on_demand.as_ref().expect("set").active);
     let why = service(&state, "fakedb").await.message.expect("message");
-    assert!(why.contains("in use by another program"), "{why}");
+    assert!(why.contains("in use by "), "{why}");
     drop(other);
 
     // A new port moves the listener.

@@ -186,6 +186,12 @@ impl Group {
 pub const OUTLIVE_SUPPORTED: bool = cfg!(any(windows, target_os = "linux"));
 
 /// Name of the job that holds a tree that outlives the daemon.
+/// The program file of a running process, when the system tells.
+#[cfg(windows)]
+pub(crate) fn image_path(pid: u32) -> Option<std::path::PathBuf> {
+    windows::image_path(pid)
+}
+
 #[cfg(windows)]
 fn job_name(pid: u32) -> String {
     format!("Local\\javal-env-service-{pid}")
@@ -381,6 +387,7 @@ mod unix {
 mod windows {
     use std::io;
     use std::os::windows::io::RawHandle;
+    use std::path::PathBuf;
     use std::ptr;
 
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
@@ -664,12 +671,49 @@ mod windows {
         unsafe { GetExitCodeProcess(process, &raw mut code) != 0 && code == STILL_ACTIVE as u32 }
     }
 
+    /// The program file of an open process.
+    ///
+    /// # Safety
+    /// `process` must be an open handle with query access.
+    unsafe fn image_of(process: HANDLE) -> Option<PathBuf> {
+        use windows_sys::Win32::System::Threading::{
+            PROCESS_NAME_WIN32, QueryFullProcessImageNameW,
+        };
+        let mut buf = vec![0u16; 32768];
+        let mut len = u32::try_from(buf.len()).ok()?;
+        // SAFETY: the caller passes an open handle; `buf` has `len` writable
+        // u16s.
+        let named = unsafe {
+            QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &raw mut len)
+                != 0
+        };
+        let name = buf.get(..usize::try_from(len).ok()?)?;
+        named.then(|| String::from_utf16_lossy(name).into())
+    }
+
+    /// The program file of process `pid`.
+    pub fn image_path(pid: u32) -> Option<PathBuf> {
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: plain values; a null handle is handled, and an open one is
+        // used and closed once.
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return None;
+            }
+            let image = image_of(process);
+            CloseHandle(process);
+            image
+        }
+    }
+
     /// Creation time of process `pid` (100 ns units) if it runs `program`.
     pub fn identity(pid: u32, program: &std::path::Path) -> Option<u64> {
         use windows_sys::Win32::Foundation::FILETIME;
         use windows_sys::Win32::System::Threading::{
-            GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-            QueryFullProcessImageNameW,
+            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
         };
         // SAFETY: plain values; a null handle is handled and the handle is
         // closed below.
@@ -677,29 +721,19 @@ mod windows {
         if process.is_null() {
             return None;
         }
-        let mut buf = vec![0u16; 32768];
-        let mut len = u32::try_from(buf.len()).unwrap_or(0);
-        // SAFETY: four writable FILETIMEs (all-zero is valid) and a buffer of
-        // `len` u16s for the name; `process` is open and closed once.
-        let (named, timed, created) = unsafe {
-            let named = QueryFullProcessImageNameW(
-                process,
-                PROCESS_NAME_WIN32,
-                buf.as_mut_ptr(),
-                &raw mut len,
-            ) != 0;
+        // SAFETY: four writable FILETIMEs (all-zero is valid); `process` is
+        // open and closed once.
+        let (image, timed, created) = unsafe {
+            let image = image_of(process);
             let mut t: [FILETIME; 4] = std::mem::zeroed();
             let [c, e, k, u] = &mut t;
             let timed = GetProcessTimes(process, c, e, k, u) != 0;
             // An exited process can still be opened while handles remain.
             let alive = still_active(process);
             CloseHandle(process);
-            (named && alive, timed, t[0])
+            (image.filter(|_| alive), timed, t[0])
         };
-        if !named || !timed {
-            return None;
-        }
-        let image = String::from_utf16_lossy(&buf[..usize::try_from(len).unwrap_or(0)]);
+        let image = image.filter(|_| timed)?;
         let same = |a: &std::path::Path, b: &std::path::Path| {
             let canon = |p: &std::path::Path| {
                 std::fs::canonicalize(p)
@@ -709,7 +743,7 @@ mod windows {
             };
             canon(a) == canon(b)
         };
-        if !same(std::path::Path::new(&image), program) {
+        if !same(&image, program) {
             return None;
         }
         Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))

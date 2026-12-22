@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { X } from "@lucide/svelte";
+  import { Search, X } from "@lucide/svelte";
   import { daemon } from "../daemon";
   import { serviceLabel } from "../format";
   import { errorText } from "../state.svelte";
@@ -10,12 +10,18 @@
   const KEEP = 2000;
   let lines = $state<string[]>([]);
   let error = $state<string | null>(null);
+  /** What to look for in the whole log, and the lines that have it. */
+  let query = $state("");
+  let found = $state<string[] | null>(null);
+  const wanted = $derived(query.trim().toLowerCase());
+  const shown = $derived(found ?? lines);
   let box: HTMLDivElement | undefined = $state();
   let stick = true;
 
   $effect(() => {
     const name = service;
     lines = [];
+    found = null;
     error = null;
     let stop: (() => void) | undefined;
     let gone = false;
@@ -27,6 +33,7 @@
           (b) => {
             lines.push(...b.lines);
             if (lines.length > KEEP) lines.splice(0, lines.length - KEEP);
+            found?.push(...b.lines.filter((l) => l.toLowerCase().includes(wanted)));
           },
           (message) => (error = message),
         ),
@@ -40,7 +47,30 @@
   });
 
   $effect(() => {
-    void lines.length;
+    const [name, search] = [service, wanted];
+    if (!search) {
+      found = null;
+      return;
+    }
+    let gone = false;
+    // The daemon reads the whole log for this, so wait for a pause.
+    const wait = setTimeout(async () => {
+      try {
+        const d = await daemon();
+        const r = await d.call<{ lines: string[] }>("services.logs", { service: name, search, lines: KEEP });
+        if (!gone) found = r.lines;
+      } catch (e) {
+        if (!gone) error = errorText(e);
+      }
+    }, 250);
+    return () => {
+      gone = true;
+      clearTimeout(wait);
+    };
+  });
+
+  $effect(() => {
+    void shown.length;
     if (box && stick) box.scrollTop = box.scrollHeight;
   });
 
@@ -50,8 +80,12 @@
 </script>
 
 <section class="card flex min-h-0 flex-col">
-  <header class="flex items-center justify-between border-b border-line px-3 py-2">
-    <h3 class="text-sm font-semibold">{serviceLabel(service)} log</h3>
+  <header class="flex items-center gap-3 border-b border-line px-3 py-2">
+    <h3 class="flex-1 text-sm font-semibold">{serviceLabel(service)} log</h3>
+    <label class="relative">
+      <Search class="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted" />
+      <input class="field w-56 pl-8" type="search" bind:value={query} placeholder="Search the log" aria-label="Search the {serviceLabel(service)} log" />
+    </label>
     <button class="btn-icon" onclick={onclose} aria-label="Close log"><X class="size-4" /></button>
   </header>
   <div
@@ -61,10 +95,10 @@
   >
     {#if error}
       <p class="text-err">{error}</p>
-    {:else if lines.length === 0}
-      <p class="text-muted">The log is empty.</p>
+    {:else if shown.length === 0}
+      <p class="text-muted">{found ? `Nothing in the log has "${query.trim()}".` : "The log is empty."}</p>
     {:else}
-      {#each lines as line, i (i)}
+      {#each shown as line, i (i)}
         <div>{line}</div>
       {/each}
     {/if}

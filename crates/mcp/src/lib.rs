@@ -173,6 +173,8 @@ pub struct LogsArg {
     pub service: String,
     /// Last lines to return (default 100, at most 1000).
     pub lines: Option<usize>,
+    /// Only lines with this text, in any case, from the whole log.
+    pub search: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -908,7 +910,7 @@ impl JavalEnvMcp {
         self.simple(
             "service_logs",
             method::SERVICES_LOGS,
-            json!({ "service": a.service, "lines": lines }),
+            strip_nulls(json!({ "service": a.service, "lines": lines, "search": a.search })),
         )
         .await
     }

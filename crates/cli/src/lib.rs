@@ -166,6 +166,9 @@ enum Cmd {
         /// Keep printing new lines as they are written (Ctrl+C to stop).
         #[arg(long, short = 'f')]
         follow: bool,
+        /// Only lines with this text, from the whole log.
+        #[arg(long, short = 's', conflicts_with = "follow")]
+        search: Option<String>,
     },
     /// Live CPU and memory of running services (Ctrl+C to stop).
     Top,
@@ -986,6 +989,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             service,
             lines,
             follow,
+            search,
         } => {
             let mut c = client(&endpoint).await?;
             if !follow {
@@ -995,6 +999,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         serde_json::to_value(LogsParams {
                             service,
                             lines: Some(lines),
+                            search,
                         })?,
                     )
                     .await?;

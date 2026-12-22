@@ -50,11 +50,11 @@ type Body = BoxBody<Bytes, hyper::Error>;
 #[derive(Debug, thiserror::Error)]
 pub enum ProxyError {
     #[error(
-        "port {port} is in use by another program, so the front proxy cannot start; \
-         stop that program (on Windows often IIS), or turn the front proxy off with \
+        "port {port} is in use by {by}, so the front proxy cannot start; \
+         stop that program, or turn the front proxy off with \
          `jve settings --front-proxy off`"
     )]
-    PortInUse { port: u16 },
+    PortInUse { port: u16, by: String },
     #[error("front proxy cannot listen on {addr}: {source}")]
     Bind {
         addr: SocketAddr,
@@ -534,7 +534,10 @@ impl FrontProxy {
         }
         let bind_err = |addr: SocketAddr, source: std::io::Error| {
             if crate::supervisor::port_taken(&source) {
-                ProxyError::PortInUse { port: addr.port() }
+                ProxyError::PortInUse {
+                    port: addr.port(),
+                    by: crate::listeners::on(addr.port()),
+                }
             } else {
                 ProxyError::Bind { addr, source }
             }
