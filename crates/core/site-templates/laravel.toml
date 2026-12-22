@@ -1,0 +1,3 @@
+name = "Laravel"
+description = "A new Laravel app, made by Composer. Uses SQLite until you choose a database."
+run = ["composer", "create-project", "laravel/laravel", ".", "--prefer-dist", "--no-interaction", "--no-progress"]

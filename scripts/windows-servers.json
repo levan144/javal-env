@@ -93,6 +93,21 @@
           }
         }
       ]
+    },
+    "wordpress": {
+      "versions": [
+        {
+          "version": "7.2",
+          "platforms": {
+            "any": {
+              "url": "https://downloads.wordpress.org/release/wordpress-7.2.zip",
+              "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+              "size": 1,
+              "format": "zip"
+            }
+          }
+        }
+      ]
     }
   }
 }

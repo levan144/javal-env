@@ -16,6 +16,13 @@ export function parsePort(text: string): number | null {
   return Number.isInteger(n) && n > 0 && n < 65536 ? n : null;
 }
 
+/** `name` in the folder `parent`, with the separator that folder uses. */
+export function inFolder(parent: string, name: string): string {
+  const dir = parent.trim();
+  const sep = dir.includes("\\") ? "\\" : "/";
+  return dir.endsWith(sep) ? dir + name : dir + sep + name;
+}
+
 /** `routes` with the rule for `path` set to `port`; `/x` and `/x/` are the same path. */
 export function withRoute(routes: PathRoute[], path: string, port: number): PathRoute[] {
   const key = (p: string) => p.replace(/\/+$/, "");

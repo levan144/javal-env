@@ -19,6 +19,7 @@ import type {
   ServiceInfo,
   SettingInfo,
   SiteAddParams,
+  SiteCreateParams,
   SiteConfig,
   SiteInfo,
   TlsStatus,
@@ -159,6 +160,25 @@ export function mockTransport(): Transport {
     const m = modules.find((x) => x.tool === tool);
     if (!m) throw new DaemonError({ code: -32002, message: `unknown tool \`${tool}\`` });
     return m;
+  };
+  const addSite = (p: SiteAddParams): SiteInfo => {
+    if (sites.some((s) => s.name === p.name)) {
+      throw new DaemonError({ code: -32602, message: `site \`${p.name}\` already exists` });
+    }
+    const domain = p.domain ?? `${p.name}.test`;
+    const site: SiteInfo = {
+      name: p.name,
+      domain,
+      root: p.root,
+      ...(p.proxy ? { proxy: p.proxy } : { folder: p.root.replace(/[\\/]public$/, "") }),
+      ...(p.routes?.length ? { routes: p.routes } : {}),
+      server: p.proxy ? "app" : (p.server ?? "nginx"),
+      url: `http://${domain}/`,
+      https_url: `https://${domain}/`,
+      ...(p.php ? { php: p.php, php_version: "8.3.14", pool: "php-8.3" } : {}),
+    };
+    sites.push(site);
+    return site;
   };
   const setModule = (id: string, on: boolean): ModuleInfo => {
     const m = modules.find((x) => x.id === id || x.tool === id);
@@ -473,25 +493,22 @@ export function mockTransport(): Transport {
       if (/next/.test(folder)) return { folder, root: folder, kind: "nextjs", label: "Next.js", php: false, port: 3000, name };
       return { folder, root: `${folder}\\public`, kind: "laravel", label: "Laravel", php: true, name };
     },
-    "sites.add": (p: SiteAddParams) => {
-      if (sites.some((s) => s.name === p.name)) {
-        throw new DaemonError({ code: -32602, message: `site \`${p.name}\` already exists` });
-      }
-      const domain = p.domain ?? `${p.name}.test`;
-      const site: SiteInfo = {
-        name: p.name,
-        domain,
-        root: p.root,
-        ...(p.proxy ? { proxy: p.proxy } : { folder: p.root.replace(/[\\/]public$/, "") }),
-        ...(p.routes?.length ? { routes: p.routes } : {}),
-        server: p.proxy ? "app" : (p.server ?? "nginx"),
-        url: `http://${domain}/`,
-        https_url: `https://${domain}/`,
-        ...(p.php ? { php: p.php, php_version: "8.3.14", pool: "php-8.3" } : {}),
-      };
-      sites.push(site);
-      return site;
-    },
+    "sites.add": addSite,
+    "sites.templates": () => ({
+      folder: "C:\\Users\\ana\\Sites",
+      templates: [
+        {
+          id: "laravel",
+          name: "Laravel",
+          description: "A new Laravel app, made by Composer. Uses SQLite until you choose a database.",
+          ...(modules.some((m) => m.tool === "composer" && m.installed.length) ? {} : { missing: ["composer"] }),
+        },
+        { id: "wordpress", name: "WordPress", description: "The newest WordPress with its own MariaDB database. Open the site to finish." },
+        { id: "php", name: "Empty PHP", description: "One page in a public folder to start from." },
+      ],
+    }),
+    "sites.create": (p: SiteCreateParams): SiteInfo =>
+      addSite({ name: p.name, root: p.folder ?? "", php: p.php || "8.3", server: p.server }),
     "sites.update": (p) => {
       const site = sites.find((s) => s.name === p.name);
       if (!site) throw new DaemonError({ code: -32002, message: `no site named \`${p.name}\`` });

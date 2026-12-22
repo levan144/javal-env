@@ -7,18 +7,14 @@
 
 use std::env;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 use javal_env_core::paths::Paths;
 use javal_env_core::resolve::resolve_command;
-use javal_env_core::site::{PHP_DIR_ENV, pool_name};
-use javal_env_core::version::Version;
+use javal_env_core::site::php_env;
 
 const SELF_NAME: &str = "javal-env-shim";
-/// Where PHP looks for `php.ini`, and for more files to read after it.
-const INI_DIR: &str = "PHPRC";
-const INI_SCAN_DIR: &str = "PHP_INI_SCAN_DIR";
 
 fn main() -> ExitCode {
     let mut args = env::args_os();
@@ -71,30 +67,6 @@ fn run(binary: &str, args: Vec<OsString>) -> Result<ExitCode, String> {
         Vec::new()
     };
     platform::exec(&program.executable, args, env)
-}
-
-/// Let `php` use the settings and extensions its sites have. A `php.ini`
-/// that someone else chose with these variables stays; ours is replaced,
-/// because a script may start another PHP version. Programs PHP starts
-/// itself inherit them.
-fn php_env(paths: &Paths, version: &str) -> Vec<(&'static str, PathBuf)> {
-    let Some(version) = Version::parse(version) else {
-        return Vec::new();
-    };
-    let dir = paths.service_dir(&pool_name(&version));
-    let services = dir.parent().unwrap_or(&dir);
-    let free = |name| env::var_os(name).is_none_or(|v| Path::new(&v).starts_with(services));
-    if !free(INI_DIR) || !free(INI_SCAN_DIR) || !dir.join("php.ini").is_file() {
-        return Vec::new();
-    }
-    vec![
-        (
-            PHP_DIR_ENV,
-            paths.versions_dir().join("php").join(version.to_string()),
-        ),
-        (INI_SCAN_DIR, dir.join("conf.d")),
-        (INI_DIR, dir),
-    ]
 }
 
 #[cfg(unix)]

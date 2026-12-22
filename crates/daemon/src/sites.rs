@@ -328,6 +328,39 @@ pub fn add(paths: &Paths, p: SiteAddParams) -> Result<SiteInfo> {
     check_and_save(paths, &existing, None, &site)
 }
 
+/// The PHP pool a new site would use, or why it cannot be added. Unlike
+/// [`add`] it never replaces a site.
+pub fn check_new(paths: &Paths, p: &SiteAddParams) -> Result<Pool> {
+    let site = Site {
+        name: p.name.clone(),
+        domain: None,
+        root: Some(PathBuf::from(&p.root)),
+        php: p.php.as_deref().and_then(php_field),
+        server: p.server.as_deref().and_then(server_field),
+        proxy: None,
+        routes: Vec::new(),
+    };
+    refuse_taken(paths, &site.name)?;
+    let installed = check(paths, &user_sites(paths)?, None, &site)?;
+    site_pool(paths, &site, &installed, workers(paths)?)
+        .ok_or_else(|| InstallError::Invalid("a new project needs PHP".into()))
+}
+
+fn refuse_taken(paths: &Paths, name: &str) -> Result<()> {
+    if load_sites(paths)?.iter().any(|s| s.name == name) {
+        return Err(InstallError::Invalid(format!(
+            "there is already a site `{name}`; choose another name"
+        )));
+    }
+    Ok(())
+}
+
+/// [`add`] for a site that must be new.
+pub fn add_new(paths: &Paths, p: SiteAddParams) -> Result<SiteInfo> {
+    refuse_taken(paths, p.name.trim())?;
+    add(paths, p)
+}
+
 /// What `folder` holds and how to add it as a site.
 pub fn detect(folder: &str) -> Result<SiteDetected> {
     let dir = Path::new(folder.trim());
@@ -409,6 +442,14 @@ fn check_and_save(
     old: Option<&Site>,
     site: &Site,
 ) -> Result<SiteInfo> {
+    let installed = check(paths, existing, old, site)?;
+    save(&site::sites_dir(paths), site)?;
+    let layout = crate::services::site_layout(paths)?;
+    Ok(info(site, &installed, paths, workers(paths)?, layout))
+}
+
+/// Whether `site` may be saved; the installed PHP versions if so.
+fn check(paths: &Paths, existing: &[Site], old: Option<&Site>, site: &Site) -> Result<Vec<String>> {
     site.validate().map_err(site_err)?;
     let new_root = old.is_none_or(|o| o.root != site.root);
     let new_server = old.is_none_or(|o| o.server() != site.server());
@@ -455,9 +496,7 @@ fn check_and_save(
             )));
         }
     }
-    save(&site::sites_dir(paths), site)?;
-    let layout = crate::services::site_layout(paths)?;
-    Ok(info(site, &installed, paths, n, layout))
+    Ok(installed)
 }
 
 /// The user's site `name` among `sites`.

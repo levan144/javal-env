@@ -101,6 +101,30 @@ export interface DesktopTool {
   label: string;
 }
 
+/** What `sites.templates` returns. */
+export interface SiteTemplates {
+  templates: SiteTemplate[];
+  /** Where new projects go unless the user says. */
+  folder: string;
+}
+
+export interface SiteTemplate {
+  id: string;
+  name: string;
+  description: string;
+  /** Tools to install first. */
+  missing?: string[];
+}
+
+export interface SiteCreateParams {
+  name: string;
+  template: string;
+  /** The project's new folder. */
+  folder?: string;
+  php?: string;
+  server?: string;
+}
+
 export interface SiteAddParams {
   name: string;
   /** Empty for an app site (`proxy`). */

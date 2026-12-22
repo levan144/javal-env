@@ -1,0 +1,15 @@
+name = "WordPress"
+description = "The newest WordPress with its own MariaDB database. Open the site to finish."
+unpack = "wordpress"
+database = "mariadb"
+
+[config]
+from = "wp-config-sample.php"
+to = "wp-config.php"
+secret = "put your unique phrase here"
+
+[config.replace]
+"database_name_here" = "{database}"
+"username_here" = "{user}"
+"password_here" = "{password}"
+"'localhost'" = "'{host}:{port}'"

@@ -53,6 +53,15 @@ function Get-Page($url, $name) {
     if ($LASTEXITCODE -ne 0) { throw "$url did not answer: curl exited $LASTEXITCODE" }
     return $text
 }
+# A page of a site added a moment ago: the web server is still reloading.
+function Expect-Soon($site, $part) {
+    foreach ($try in 1..20) {
+        $page = try { Get-Page "http://$site" $site } catch { "$_" }
+        if ($page.Contains($part)) { return }
+        Start-Sleep -Milliseconds 500
+    }
+    throw "expected ``$part`` in:`n$page"
+}
 function Expect($text, $part) {
     if (-not $text.Contains($part)) { throw "expected ``$part`` in:`n$text" }
 }
@@ -184,6 +193,14 @@ echo 'php=', PHP_VERSION, ' memory=', ini_get('memory_limit'), ' soap=', (int) e
         Pop-Location
         $env:Path = $path
     }
+
+    Step "New projects from templates"
+    # Made by Composer in a minute or two, with a database file of its own.
+    Jve site new fresh --from laravel --php 8.4 "$root\sites\fresh" | Out-Null
+    Expect-Soon "fresh.test" "HTTP/1.1 200"
+    Jve site new blog --from wordpress "$root\sites\blog" | Out-Null
+    # Redirects to its installer, which it only does with a working database.
+    Expect-Soon "blog.test" "wp-admin/install.php"
 
     Step "Database import and export"
     $sql = "CREATE TABLE t (id INT PRIMARY KEY, name TEXT);`nINSERT INTO t VALUES (1, 'one'), (2, 'two');`n"

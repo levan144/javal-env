@@ -60,7 +60,7 @@ pub(crate) struct Server {
     pub service: String,
     pub kind: Kind,
     client: PathBuf,
-    port: u16,
+    pub port: u16,
     state: PathBuf,
 }
 

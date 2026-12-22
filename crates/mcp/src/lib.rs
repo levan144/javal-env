@@ -77,7 +77,7 @@ impl std::str::FromStr for Level {
 
 /// Level each tool needs. A tool missing here needs [`Level::Full`], so a
 /// new tool is never offered at a lower level by mistake.
-const NEEDS: [(&str, Level); 52] = [
+const NEEDS: [(&str, Level); 53] = [
     ("status", Level::Read),
     ("list_services", Level::Read),
     ("service_logs", Level::Read),
@@ -104,6 +104,7 @@ const NEEDS: [(&str, Level); 52] = [
     ("list_databases", Level::Read),
     ("set_php_settings", Level::Change),
     ("add_site", Level::Change),
+    ("create_site", Level::Change),
     ("remove_site", Level::Change),
     ("set_site_routes", Level::Change),
     ("update_site", Level::Change),
@@ -195,6 +196,22 @@ pub struct AddSiteArg {
     /// or Python dev server) instead of serving a folder. Leave out `root`,
     /// `php` and `server`. Needs the front proxy.
     pub proxy: Option<u16>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CreateSiteArg {
+    /// Short name: lowercase letters, digits and `-`. The site opens at
+    /// `<name>.test`; its database gets the same name.
+    pub name: String,
+    /// `laravel`, `wordpress` or `php` (one empty page).
+    pub template: String,
+    /// Absolute path of the project's new folder, which must be empty or not
+    /// exist. `Sites/<name>` in the home folder when left out.
+    pub folder: Option<String>,
+    /// PHP version such as `8.3`; the newest installed one when left out.
+    pub php: Option<String>,
+    /// `nginx` (default) or `apache`.
+    pub server: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1569,6 +1586,27 @@ impl JavalEnvMcp {
             "proxy": a.proxy,
         });
         self.simple("add_site", method::SITES_ADD, strip_nulls(params))
+            .await
+    }
+
+    #[tool(
+        description = "Make a new project from a template in a new folder and serve it at <name>.test: laravel (made by Composer), wordpress (with its own MariaDB database), php (one empty page). The error says what to install first. Can take minutes. For a project that exists, use add_site.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn create_site(
+        &self,
+        Parameters(a): Parameters<CreateSiteArg>,
+    ) -> Result<CallToolResult, McpError> {
+        let params = json!({
+            "name": a.name, "template": a.template, "folder": a.folder, "php": a.php,
+            "server": a.server,
+        });
+        self.simple("create_site", method::SITES_CREATE, strip_nulls(params))
             .await
     }
 
