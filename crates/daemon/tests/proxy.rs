@@ -21,49 +21,72 @@ async fn echo_backend() -> u16 {
     let l = TcpListener::bind(any_port()).await.expect("bind");
     let port = l.local_addr().expect("addr").port();
     tokio::spawn(async move {
-        loop {
-            let Ok((s, _)) = l.accept().await else { return };
+        while let Ok((s, _)) = l.accept().await {
+            tokio::spawn(echo(s));
+        }
+    });
+    port
+}
+
+/// The same, but it speaks TLS.
+async fn echo_backend_tls(config: Arc<rustls::ServerConfig>) -> u16 {
+    let l = TcpListener::bind(any_port()).await.expect("bind");
+    let port = l.local_addr().expect("addr").port();
+    let acceptor = tokio_rustls::TlsAcceptor::from(config);
+    tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            let acceptor = acceptor.clone();
             tokio::spawn(async move {
-                let mut r = BufReader::new(s);
-                loop {
-                    let mut head = String::new();
-                    loop {
-                        let mut line = String::new();
-                        if r.read_line(&mut line).await.unwrap_or(0) == 0 {
-                            return;
-                        }
-                        if line == "\r\n" {
-                            break;
-                        }
-                        head.push_str(&line);
-                    }
-                    let s = r.get_mut();
-                    if head.to_ascii_lowercase().contains("upgrade: echo") {
-                        let _ = s
-                            .write_all(
-                                b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: echo\r\n\r\n",
-                            )
-                            .await;
-                        let mut buf = [0u8; 64];
-                        while let Ok(n) = r.read(&mut buf).await {
-                            if n == 0 || r.get_mut().write_all(&buf[..n]).await.is_err() {
-                                return;
-                            }
-                        }
-                        return;
-                    }
-                    let reply = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{head}",
-                        head.len()
-                    );
-                    if s.write_all(reply.as_bytes()).await.is_err() {
-                        return;
-                    }
+                if let Ok(s) = acceptor.accept(s).await {
+                    echo(s).await;
                 }
             });
         }
     });
     port
+}
+
+async fn echo<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(s: S) {
+    let mut r = BufReader::new(s);
+    loop {
+        let mut head = String::new();
+        loop {
+            let mut line = String::new();
+            if r.read_line(&mut line).await.unwrap_or(0) == 0 {
+                return;
+            }
+            if line == "\r\n" {
+                break;
+            }
+            head.push_str(&line);
+        }
+        if head.to_ascii_lowercase().contains("upgrade: echo") {
+            let _ = r
+                .get_mut()
+                .write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: echo\r\n\r\n",
+                )
+                .await;
+            let mut buf = [0u8; 64];
+            while let Ok(n) = r.read(&mut buf).await {
+                if n == 0
+                    || r.get_mut().write_all(&buf[..n]).await.is_err()
+                    || r.get_mut().flush().await.is_err()
+                {
+                    return;
+                }
+            }
+            return;
+        }
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{head}",
+            head.len()
+        );
+        let s = r.get_mut();
+        if s.write_all(reply.as_bytes()).await.is_err() || s.flush().await.is_err() {
+            return;
+        }
+    }
 }
 
 /// Send one HTTP/1.1 request; returns status line and body.
@@ -254,7 +277,15 @@ async fn tls_picks_the_site_certificate_by_name() {
 
     let backend = echo_backend().await;
     let proxy = FrontProxy::default();
-    proxy.set_routes(routes(backend));
+    // Apache's second port speaks TLS, for its rewrite rules; the
+    // certificate there is not checked against the site's name.
+    let secure = echo_backend_tls(config.clone()).await;
+    let mut both = routes(backend);
+    both.hosts.insert(
+        "legacy.test".into(),
+        Backend::server("apache", Some((backend, secure))),
+    );
+    proxy.set_routes(both);
     proxy.set_tls(Some(config));
     assert!(proxy.has_tls());
     let l = proxy.start(any_port(), any_port()).await.expect("start");
@@ -282,6 +313,44 @@ async fn tls_picks_the_site_certificate_by_name() {
             .contains("x-forwarded-proto: https"),
         "{body}"
     );
+
+    for extra in ["", "Connection: upgrade\r\nUpgrade: echo\r\n"] {
+        let tcp = TcpStream::connect(https).await.expect("connect");
+        let name = ServerName::try_from("shop.test").expect("name");
+        let mut tls = connector.connect(name, tcp).await.expect("handshake");
+        if extra.is_empty() {
+            let (status, body) = get(&mut tls, "legacy.test", "").await;
+            assert!(status.contains("200"), "{status}");
+            assert!(body.to_ascii_lowercase().contains("host: legacy.test"));
+        } else {
+            let req = format!("GET / HTTP/1.1\r\nHost: legacy.test\r\n{extra}\r\nping");
+            tls.write_all(req.as_bytes()).await.expect("write");
+            let mut seen = String::new();
+            while !seen.ends_with("ping") {
+                let mut buf = [0u8; 256];
+                let n = tls.read(&mut buf).await.expect("read");
+                assert!(n > 0, "{seen}");
+                seen.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+            assert!(seen.starts_with("HTTP/1.1 101"), "{seen}");
+        }
+    }
+    let mut s = TcpStream::connect(l.http).await.expect("connect");
+    let (status, _) = get(&mut s, "legacy.test", "").await;
+    assert!(status.contains("200"), "{status}");
+
+    // An Apache that started without certificates has only the plain port.
+    let mut one = routes(backend);
+    one.hosts.insert(
+        "legacy.test".into(),
+        Backend::server("apache", Some((backend, backend))),
+    );
+    proxy.set_routes(one);
+    let tcp = TcpStream::connect(https).await.expect("connect");
+    let name = ServerName::try_from("shop.test").expect("name");
+    let mut tls = connector.connect(name, tcp).await.expect("handshake");
+    let (status, _) = get(&mut tls, "legacy.test", "").await;
+    assert!(status.contains("200"), "{status}");
 
     // Unknown names get the localhost certificate, which does not cover them.
     let tcp = TcpStream::connect(https).await.expect("connect");

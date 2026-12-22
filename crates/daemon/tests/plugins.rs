@@ -87,6 +87,8 @@ fn main() {
     rt.block_on(plugin_code());
     #[cfg(feature = "wasm")]
     rt.block_on(plugin_code_hooks());
+    #[cfg(feature = "wasm")]
+    rt.block_on(clients_wait_while_data_is_prepared());
     println!("plugins: all tests passed");
 }
 
@@ -1507,4 +1509,95 @@ confirm = "Really?"
     }
     // What the daemon notes down is out of the code's reach.
     assert!(!svc.join("run.json").exists());
+}
+
+/// While the `before-start` hook of a sleeping service works, more clients
+/// can connect and wait; they are not refused.
+#[cfg(feature = "wasm")]
+async fn clients_wait_while_data_is_prepared() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let paths = Paths::under(tmp.path().join("home"));
+    let src = tmp.path().join("src");
+    let port = free_port();
+    let ranged = free_run(1);
+    let text = format!(
+        r#"api = 1
+id = "dev.example.napsvc"
+name = "Nap service"
+version = "0.1.0"
+tool = "fakesvc"
+category = "other"
+
+[code]
+hooks = ["before-start"]
+
+[settings.mode]
+type = "string"
+default = "nap"
+
+[[services]]
+name = "napsvc"
+binary = "fakesvc"
+args = ["--listen", "127.0.0.1:{port}"]
+ports = [{port}]
+port_ranges = [[{ranged}, {ranged}]]
+"#
+    );
+    std::fs::create_dir_all(&src).expect("mkdir");
+    std::fs::write(src.join("plugin.toml"), text).expect("manifest");
+    let wasm = guest::build_guest(env!("CARGO_TARGET_TMPDIR"), "");
+    std::fs::write(src.join("plugin.wasm"), wasm).expect("wasm");
+    let state = State::new("test".into(), paths.clone(), None);
+    let _: PluginInfo = ok(call(
+        &state,
+        method::PLUGINS_INSTALL_LOCAL,
+        json!({ "path": src.display().to_string() }),
+    )
+    .await);
+    install_fake_version(&paths);
+    let info: ServiceInfo = ok(call(
+        &state,
+        method::SERVICES_SET_ON_DEMAND,
+        json!({"service": "napsvc", "enabled": true, "idle_minutes": 5}),
+    )
+    .await);
+    assert_eq!(info.status, "sleeping", "{info:?}");
+
+    // Held ports are not checked, others are: no data is prepared for this.
+    let starts = paths.data_dir().join("services/napsvc/starts");
+    let taken = std::net::TcpListener::bind(("127.0.0.1", ranged)).expect("take a port");
+    let start = json!({"service": "napsvc"});
+    let r = call(&state, method::SERVICES_START, start).await;
+    assert_eq!(r.error.expect("port taken").code, code::PORT_IN_USE);
+    assert!(!starts.exists());
+    drop(taken);
+
+    let connect = || tokio::net::TcpStream::connect(("127.0.0.1", port));
+    let mut clients = vec![connect().await.expect("wakes it")];
+    for _ in 0..200 {
+        if starts.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(starts.exists(), "the hook runs");
+    for _ in 0..3 {
+        clients.push(connect().await.expect("waits, not refused"));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(state.supervisor().active_spec("napsvc").await.is_none());
+    // The service closes each connection it gets; one that never reached it
+    // would stay open.
+    for mut c in clients {
+        let mut buf = [0u8; 1];
+        let n = tokio::time::timeout(
+            Duration::from_secs(20),
+            tokio::io::AsyncReadExt::read(&mut c, &mut buf),
+        )
+        .await
+        .expect("answered");
+        assert!(matches!(n, Ok(0) | Err(_)), "{n:?}");
+    }
+    assert!(state.supervisor().active_spec("napsvc").await.is_some());
+    state.supervisor().stop_all(false).await;
 }

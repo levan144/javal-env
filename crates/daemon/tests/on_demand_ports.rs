@@ -14,7 +14,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use javal_env_core::paths::Paths;
-use javal_env_core::rpc::{Request, Response, ServiceInfo, ServicesResult, code, method};
+use javal_env_core::rpc::{
+    ProxyStatus, Request, Response, ServiceInfo, ServicesResult, code, method,
+};
+use javal_env_daemon::ondemand::DaemonWaker;
+use javal_env_daemon::proxy::{Wake, Waker};
 use javal_env_daemon::{State, dispatch};
 use serde_json::{Value, json};
 
@@ -53,7 +57,8 @@ fn main() {
     rt.block_on(held_ports_follow_changes());
     rt.block_on(what_must_not_wake_a_service());
     rt.block_on(trouble_elsewhere());
-    println!("on_demand_ports: 5 tests passed");
+    rt.block_on(web_server_module_off_and_on());
+    println!("on_demand_ports: 6 tests passed");
 }
 
 #[cfg(windows)]
@@ -422,6 +427,19 @@ async fn trouble_elsewhere() {
     let port = free_port();
     install(&state, &paths, tmp.path(), "fakedb", port, SERVE).await;
 
+    // Woken just now, but only while it runs.
+    let _: ServiceInfo = ok(set_on_demand(&state, "fakedb", true).await);
+    let waker = DaemonWaker::new(std::sync::Arc::downgrade(&state));
+    assert!(!waker.just_woke("fakedb").await);
+    let mut progress = waker.wake("fakedb");
+    let end = progress.wait_for(|w| *w != Wake::Starting).await;
+    assert_eq!(*end.expect("a result"), Wake::Ready);
+    assert!(waker.just_woke("fakedb").await);
+    state.supervisor().stop("fakedb").await;
+    assert!(!waker.just_woke("fakedb").await);
+    let _: ServiceInfo = ok(set_on_demand(&state, "fakedb", false).await);
+    assert!(is_free(port));
+
     // The program that has the port goes away: noticed without a change.
     let other = TcpListener::bind(("127.0.0.1", port)).expect("bind");
     let info: ServiceInfo = ok(set_on_demand(&state, "fakedb", true).await);
@@ -446,4 +464,47 @@ async fn trouble_elsewhere() {
     let _: ServiceInfo = ok(set_on_demand(&state, "fakedb", false).await);
     assert!(is_free(port));
     state.supervisor().stop_all(false).await;
+}
+
+/// Turning a web server's module off and on again leaves it asleep with the
+/// proxy ready to wake it.
+async fn web_server_module_off_and_on() {
+    if !is_free(80) {
+        println!("skipped: port 80 is not available here");
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tmp");
+    let paths = Paths::under(tmp.path().join("home"));
+    let state = State::new("test".into(), paths.clone(), None);
+    let www = tmp.path().join("www");
+    std::fs::create_dir_all(&www).expect("mkdir");
+    let bin = paths.versions_dir().join("nginx").join("1.0.0");
+    std::fs::create_dir_all(&bin).expect("mkdir");
+    let exe = bin.join(format!("nginx{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(std::env::current_exe().expect("test exe"), exe).expect("copy fake");
+    let r = call(
+        &state,
+        method::SITES_ADD,
+        json!({"name": "shop", "root": www}),
+    )
+    .await;
+    assert!(r.error.is_none(), "{r:?}");
+    let _: ServiceInfo = ok(set_on_demand(&state, "nginx", true).await);
+    let sleeping = async || {
+        let p: ProxyStatus = ok(call(&state, method::PROXY_STATUS, Value::Null).await);
+        p.routes
+            .iter()
+            .any(|r| r.domain == "shop.test" && r.sleeping)
+    };
+    assert!(sleeping().await);
+    let module = json!({"module": "nginx"});
+    let r = call(&state, method::MODULES_DISABLE, module.clone()).await;
+    assert!(r.error.is_none(), "{r:?}");
+    assert!(!sleeping().await);
+    let r = call(&state, method::MODULES_ENABLE, module).await;
+    assert!(r.error.is_none(), "{r:?}");
+    assert!(sleeping().await);
+    // Nothing on demand is left, so the proxy lets go of port 80.
+    let _: ServiceInfo = ok(set_on_demand(&state, "nginx", false).await);
+    assert!(is_free(80));
 }

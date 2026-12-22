@@ -135,12 +135,29 @@ fn load_for<'a>(
     })
 }
 
-/// Whether service `name` has a `before-start` hook.
-pub fn prepares_start(paths: &Paths, name: &str) -> Result<bool> {
+/// What the `before-start` hook of a service may do with its ports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preparation {
+    /// It has no such hook.
+    None,
+    /// It cannot reach them: no programs and no connections.
+    Files,
+    /// It may run a program that listens on them, or connect to one.
+    Ports,
+}
+
+/// What service `name` does before it starts.
+pub fn preparation(paths: &Paths, name: &str) -> Result<Preparation> {
     let catalog = crate::modules::catalog(paths)?;
-    Ok(catalog
+    let code = catalog
         .service(name)
-        .is_some_and(|(m, _)| has_hook(m, CodeHook::BeforeStart)))
+        .filter(|(m, _)| has_hook(m, CodeHook::BeforeStart))
+        .and_then(|(m, _)| m.code.as_ref());
+    Ok(match code {
+        None => Preparation::None,
+        Some(c) if c.programs.is_empty() && !c.connect => Preparation::Files,
+        Some(_) => Preparation::Ports,
+    })
 }
 
 /// Hook `before-start` of service `name`, when its plugin has it.

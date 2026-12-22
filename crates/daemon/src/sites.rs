@@ -449,10 +449,10 @@ pub struct Rendered {
 
 /// Write the config of every site that `server` (`nginx` or `apache`)
 /// serves into `<server state>/sites/`, replacing the files written before.
-/// Behind the front proxy (`Layout::Proxied`) sites listen on the server's
-/// internal port and `https` is ignored: the proxy ends TLS. Otherwise, with
-/// `https`, sites also listen on the HTTPS port with certificates from the
-/// local CA. A TLS failure never takes HTTP down: the sites are written
+/// With `https`, sites also listen on the HTTPS port with certificates from
+/// the local CA. Behind the front proxy (`Layout::Proxied`) sites listen on
+/// the server's internal ports, and `https` only matters to a server that
+/// speaks TLS there too (`site::backend_tls`). A TLS failure never takes HTTP down: the sites are written
 /// HTTP-only and the problem is returned.
 pub fn render_sites(
     paths: &Paths,
@@ -462,7 +462,7 @@ pub fn render_sites(
     layout: Layout,
     https: bool,
 ) -> Result<Rendered> {
-    let https = https && layout == Layout::Direct;
+    let https = https && (layout == Layout::Direct || site::backend_tls(server));
     let dir = server_state.join("sites");
     let io = |what: &Path| {
         let what = what.display().to_string();
@@ -479,7 +479,10 @@ pub fn render_sites(
             }
             Err(e) => {
                 warnings.push(format!("HTTPS is off: {e}"));
-                false
+                // Behind the proxy the running server keeps its HTTPS port,
+                // and the shared certificate made earlier still does there.
+                let (crt, key) = tls::default_cert_files(paths);
+                layout == Layout::Proxied && crt.is_file() && key.is_file()
             }
         }
     };
@@ -514,7 +517,12 @@ pub fn render_sites(
             seen.push(p.name.clone());
         }
         let cert = https.then(|| {
-            let (crt, key) = tls::cert_files(paths, &s.name);
+            let (crt, key) = match layout {
+                Layout::Direct => tls::cert_files(paths, &s.name),
+                // Browsers get the site's own from the proxy, which does
+                // not name the site when it connects here: one for all.
+                Layout::Proxied => tls::default_cert_files(paths),
+            };
             TlsFiles {
                 cert: slashes(&crt.to_string_lossy()),
                 key: slashes(&key.to_string_lossy()),
@@ -529,7 +537,7 @@ pub fn render_sites(
         let pool = pool.as_ref().map(|p| p.name.as_str());
         let listen = match layout {
             Layout::Direct => Listen::Direct(cert.as_ref()),
-            Layout::Proxied => Listen::Proxied,
+            Layout::Proxied => Listen::Proxied(cert.as_ref()),
         };
         let mut text = match server {
             "apache" => apache_vhost(s, pool, listen),
@@ -910,7 +918,7 @@ mod tests {
         assert!(!astate.join("sites/site-shop.conf").exists());
         let up = fs::read_to_string(astate.join("sites").join(UPSTREAMS_FILE)).expect("up");
         assert!(up.contains("BalancerMember \"fcgi://127.0.0.1:20830\""));
-        // Behind the front proxy: internal port, no TLS, HTTPS from the header.
+        // Behind the front proxy: internal ports, with TLS for rewrite rules.
         let r = render_sites(
             &paths,
             "apache",
@@ -920,11 +928,28 @@ mod tests {
             true,
         )
         .expect("proxied");
-        assert!(!r.https, "the proxy ends TLS");
+        assert!(r.https, "{:?}", r.warnings);
         let legacy = fs::read_to_string(astate.join("sites/site-legacy.conf")).expect("legacy");
         assert!(legacy.contains("<VirtualHost 127.0.0.1:18081>"), "{legacy}");
-        assert!(!legacy.contains("SSLEngine"));
+        assert!(legacy.contains("/tls/sites/default.crt\"") || legacy.contains("default.crt\""));
         assert!(legacy.contains("<VirtualHost 127.0.0.1:18444>"), "{legacy}");
+        // A site certificate that cannot be made now does not matter there.
+        let (crt, _) = tls::cert_files(&paths, "legacy");
+        fs::remove_file(&crt).expect("remove certificate");
+        fs::create_dir(&crt).expect("block it");
+        let r = render_sites(
+            &paths,
+            "apache",
+            &astate,
+            Path::new("/opt/apache"),
+            Layout::Proxied,
+            true,
+        )
+        .expect("proxied");
+        assert!(r.https && !r.warnings.is_empty(), "{r:?}");
+        let legacy = fs::read_to_string(astate.join("sites/site-legacy.conf")).expect("legacy");
+        assert!(legacy.contains("<VirtualHost 127.0.0.1:18444>"), "{legacy}");
+        fs::remove_dir(&crt).expect("unblock");
         render_sites(
             &paths,
             "nginx",

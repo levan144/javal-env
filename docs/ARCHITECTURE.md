@@ -9,7 +9,7 @@ child processes; the desktop app, the CLI and the MCP server only send it reques
                +------ JSON-RPC 2.0 over local IPC --------+
                                        |
                               javal-envd (daemon)
-          supervisor | versions | sites | plugin host | (front proxy, v0.3)
+          supervisor | versions | sites | plugin host | front proxy
               |                         |                       |
      services (Nginx, Apache,    javal-env-helper         signed registry
      PHP-CGI pools, MySQL,       (admin-only ops)         (env.javal.ge)
@@ -683,13 +683,19 @@ v0.1 rule "Nginx owns 80/443, Apache gets 8080/8443"; the `front_proxy` setting 
 front_proxy` in `config.toml`, default on, `jve settings --front-proxy on|off`) switches
 between the two layouts, and changing it restarts running web servers.
 
-- **Internal ports.** Each server gets two plain-HTTP ports on loopback
+- **Internal ports.** Each server gets two ports on loopback
   (`site::backend_ports`): Nginx 18080/18443, Apache 18081/18444. The proxy sends requests
   that came over HTTP to the first and those that came over HTTPS to the second, so a server
   knows the scheme from the port and never trusts a header. Nginx maps `$server_port` to
   `HTTPS` and `SERVER_PORT` for PHP and turns `absolute_redirect` off; Apache's second
-  vhost has `ServerName https://<domain>:443` and `SetEnv HTTPS on`, so its own redirects
-  keep `https://`.
+  vhost has `ServerName https://<domain>:443`, so its own redirects keep `https://`.
+- **TLS to Apache.** All of these ports speak plain HTTP except Apache's second one
+  (`site::backend_tls`). `RewriteCond %{HTTPS} off` in `.htaccess` looks at the connection
+  itself, so over plain HTTP a site that forces HTTPS would redirect forever. All vhosts
+  there share the `localhost` certificate, and the proxy does not check it
+  (`backend_tls.rs`): it connects only to a fixed port on 127.0.0.1, as it does without TLS
+  for the first port. Each request gets its own connection (sessions are resumed), since
+  Apache spends a worker on every TLS connection that has not sent a request yet.
 - **Headers.** `Host` is kept as the browser sent it. `X-Forwarded-For`, `-Proto`, `-Host`,
   `-Port` and `X-Real-IP` are set, replacing anything the browser sent (the proxy is the
   first hop). Hop-by-hop headers are removed, and cookies an HTTP/2 browser split into
@@ -768,7 +774,8 @@ for every service.
 - **Held ports** (`held.rs`). While a service that wakes on connections sleeps, the daemon
   itself listens on its `ports` on 127.0.0.1 (not on `port_ranges`): on all of them or, when
   one is taken, on none. The first connection wakes the service. The daemon lets go of the
-  ports at the last moment before the program starts, takes the connections still in the
+  ports at the last moment before the program starts (before a plugin's `before-start` hook
+  when that may run programs or connect, since it may need the ports itself), takes the connections still in the
   queue along, and passes these waiting connections on (a plain two-way copy) once the
   service listens, for at most 60 s. From then on clients reach the service directly, so
   the daemon adds nothing to a query. Connections made in the short gap between letting go
@@ -788,7 +795,8 @@ for every service.
   already say it is awake (they do before it listens). The request waits up to 10 s for the
   start to finish, then is forwarded as usual.
   If the start takes longer, the browser gets a 503 page that reloads itself every 2 s
-  (`Retry-After: 2`). A failed start is reported on the page for 30 s before the next
+  (`Retry-After: 2`). It gets the same page while the service refuses connections in the
+  first 2 minutes after it woke, since `services.start` waits at most 15 s for a slow one. A failed start is reported on the page for 30 s before the next
   request tries again, so a broken service is not restarted on every request. Path rules
   never wake anything, since they go to other ports.
 - **Idle stop.** For services with held ports the daemon is not in the path, so once a

@@ -38,6 +38,8 @@ const NGINX_HTTPS_DEFAULT: &str = "\
 const APACHE_TEMPLATE: &str = include_str!("../templates/httpd.conf");
 /// Added to `httpd.conf` when Apache serves HTTPS.
 const APACHE_HTTPS: &str = "\
+# Behind the Javal Env front proxy this is an internal port with TLS too, so
+# that rewrite rules and PHP know the browser used HTTPS.
 Listen 127.0.0.1:{https_port}
 <IfModule !ssl_module>
     LoadModule ssl_module modules/mod_ssl.so
@@ -49,7 +51,7 @@ SSLSessionCache \"shmcb:{state}/logs/ssl_scache(512000)\"
 SSLProtocol all -SSLv3 -TLSv1 -TLSv1.1
 # HTTPS for names without a site. Trust the local CA once with `jve tls trust`.
 <VirtualHost 127.0.0.1:{https_port}>
-    ServerName localhost
+    ServerName {https_name}
     DocumentRoot \"{state}/html\"
     SSLEngine on
     SSLCertificateFile \"{cert}\"
@@ -768,18 +770,6 @@ const NGINX_PROXIED: &str = "\
         index        index.html;
     }
 ";
-/// Added to `httpd.conf` behind the front proxy: the port for requests that
-/// came over HTTPS, and its default host.
-const APACHE_PROXIED: &str = "\
-Listen 127.0.0.1:{https_backend}
-# Requests that reached the Javal Env front proxy over HTTPS.
-<VirtualHost 127.0.0.1:{https_backend}>
-    ServerName https://localhost:443
-    DocumentRoot \"{state}/html\"
-    SetEnv HTTPS on
-</VirtualHost>
-";
-
 /// How sites are served now (the `front_proxy` setting).
 pub fn site_layout(paths: &Paths) -> Result<Layout> {
     Config::load(&paths.config_file())
@@ -885,18 +875,17 @@ fn render_config(
         }
         "apache" => {
             let layout = site_layout(paths)?;
-            let (direct_http, https_port) = site::server_ports("apache");
-            let http_port = match layout {
-                Layout::Direct => direct_http,
+            let ((http_port, https_port), https_name) = match layout {
+                Layout::Direct => (site::server_ports("apache"), "localhost"),
                 Layout::Proxied => {
                     let (http, https) = site::backend_ports("apache");
                     *ports = vec![http, https];
-                    http
+                    ((http, https), "https://localhost:443")
                 }
             };
             let mut notes = Vec::new();
             let mut https = ports.contains(&https_port);
-            if https && !port_free(https_port) {
+            if https && layout == Layout::Direct && !port_free(https_port) {
                 notes.push(format!(
                     "port {https_port} is in use by another program, so Apache sites are served \
                      over HTTP only"
@@ -918,11 +907,7 @@ fn render_config(
                 APACHE_HTTPS
                     .replace("{cert}", &slash(&crt))
                     .replace("{key}", &slash(&key))
-            } else if layout == Layout::Proxied {
-                APACHE_PROXIED.replace(
-                    "{https_backend}",
-                    &site::backend_ports("apache").1.to_string(),
-                )
+                    .replace("{https_name}", https_name)
             } else {
                 String::new()
             };
@@ -1605,7 +1590,8 @@ mod tests {
             b"",
         )
         .expect("exe");
-        // Behind the front proxy (the default): plain HTTP on the internal port.
+        // Behind the front proxy (the default): the internal ports, the
+        // second with TLS so that rewrite rules see HTTPS.
         let spec = prepare(&paths, "apache").expect("spec");
         assert_eq!(spec.ports, vec![18081, 18444]);
         let state = state_dir(&paths, "apache");
@@ -1613,7 +1599,8 @@ mod tests {
         assert!(conf.contains("Listen 127.0.0.1:18081\n"), "{conf}");
         assert!(conf.contains("Listen 127.0.0.1:18444\n"), "{conf}");
         assert!(conf.contains("ServerName https://localhost:443"), "{conf}");
-        assert!(!conf.contains("SSLEngine") && !conf.contains('{'), "{conf}");
+        assert!(conf.contains("SSLEngine on"), "{conf}");
+        assert!(!conf.contains('{'), "{conf}");
         // Without it, Apache's own public ports.
         fs::write(
             paths.config_file(),

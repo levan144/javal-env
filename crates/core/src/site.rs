@@ -34,14 +34,22 @@ pub const PROXY_HTTPS_PORT: u16 = 443;
 
 /// Internal ports of a site server behind the front proxy: one for
 /// requests that reached the proxy over HTTP, one for those that came over
-/// HTTPS. Both are plain HTTP on loopback; the port tells the server which
-/// scheme the browser used, so it never has to trust a header. Only the
-/// proxy talks to them; 8080/8443 stay free for the user's own apps.
+/// HTTPS. The port tells the server which scheme the browser used, so it
+/// never has to trust a header. Only the proxy talks to them; 8080/8443 stay
+/// free for the user's own apps. See [`backend_tls`] for what they speak.
 pub fn backend_ports(server: &str) -> (u16, u16) {
     match server {
         "apache" => (18081, 18444),
         _ => (18080, 18443),
     }
+}
+
+/// Whether the second of [`backend_ports`] speaks TLS rather than plain HTTP.
+/// Apache rewrite rules (`RewriteCond %{HTTPS} off` in `.htaccess`) look at
+/// the connection itself, and nothing else can tell them it was HTTPS: over
+/// plain HTTP a site that forces HTTPS would redirect forever.
+pub fn backend_tls(server: &str) -> bool {
+    server == "apache"
 }
 
 /// The first of [`backend_ports`]; a running server listens on it only when
@@ -61,14 +69,27 @@ pub enum Layout {
     Proxied,
 }
 
+/// How a running server that listens on `ports` serves its sites, and
+/// whether it has the second port of that layout, the one for HTTPS.
+pub fn running_layout(server: &str, ports: &[u16]) -> (Layout, bool) {
+    let (http, https) = backend_ports(server);
+    if ports.contains(&http) {
+        (Layout::Proxied, ports.contains(&https))
+    } else {
+        (Layout::Direct, ports.contains(&server_ports(server).1))
+    }
+}
+
 /// Where one server block listens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Listen<'a> {
     /// Public ports; HTTPS too when certificate files are given.
     Direct(Option<&'a TlsFiles>),
-    /// HTTP on the internal ports ([`backend_ports`]); TLS ends at the
-    /// front proxy, and the second port tells PHP the browser used HTTPS.
-    Proxied,
+    /// The internal ports ([`backend_ports`]) behind the front proxy, which
+    /// shows browsers the site's certificate. The certificate files here are
+    /// for a server that speaks TLS on its second port ([`backend_tls`]);
+    /// without them such a server has no second port.
+    Proxied(Option<&'a TlsFiles>),
 }
 
 /// Most path rules one site may have.
@@ -504,7 +525,7 @@ pub fn nginx_server(
     );
     let listens = match listen {
         Listen::Direct(_) => format!("    listen       127.0.0.1:{};\n", server_ports("nginx").0),
-        Listen::Proxied => {
+        Listen::Proxied(_) => {
             let (http, https) = backend_ports("nginx");
             format!("    listen       127.0.0.1:{http};\n    listen       127.0.0.1:{https};\n")
         }
@@ -538,7 +559,7 @@ pub fn nginx_server(
                 forwarded = match listen {
                     // `$javal_env_https` and `$javal_env_port` are maps in
                     // nginx.conf, from the internal port the proxy used.
-                    Listen::Proxied => {
+                    Listen::Proxied(_) => {
                         "        fastcgi_param HTTPS $javal_env_https if_not_empty;\n        \
                          fastcgi_param SERVER_PORT $javal_env_port;\n        \
                          fastcgi_param REQUEST_SCHEME $javal_env_scheme;\n"
@@ -604,14 +625,21 @@ fn apache_php(root: &str, pool: &str) -> String {
 }
 
 /// Apache `VirtualHost` blocks for `site`: on its HTTP port (and its HTTPS
-/// port when certificate files are given), or on the internal port behind
+/// port when certificate files are given), or on the internal ports behind
 /// the front proxy. `pool` is the PHP pool when the site uses PHP.
 pub fn apache_vhost(site: &Site, pool: Option<&str>, listen: Listen<'_>) -> String {
     let (direct_http, direct_https) = server_ports("apache");
     let (backend_http, backend_https) = backend_ports("apache");
-    let (http, tls) = match listen {
-        Listen::Direct(tls) => (direct_http, tls),
-        Listen::Proxied => (backend_http, None),
+    // Behind the proxy an `https://` name makes Apache's own redirects (a
+    // missing `/`) and PHP use port 443 rather than the internal one.
+    let (http, https, tls, https_name) = match listen {
+        Listen::Direct(tls) => (direct_http, direct_https, tls, None),
+        Listen::Proxied(tls) => (
+            backend_http,
+            backend_https,
+            tls,
+            Some(format!("https://{}:443", site.domain())),
+        ),
     };
     let root = slashes(
         &site
@@ -620,11 +648,11 @@ pub fn apache_vhost(site: &Site, pool: Option<&str>, listen: Listen<'_>) -> Stri
             .map(|r| r.to_string_lossy())
             .unwrap_or_default(),
     );
+    let domain = site.domain();
     let mut body = format!(
-        "    ServerName {domain}\n    DocumentRoot \"{root}\"\n    \
+        "    DocumentRoot \"{root}\"\n    \
          <Directory \"{root}\">\n        Options FollowSymLinks\n        \
          AllowOverride All\n        Require all granted\n    </Directory>\n",
-        domain = site.domain(),
     );
     match pool {
         Some(pool) => body.push_str(&apache_php(&root, pool)),
@@ -639,30 +667,23 @@ pub fn apache_vhost(site: &Site, pool: Option<&str>, listen: Listen<'_>) -> Stri
     }
     let mut s = format!(
         "# Site `{name}`. Written by Javal Env from sites/{name}.toml; edits are lost.\n\
-         <VirtualHost 127.0.0.1:{http}>\n{body}</VirtualHost>\n",
+         <VirtualHost 127.0.0.1:{http}>\n    ServerName {domain}\n{body}</VirtualHost>\n",
         name = site.name,
     );
     if let Some(tls) = tls {
+        // Behind the proxy all sites share one certificate, on purpose; Apache
+        // would warn about its name for each of them on every reload.
+        let log = if https_name.is_some() {
+            "    LogLevel ssl:error\n"
+        } else {
+            ""
+        };
         s.push_str(&format!(
-            "<VirtualHost 127.0.0.1:{direct_https}>\n    SSLEngine on\n    \
-             SSLCertificateFile \"{}\"\n    SSLCertificateKeyFile \"{}\"\n{body}</VirtualHost>\n",
-            tls.cert, tls.key
-        ));
-    }
-    if listen == Listen::Proxied {
-        // Requests that reached the proxy over HTTPS. The `https://` name
-        // makes Apache's own redirects (a missing `/`) keep the scheme, and
-        // PHP sees HTTPS and port 443.
-        let https_body = body.replacen(
-            &format!("    ServerName {}\n", site.domain()),
-            &format!(
-                "    ServerName https://{}:443\n    SetEnv HTTPS on\n",
-                site.domain()
-            ),
-            1,
-        );
-        s.push_str(&format!(
-            "<VirtualHost 127.0.0.1:{backend_https}>\n{https_body}</VirtualHost>\n"
+            "<VirtualHost 127.0.0.1:{https}>\n    ServerName {name}\n    SSLEngine on\n    \
+             SSLCertificateFile \"{}\"\n    SSLCertificateKeyFile \"{}\"\n{log}{body}</VirtualHost>\n",
+            tls.cert,
+            tls.key,
+            name = https_name.as_deref().unwrap_or(&domain),
         ));
     }
     s
@@ -842,23 +863,24 @@ mod tests {
         assert!(text.contains("SSLCertificateFile \"/ca/shop.crt\""));
         assert!(text.contains("ServerName shop.test"));
         // PHP wanted but not installed: 503, never the source.
-        assert!(!text.contains("18444") && !text.contains("SetEnv HTTPS"));
+        assert!(!text.contains("18444") && !text.contains("https://"));
         let text = apache_vhost(&s, None, Listen::Direct(None));
         assert!(text.contains("RedirectMatch 503"));
         assert!(!text.contains("8443"));
         s.php = None;
         assert!(!apache_vhost(&s, None, Listen::Direct(None)).contains("503"));
-        // Behind the proxy: one plain vhost on the internal port.
-        let text = apache_vhost(&s, None, Listen::Proxied);
+        // Behind the proxy: the internal ports, the second one with TLS so
+        // that rewrite rules see HTTPS.
+        let text = apache_vhost(&s, None, Listen::Proxied(None));
+        assert!(text.contains("<VirtualHost 127.0.0.1:18081>"), "{text}");
+        assert!(!text.contains("18444"), "{text}");
+        let text = apache_vhost(&s, None, Listen::Proxied(Some(&tls)));
         assert!(text.contains("<VirtualHost 127.0.0.1:18081>"), "{text}");
         assert!(text.contains("<VirtualHost 127.0.0.1:18444>"), "{text}");
-        assert!(text.contains("ServerName https://shop.test:443\n    SetEnv HTTPS on"));
-        assert_eq!(
-            text.matches("SetEnv HTTPS on").count(),
-            1,
-            "HTTPS port only"
-        );
-        assert!(!text.contains(":8080") && !text.contains("SSLEngine"));
+        assert!(text.contains("ServerName https://shop.test:443\n    SSLEngine on"));
+        assert_eq!(text.matches("SSLEngine on").count(), 1, "HTTPS port only");
+        assert_eq!(text.matches("ServerName ").count(), 2, "{text}");
+        assert!(!text.contains(":8080") && !text.contains(":8443"));
         assert!(!text.contains("X-Forwarded"), "no header is trusted");
         let b = apache_balancer("php-8.3", &[20830, 20831]);
         assert!(b.contains("<Proxy \"balancer://javal_env_php_8_3\">"));
@@ -871,6 +893,19 @@ mod tests {
             ),
             "{php}"
         );
+    }
+
+    #[test]
+    fn a_running_server_keeps_its_layout() {
+        for server in ["nginx", "apache"] {
+            let (http, https) = server_ports(server);
+            let at = |ports: &[u16]| running_layout(server, ports);
+            assert_eq!(at(&[http, https]), (Layout::Direct, true));
+            assert_eq!(at(&[http]), (Layout::Direct, false));
+            let (http, https) = backend_ports(server);
+            assert_eq!(at(&[http, https]), (Layout::Proxied, true));
+            assert_eq!(at(&[http]), (Layout::Proxied, false));
+        }
     }
 
     #[test]
@@ -948,7 +983,7 @@ mod tests {
             Listen::Direct(Some(&tls)),
         );
         assert!(!static_only.contains(".php"));
-        let proxied = nginx_server(&s, Some("php-8.3"), "x", Listen::Proxied);
+        let proxied = nginx_server(&s, Some("php-8.3"), "x", Listen::Proxied(None));
         assert!(
             proxied.contains("listen       127.0.0.1:18080;"),
             "{proxied}"

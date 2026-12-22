@@ -233,6 +233,9 @@ The last four hooks can do things, the first two cannot:
   tool. There is no shell; they run in `/state` with the service's `env`, and `{state}`,
   `{logs}` and `{version}` in arguments become real paths. The rules for action arguments
   apply. A program still running when the hook's time is up is ended.
+- While `before-start` of a sleeping service works, clients that connect wait for it. With
+  `connect` or `programs` they are refused until the service listens, because the ports are
+  then free for the hook to use.
 
 ```toml
 [code]
