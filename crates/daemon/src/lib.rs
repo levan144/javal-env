@@ -9,6 +9,7 @@ mod backend_tls;
 pub mod conns;
 pub mod dbadmin;
 pub mod dbauth;
+pub mod dbdump;
 pub mod events;
 pub mod held;
 pub mod hosts;
@@ -37,16 +38,16 @@ use std::time::{Duration, Instant};
 use javal_env_core::ipc::{IpcError, Listener, ServerStream, read_message, write_message};
 use javal_env_core::paths::Paths;
 use javal_env_core::rpc::{
-    DbCreateParams, DbPasswordParams, Event, Id, InstallParams, InstalledResult, LogsParams,
-    LogsResult, METRICS_INTERVAL_MS, MetricsHistoryParams, MetricsHistoryResult, ModuleParams,
-    ModuleSettingsPatch, ModulesResult, Notification, OnDemandParams, PhpInfo, PhpResult,
-    PhpSetParams, PingResult, PluginIdParams, PluginInstallLocalParams, PluginInstallParams,
-    PluginRemoveParams, PluginSourceAddParams, PluginSourceRemoveParams, PluginSourcesResult,
-    PluginsResult, ProxyStatus, RemoveParams, Request, Response, RpcError, RunActionParams,
-    ServiceParams, ServiceVersionParams, ServicesResult, SettingsPatch, SiteAddParams, SiteConfig,
-    SiteDetectParams, SiteInfo, SiteParams, SiteRemoved, SiteRoutesParams, SiteRulesParams,
-    SiteUpdateParams, SitesResult, StatusResult, ToolFilter, TopicsParams, TopicsResult, code,
-    method,
+    DbCreateParams, DbExportParams, DbImportParams, DbPasswordParams, Event, Id, InstallParams,
+    InstalledResult, LogsParams, LogsResult, METRICS_INTERVAL_MS, MetricsHistoryParams,
+    MetricsHistoryResult, ModuleParams, ModuleSettingsPatch, ModulesResult, Notification,
+    OnDemandParams, PhpInfo, PhpResult, PhpSetParams, PingResult, PluginIdParams,
+    PluginInstallLocalParams, PluginInstallParams, PluginRemoveParams, PluginSourceAddParams,
+    PluginSourceRemoveParams, PluginSourcesResult, PluginsResult, ProxyStatus, RemoveParams,
+    Request, Response, RpcError, RunActionParams, ServiceParams, ServiceVersionParams,
+    ServicesResult, SettingsPatch, SiteAddParams, SiteConfig, SiteDetectParams, SiteInfo,
+    SiteParams, SiteRemoved, SiteRoutesParams, SiteRulesParams, SiteUpdateParams, SitesResult,
+    StatusResult, ToolFilter, TopicsParams, TopicsResult, code, method,
 };
 use javal_env_core::site;
 use plugin_code::Preparation;
@@ -721,6 +722,37 @@ async fn handle(req: Request, state: &State) -> Response {
             }
             Err(e) => Err(e),
         },
+        // These can take long, so they hold no lock: other changes go on.
+        method::DB_LIST => match params::<ServiceParams>(req.params) {
+            Ok(p) => match wake_unlocked(state, &p.service).await {
+                Ok(()) => dbdump::list(&state.paths, &state.supervisor, &p.service)
+                    .await
+                    .map_err(rpc_err)
+                    .and_then(to_value),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        },
+        method::DB_EXPORT => match params::<DbExportParams>(req.params) {
+            Ok(p) => match wake_unlocked(state, &p.service).await {
+                Ok(()) => dbdump::export(&state.paths, &state.supervisor, p)
+                    .await
+                    .map_err(rpc_err)
+                    .and_then(to_value),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        },
+        method::DB_IMPORT => match params::<DbImportParams>(req.params) {
+            Ok(p) => match wake_unlocked(state, &p.service).await {
+                Ok(()) => dbdump::import(&state.paths, &state.supervisor, p)
+                    .await
+                    .map_err(rpc_err)
+                    .and_then(to_value),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        },
         method::SETTINGS_GET => {
             let paths = state.paths.clone();
             blocking(move || settings::get(&paths))
@@ -1125,6 +1157,12 @@ async fn wake_database(
         service_action_locked(state, held, method::SERVICES_START, name).await?;
     }
     Ok(())
+}
+
+/// [`wake_database`] for work that then goes on without the change lock.
+async fn wake_unlocked(state: &State, name: &str) -> Result<(), RpcError> {
+    let guard = state.changes.lock().await;
+    wake_database(state, &guard, name).await
 }
 
 /// One service as clients see it.

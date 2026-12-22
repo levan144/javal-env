@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"What the main window may do: talk to the daemon through the app's own commands and open a folder picker.","local":true,"windows":["main"],"permissions":["core:event:default","core:app:default","dialog:allow-open"]}}
+{"default":{"identifier":"default","description":"What the main window may do: talk to the daemon through the app's own commands and show the system's file dialogs.","local":true,"windows":["main"],"permissions":["core:event:default","core:app:default","dialog:allow-open","dialog:allow-save"]}}

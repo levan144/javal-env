@@ -29,6 +29,10 @@ export interface Transport {
     onError: (message: string) => void,
   ): Promise<() => void>;
   pickFolder(): Promise<string | null>;
+  /** Choose an SQL dump to read. */
+  pickDump(): Promise<string | null>;
+  /** Choose where to write an SQL dump; asks before a file is replaced. */
+  saveDump(name: string): Promise<string | null>;
   /** Open a local site in the default browser. */
   openUrl(url: string): Promise<void>;
   /** Programs on this computer that can open a site's folder. */
@@ -52,6 +56,8 @@ export class DaemonError extends Error {
 function inTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
+
+const DUMPS = [{ name: "SQL dump", extensions: ["sql", "gz"] }];
 
 async function tauriTransport(): Promise<Transport> {
   const { invoke } = await import("@tauri-apps/api/core");
@@ -105,6 +111,14 @@ async function tauriTransport(): Promise<Transport> {
       const { open } = await import("@tauri-apps/plugin-dialog");
       const picked = await open({ directory: true, multiple: false });
       return typeof picked === "string" ? picked : null;
+    },
+    async pickDump() {
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      return open({ multiple: false, filters: DUMPS });
+    },
+    async saveDump(name) {
+      const { save } = await import("@tauri-apps/plugin-dialog");
+      return save({ defaultPath: name, filters: DUMPS });
     },
   };
 }

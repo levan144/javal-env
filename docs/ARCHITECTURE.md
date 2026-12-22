@@ -597,6 +597,11 @@ and MCP alike:
 
 The daemon runs the server's own client (`mariadb`, `psql`) from the running version, with
 the superuser password in the environment (`MYSQL_PWD`, `PGPASSWORD`) and the SQL on stdin.
+- `db.list {service}` (`jve db <service> list`): the user's databases with their size.
+- `db.export {service, database, file, replace?}` (`jve db <service> export NAME [FILE]`) and
+  `db.import {service, database, file}` (`jve db <service> import NAME FILE`): see
+  [Import and export](#import-and-export).
+
 Database and user names must match `[a-z_][a-z0-9_]{0,62}` and server-owned names (`mysql`,
 `root`, `postgres`, `pg_*`, ...) are refused. Chosen passwords are 1-128 printable ASCII
 characters without spaces. MariaDB gets them as escaped literals (scripts first drop
@@ -621,6 +626,28 @@ timeout. PostgreSQL refuses to run as root on Unix and, on Windows, from an elev
 (administrator) process. The daemon runs as the signed-in user, whose normal UAC token is
 not elevated, so this only matters if the daemon is started from an elevated terminal;
 initdb's or postgres's own message then shows in the error or in `jve logs postgresql`.
+
+### Import and export
+
+`dbdump.rs` runs the server's own programs (`mariadb-dump` and `mariadb`, `pg_dump` and
+`psql` or `pg_restore`) and moves the bytes itself, so nothing goes through a shell and a dump
+is never held in memory.
+
+- **Files** are full paths ending in `.sql` or `.sql.gz`. What a file is, is read from its
+  first bytes: gzip, plain SQL, or a `pg_dump -Fc` archive. Empty files, zip and UTF-16 (what
+  PowerShell's `>` writes) are refused before the server sees them.
+- **Export** writes to a temporary file in the target folder and renames it when it is
+  whole. A file that exists needs `replace`.
+- **Import** makes the database when it does not exist, and drops it again when the dump
+  fails. PostgreSQL runs a dump in one transaction, so a failed one changes nothing. MariaDB
+  has no such thing for tables: what ran before the error stays, and the message says so.
+  In PostgreSQL the new tables belong to the database's owner, not to the superuser.
+- **Trust:** the clients' own commands (`\!`, `\copy`, `source`) do not work in a dump
+  (`--binary-mode`, `\restrict`). This is not a sandbox: the superuser signs in, so SQL written
+  for harm can do what a superuser can, as in phpMyAdmin. The app says so before an import,
+  and MCP offers export and import only at `full`.
+- Neither holds the change lock, because a large dump takes minutes. Stopping the server
+  meanwhile makes the call fail with the client's message.
 
 ## Sites and PHP pools
 
@@ -1030,7 +1057,7 @@ TypeScript). The app is one more daemon client: it holds no state of its own.
   first-party marketplace: on/off per module, install a registry version, remove an
   installed one), plugins (browse, install, settings, sources), databases (shown only while
   MariaDB or PostgreSQL is on: connection details, change a password, create a database with
-  its own user), settings (HTTPS trust, hosts helper, front proxy, exit, theme, daemon info).
+  its own user, export and import), settings (HTTPS trust, hosts helper, front proxy, exit, theme, daemon info).
   All of it uses existing RPC methods.
 - **Page code:** what the pages say and do is decided in plain functions under
   `app/src/lib` (`services.ts` looks and wording, `usage.ts` chart, `problems.ts`,
@@ -1072,9 +1099,9 @@ daemon starts on its own when a tool needs it. Built on the official Rust SDK (`
 
   | Level | Tools |
   | --- | --- |
-  | `read` | `status`, `list_services`, `service_logs`, `metrics`, `list_sites`, `list_modules`, `list_versions`, `database_info`, `https_status`, `hosts_status` |
+  | `read` | `status`, `list_services`, `service_logs`, `metrics`, `list_sites`, `list_modules`, `list_versions`, `database_info`, `list_databases`, `https_status`, `hosts_status` |
   | `change` (default) | `start_service`, `stop_service`, `restart_service`, `add_site`, `remove_site`, `enable_module`, `disable_module`, `install_version`, `create_database` |
-  | `full` | `set_database_password`, `remove_version`, `trust_https`, `untrust_https`, `install_hosts_helper`, `uninstall_hosts_helper` |
+  | `full` | `set_database_password`, `export_database`, `import_database`, `remove_version`, `trust_https`, `untrust_https`, `install_hosts_helper`, `uninstall_hosts_helper` |
 
   `full` holds what deletes data, changes the superuser password, changes what Windows
   trusts or needs admin rights. Tools carry MCP hints (`readOnlyHint`, `destructiveHint`,

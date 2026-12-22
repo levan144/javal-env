@@ -253,6 +253,28 @@ export interface DbCredentials {
   note?: string;
 }
 
+export interface DbInfo {
+  name: string;
+  size_bytes: number;
+}
+
+export interface DbListResult {
+  databases: DbInfo[];
+}
+
+export interface DbExported {
+  file: string;
+  bytes: number;
+}
+
+export interface DbImported {
+  database: string;
+  /** The database did not exist before. */
+  created: boolean;
+  /** Tables in the database now. */
+  tables: number;
+}
+
 export interface TlsStatus {
   ca_cert: string;
   exists: boolean;

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { duration, memory, percent, serviceLabel, sparkline } from "./format";
+import { dumpName, duration, memory, percent, serviceLabel, sparkline } from "./format";
 import { applyEvent, emptyModel, pushSamples, recentMemory, summary, upsertService } from "./model";
 import type { MetricSample, ServiceInfo } from "./types";
 
@@ -89,4 +89,8 @@ describe("format", () => {
     expect(sparkline([10, 20], 100, 20)).toBe("0,18.2 100,0");
     expect(sparkline([0], 100, 20)).toBe("100,20");
   });
+});
+
+it("a dump is named after its database and the day", () => {
+  expect(dumpName("shop", new Date(2026, 0, 5))).toBe("shop-2026-01-05.sql");
 });

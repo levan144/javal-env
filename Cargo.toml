@@ -49,6 +49,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-pki-types = { version = "1.12", features = ["std"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 ureq = { version = "3", default-features = false, features = ["native-tls-no-default", "gzip"] }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # The LTS line: security fixes until August 2028. No threads, GC or profiling.
 wasmtime = { version = "48.0.12", default-features = false, features = ["anyhow", "async", "cache", "component-model", "cranelift", "runtime", "std"] }

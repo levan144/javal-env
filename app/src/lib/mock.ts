@@ -8,6 +8,7 @@ import type {
   AvailablePlugin,
   DaemonEvent,
   DbCredentials,
+  DbInfo,
   HostsStatus,
   MetricSample,
   ModuleInfo,
@@ -300,6 +301,13 @@ export function mockTransport(): Transport {
     return structuredClone(info);
   };
   const superuser = (service: string) => (service === "postgresql" ? "postgres" : "root");
+  const databases: Record<string, DbInfo[]> = {
+    mariadb: [
+      { name: "blog", size_bytes: 14_200_000 },
+      { name: "shop", size_bytes: 248_000_000 },
+      { name: "shop_test", size_bytes: 610_000 },
+    ],
+  };
   const passwords: Record<string, string> = { root: "q8XkT2mVb7Lp4RwN9sHc3JdF", postgres: "Zt6Yp2Hn8Rk4Wm3Qx7Vb5Lc9" };
   const creds = (service: string, user?: string): DbCredentials => {
     const u = user ?? superuser(service);
@@ -573,7 +581,17 @@ export function mockTransport(): Transport {
         throw new DaemonError({ code: -32602, message: `\`${p.database}\` is not a valid database name` });
       }
       if (p.user) passwords[p.user] = p.password ?? "Gen3ratedPassw0rd";
+      databases[p.service] = [...(databases[p.service] ?? []), { name: p.database, size_bytes: 0 }];
       return { ...creds(p.service, p.user), database: p.database };
+    },
+    "db.list": (p) => ({ databases: structuredClone(databases[p.service] ?? []) }),
+    "db.export": async (p) => {
+      await new Promise((r) => setTimeout(r, 1200));
+      return { file: p.file, bytes: 5_400_000 };
+    },
+    "db.import": async (p) => {
+      await new Promise((r) => setTimeout(r, 1200));
+      return { database: p.database, created: false, tables: 12 };
     },
     "settings.get": () => structuredClone(settings),
     "settings.set": (p) => {
@@ -686,6 +704,12 @@ export function mockTransport(): Transport {
     },
     async pickFolder() {
       return "C:\\www\\new-project";
+    },
+    async pickDump() {
+      return "C:\\dumps\\shop.sql";
+    },
+    async saveDump(name: string) {
+      return `C:\\dumps\\${name}`;
     },
     async openUrl(url: string) {
       window.open(url, "_blank", "noreferrer");

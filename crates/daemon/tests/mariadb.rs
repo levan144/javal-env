@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use javal_env_core::paths::Paths;
-use javal_env_core::rpc::{DbCredentials, Request, Response, ServiceInfo, code, method};
+use javal_env_core::rpc::{
+    DbCredentials, DbImported, DbListResult, Request, Response, ServiceInfo, code, method,
+};
 use javal_env_daemon::{State, dispatch};
 use serde_json::json;
 
@@ -19,6 +21,7 @@ fn main() {
         Some("mariadb-install-db") => fake_install(),
         Some("mariadb") => fake_client(),
         Some("mariadb-upgrade") => fake_upgrade(),
+        Some("mariadb-dump") => fake_dump(),
         _ => {}
     }
     let rt = tokio::runtime::Runtime::new().expect("runtime");
@@ -106,8 +109,26 @@ fn fake_client() -> ! {
         }
     } else if sql.contains("SELECT COUNT(*) FROM mysql.global_priv") {
         println!("{}", u8::from(exists));
+    } else if sql.contains("nonsense") {
+        eprintln!("ERROR 1064 (42000) at line 1: near 'nonsense'");
+        std::process::exit(1);
+    } else if sql.contains("GROUP BY s.SCHEMA_NAME") {
+        println!("taken\t2048\nmysql\t1\nblog\t0");
+    } else if sql.contains("TABLE_SCHEMA = ") {
+        println!("3");
     } else if sql.contains("SCHEMATA") {
         println!("{}", u8::from(sql.contains("'taken'")));
+    }
+    std::process::exit(0);
+}
+
+/// `mariadb-dump`: SQL that names the database, unless a marker says no.
+fn fake_dump() -> ! {
+    let exe = std::env::current_exe().expect("exe");
+    println!("-- dump of {}", std::env::args().next_back().expect("name"));
+    if exe.with_file_name("fail-dump").exists() {
+        eprintln!("mariadb-dump: Error: lost connection");
+        std::process::exit(2);
     }
     std::process::exit(0);
 }
@@ -226,6 +247,58 @@ async fn admin_on_a_running_server(state: &State, bin: &Path, svc: &Path) {
         .error
         .expect("no such user");
     assert_eq!(e.code, code::NOT_FOUND);
+}
+
+async fn files_of_a_running_server(state: &State, bin: &Path, tmp: &Path) {
+    let r = admin(state, method::DB_LIST, json!({})).await;
+    let list: DbListResult = serde_json::from_value(r.result.expect("list")).expect("list");
+    let names: Vec<_> = list
+        .databases
+        .iter()
+        .map(|d| (d.name.as_str(), d.size_bytes))
+        .collect();
+    assert_eq!(names, [("blog", 0), ("taken", 2048)]);
+
+    // An export that fails leaves no file, also not half of one.
+    let folder = tmp.join("dumps");
+    std::fs::create_dir(&folder).expect("folder");
+    let file = folder.join("a.sql");
+    let export = json!({"database": "taken", "file": file});
+    exe(bin, "mariadb-dump");
+    std::fs::write(bin.join("fail-dump"), "").expect("marker");
+    let e = admin(state, method::DB_EXPORT, export.clone()).await.error;
+    let e = e.expect("fails").message;
+    assert!(e.contains("lost connection"), "{e}");
+    assert_eq!(std::fs::read_dir(&folder).expect("folder").count(), 0);
+    std::fs::remove_file(bin.join("fail-dump")).expect("unmark");
+    let r = admin(state, method::DB_EXPORT, export.clone()).await;
+    assert!(r.error.is_none(), "{r:?}");
+    let text = std::fs::read_to_string(&file).expect("dump");
+    assert_eq!(text.trim_end(), "-- dump of taken");
+    let e = admin(state, method::DB_EXPORT, export.clone()).await.error;
+    assert!(e.expect("exists").message.contains("already exists"));
+    let mut again = export;
+    again["replace"] = json!(true);
+    let r = admin(state, method::DB_EXPORT, again).await;
+    assert!(r.error.is_none(), "{r:?}");
+
+    // Into a database that exists, and into a new one.
+    for (database, created) in [("taken", false), ("fresh", true)] {
+        let p = json!({"database": database, "file": file});
+        let r = admin(state, method::DB_IMPORT, p).await;
+        let done: DbImported = serde_json::from_value(r.result.expect("import")).expect("done");
+        assert_eq!((done.created, done.tables), (created, 3));
+        let log = std::fs::read_to_string(bin.join("client.log")).expect("log");
+        assert!(log.contains("-- dump of taken"), "{log}");
+        assert_eq!(log.contains("CREATE DATABASE `fresh`"), created);
+    }
+    // A new database goes again when its dump does not run.
+    std::fs::write(&file, "nonsense").expect("bad dump");
+    let p = json!({"database": "half", "file": file});
+    let e = admin(state, method::DB_IMPORT, p).await.error;
+    let e = e.expect("refused").message;
+    assert!(e.contains("nothing was imported: ERROR 1064"), "{e}");
+    assert!(last_script(bin).contains("DROP DATABASE `half`"));
 }
 
 /// A newer release waits until it is chosen, a running server moves to it,
@@ -387,6 +460,7 @@ async fn first_start_creates_data_and_waits_for_port() {
     assert_eq!(creds.user, "root");
     std::net::TcpStream::connect("127.0.0.1:3307").expect("listening right after start");
     admin_on_a_running_server(&state, &bin, &svc).await;
+    files_of_a_running_server(&state, &bin, tmp.path()).await;
     let r = call(&state, method::SERVICES_STOP).await;
     assert!(r.error.is_none(), "{r:?}");
 
