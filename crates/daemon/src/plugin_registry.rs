@@ -329,7 +329,12 @@ fn download(paths: &Paths, source: &Source, id: &str, entry: &PluginVersion) -> 
     installer::download_verified(&url, &entry.artifact, &archive)?;
     let dir = staging.path().join("unpacked");
     match entry.artifact.format {
-        ArchiveFormat::Zip => installer::extract_zip(&archive, &dir, &[id, &entry.version])?,
+        ArchiveFormat::Zip => installer::extract_zip(
+            &archive,
+            &dir,
+            entry.artifact.root.as_deref(),
+            &[id, &entry.version],
+        )?,
     }
     let meta = InstallMeta {
         source: source.meta_source(),

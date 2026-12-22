@@ -79,6 +79,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install stable --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # Server archives of the Windows check; see scripts/windows-servers.ps1.
+          key: ${{ hashFiles('scripts/windows-servers.json') }}
+          cache-directories: ~/javal-env-archives
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10
@@ -108,6 +112,11 @@ jobs:
         timeout-minutes: 10
         shell: pwsh
         run: ./scripts/windows-e2e.ps1 -Bin target/release
+      - name: Real Nginx, Apache, PHP and MariaDB (Windows)
+        if: runner.os == 'Windows'
+        timeout-minutes: 10
+        shell: pwsh
+        run: ./scripts/windows-servers.ps1 -Bin target/release
 
   frontend:
     name: Desktop app frontend

@@ -321,7 +321,12 @@ pub fn install(paths: &Paths, tool: &str, request: Option<&str>) -> Result<Insta
     download_verified(&url, artifact, &archive)?;
     let unpacked = staging.path().join("unpacked");
     match artifact.format {
-        ArchiveFormat::Zip => extract_zip(&archive, &unpacked, &[tool, &version])?,
+        ArchiveFormat::Zip => extract_zip(
+            &archive,
+            &unpacked,
+            artifact.root.as_deref(),
+            &[tool, &version],
+        )?,
     }
     let record = InstallRecord {
         tool: tool.to_owned(),
@@ -575,11 +580,17 @@ pub fn download_verified(url: &str, artifact: &Artifact, dest: &Path) -> Result<
     Ok(())
 }
 
-/// Unpack `archive` into `dest`. If every entry sits under one top folder
-/// whose name contains one of `wrapper_hints` (the tool or version), that
-/// folder is stripped so `php-8.3.14-win/php.exe` lands at `dest/php.exe`,
+/// Unpack `archive` into `dest`. With `root`, only what that top folder holds
+/// lands there. Otherwise, if every entry sits under one top folder whose
+/// name contains one of `wrapper_hints` (the tool or version), that folder
+/// is stripped so `php-8.3.14-win/php.exe` lands at `dest/php.exe`,
 /// while an archive of only `bin/...` keeps its layout.
-pub fn extract_zip(archive: &Path, dest: &Path, wrapper_hints: &[&str]) -> Result<()> {
+pub fn extract_zip(
+    archive: &Path,
+    dest: &Path,
+    root: Option<&str>,
+    wrapper_hints: &[&str],
+) -> Result<()> {
     let file = File::open(archive).map_err(io_err(format!("opening {}", archive.display())))?;
     let mut zip = zip::ZipArchive::new(file)
         .map_err(|e| InstallError::Failed(format!("reading {}: {e}", archive.display())))?;
@@ -618,18 +629,33 @@ pub fn extract_zip(archive: &Path, dest: &Path, wrapper_hints: &[&str]) -> Resul
         }
         names.push((path, entry.is_dir()));
     }
-    let strip = common_root(&names).filter(|root| {
-        let name = root.to_string_lossy().to_ascii_lowercase();
-        wrapper_hints
-            .iter()
-            .any(|h| !h.is_empty() && name.contains(&h.to_ascii_lowercase()))
-    });
+    let strip = match root {
+        Some(root) => {
+            if !names.iter().any(|(path, _)| path.starts_with(root)) {
+                return Err(InstallError::Failed(format!(
+                    "{} has no folder `{root}`",
+                    archive.display()
+                )));
+            }
+            Some(PathBuf::from(root))
+        }
+        None => common_root(&names).filter(|root| {
+            let name = root.to_string_lossy().to_ascii_lowercase();
+            wrapper_hints
+                .iter()
+                .any(|h| !h.is_empty() && name.contains(&h.to_ascii_lowercase()))
+        }),
+    };
 
     fs::create_dir_all(dest).map_err(io_err(format!("creating {}", dest.display())))?;
     let mut unpacked: u64 = 0;
     for (i, (path, is_dir)) in names.iter().enumerate() {
         let rel = match &strip {
-            Some(root) => path.strip_prefix(root).unwrap_or(path),
+            Some(root) => match path.strip_prefix(root) {
+                Ok(rel) => rel,
+                // Beside the folder that was asked for.
+                Err(_) => continue,
+            },
             None => path.as_path(),
         };
         if rel.as_os_str().is_empty() {
@@ -729,16 +755,37 @@ mod tests {
             ("php-8.3/ext/a.dll", b"ext"),
         ]);
         let out = tempfile::tempdir().expect("tmp");
-        extract_zip(z.path(), out.path(), &["php", "8.3.14"]).expect("extract");
+        extract_zip(z.path(), out.path(), None, &["php", "8.3.14"]).expect("extract");
         assert_eq!(fs::read(out.path().join("php.exe")).expect("read"), b"bin");
         assert!(out.path().join("ext/a.dll").is_file());
+    }
+
+    #[test]
+    fn takes_only_the_given_root() {
+        // Apache Lounge puts notes beside the folder with the server.
+        let z = zip_with(&[
+            ("ReadMe.txt", b"notes"),
+            ("Apache24/bin/httpd.exe", b"bin"),
+            ("Apache24/README.txt", b"readme"),
+        ]);
+        let out = tempfile::tempdir().expect("tmp");
+        extract_zip(z.path(), out.path(), Some("Apache24"), &["apache"]).expect("extract");
+        assert!(out.path().join("bin/httpd.exe").is_file());
+        assert_eq!(
+            fs::read(out.path().join("README.txt")).expect("read"),
+            b"readme"
+        );
+        assert!(!out.path().join("ReadMe.txt").exists() || cfg!(windows));
+        let err = extract_zip(z.path(), &out.path().join("v"), Some("Apache25"), &[])
+            .expect_err("must fail");
+        assert!(err.to_string().contains("no folder `Apache25`"), "{err}");
     }
 
     #[test]
     fn keeps_layout_without_single_root() {
         let z = zip_with(&[("php.exe", b"bin"), ("ext/a.dll", b"ext")]);
         let out = tempfile::tempdir().expect("tmp");
-        extract_zip(z.path(), out.path(), &["php"]).expect("extract");
+        extract_zip(z.path(), out.path(), None, &["php"]).expect("extract");
         assert!(out.path().join("php.exe").is_file());
         assert!(out.path().join("ext/a.dll").is_file());
     }
@@ -747,7 +794,7 @@ mod tests {
     fn keeps_non_wrapper_top_folder() {
         let z = zip_with(&[("bin/mysqld.exe", b"d"), ("bin/mysql.exe", b"c")]);
         let out = tempfile::tempdir().expect("tmp");
-        extract_zip(z.path(), out.path(), &["mysql", "8.4.3"]).expect("extract");
+        extract_zip(z.path(), out.path(), None, &["mysql", "8.4.3"]).expect("extract");
         assert!(out.path().join("bin/mysqld.exe").is_file());
     }
 
@@ -755,7 +802,7 @@ mod tests {
     fn refuses_path_traversal() {
         let z = zip_with(&[("../evil.txt", b"x")]);
         let out = tempfile::tempdir().expect("tmp");
-        let err = extract_zip(z.path(), &out.path().join("v"), &[]).expect_err("must fail");
+        let err = extract_zip(z.path(), &out.path().join("v"), None, &[]).expect_err("must fail");
         assert!(err.to_string().contains("escapes"), "{err}");
         assert!(!out.path().join("evil.txt").exists());
     }
