@@ -155,6 +155,7 @@ version is installed, and uses the newest installed PHP. It signs in to MariaDB 
 jve site add shop C:\www\shop --php 8.3   # serves http://shop.test/
 jve site add docs                         # current folder, static files only
 jve sites                                 # name, URL, PHP version, folder
+jve site set shop --php 8.4               # change one thing, keep the rest
 jve site rm docs
 ```
 

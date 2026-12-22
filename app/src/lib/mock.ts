@@ -400,6 +400,27 @@ export function mockTransport(): Transport {
       sites.push(site);
       return site;
     },
+    "sites.update": (p) => {
+      const site = sites.find((s) => s.name === p.name);
+      if (!site) throw new DaemonError({ code: -32002, message: `no site named \`${p.name}\`` });
+      if (p.domain !== undefined) {
+        const domain = p.domain || `${site.name}.test`;
+        if (!/\.(test|localhost)$/.test(domain)) {
+          throw new DaemonError({ code: -32602, message: `invalid site: domain \`${domain}\` must be a lowercase host name ending in .test or .localhost` });
+        }
+        Object.assign(site, { domain, url: `http://${domain}/`, https_url: `https://${domain}/` });
+      }
+      if (p.root !== undefined) site.root = p.root;
+      if (p.server !== undefined) site.server = p.server;
+      if (p.proxy !== undefined) site.proxy = p.proxy;
+      if (p.php) Object.assign(site, { php: p.php, php_version: `${p.php}.14`, pool: `php-${p.php}` });
+      else if (p.php === "") {
+        delete site.php;
+        delete site.php_version;
+        delete site.pool;
+      }
+      return structuredClone(site);
+    },
     "sites.set_routes": (p) => {
       const site = sites.find((s) => s.name === p.name);
       if (!site) throw new DaemonError({ code: -32002, message: `no site named \`${p.name}\`` });

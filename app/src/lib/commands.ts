@@ -3,7 +3,7 @@
 
 import { serviceLabel } from "./format";
 import type { Model } from "./model";
-import { href } from "./route";
+import { href, NEW } from "./route";
 import { isLive, isPool, shownServices, toStart, toStop } from "./services";
 
 export type Run =
@@ -36,8 +36,15 @@ export function commands(m: Model): Command[] {
         words: `${s.name} browser`,
         run: { kind: "open", url: s.url },
       });
+      list.push({
+        id: `site:${s.name}`,
+        label: `Change ${s.domain}`,
+        hint: "Site",
+        words: `${s.name} settings php server folder domain`,
+        run: { kind: "go", href: href("sites", s.name) },
+      });
     }
-    list.push({ id: "new-site", label: "New site", hint: "Site", words: "add create", run: { kind: "go", href: href("sites", "new") } });
+    list.push({ id: "new-site", label: "New site", hint: "Site", words: "add create", run: { kind: "go", href: href("sites", NEW) } });
     for (const s of shownServices(m)) {
       const name = serviceLabel(s.name);
       const act = (action: "start" | "stop" | "restart", label: string) =>

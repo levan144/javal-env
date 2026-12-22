@@ -10,7 +10,7 @@
   import { memory, memoryParts, serviceLabel } from "../lib/format";
   import { latest, recentMemory, summary } from "../lib/model";
   import { problems, type Fix } from "../lib/problems";
-  import { href } from "../lib/route";
+  import { href, NEW } from "../lib/route";
   import { KIND_LABEL, kindColor, kindOf, ownSites, portsInUse, shownServices, siteState, stateText } from "../lib/services";
   import { app, errorText, serviceAction, toast } from "../lib/state.svelte";
   import type { HostsStatus, ModuleInfo, ProxyStatus, TlsStatus } from "../lib/types";
@@ -237,17 +237,17 @@
             {@const state = siteState(app, site)}
             <li class="flex min-h-[58px] items-center gap-3 border-t border-line pr-3 pl-5">
               <StateDot tone={state.tone} />
-              <span class="min-w-0 flex-1 py-2">
+              <a class="min-w-0 flex-1 rounded-lg py-2" href={href("sites", site.name)}>
                 <span class="block truncate font-medium">{site.domain}</span>
                 <span class="block truncate text-[13px] text-muted">{state.text}</span>
-              </span>
+              </a>
               <a class="btn-icon size-9" href={site.url} target="_blank" rel="noreferrer" title="Open in the browser" aria-label="Open {site.domain} in the browser">
                 <ExternalLink class="size-[18px]" strokeWidth={1.75} />
               </a>
             </li>
           {:else}
             <li class="border-t border-line px-5 py-5 text-sm text-muted">
-              Give a project folder its own .test address. <a class="link" href={href("sites", "new")}>Add your first site</a>
+              Give a project folder its own .test address. <a class="link" href={href("sites", NEW)}>Add your first site</a>
             </li>
           {/each}
         </ul>

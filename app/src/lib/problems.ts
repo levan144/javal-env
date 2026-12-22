@@ -50,7 +50,7 @@ export function problems(m: Model, hosts: HostsStatus | null, tls: TlsStatus | n
       id: `site:${s.name}`,
       title: `${s.domain} needs a look`,
       text: s.warnings.join(" "),
-      more: { href: href("sites"), label: "See the site" },
+      more: { href: href("sites", s.name), label: "See the site" },
     });
   }
   // Setup steps only matter once there is a site to open.

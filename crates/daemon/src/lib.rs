@@ -41,8 +41,8 @@ use javal_env_core::rpc::{
     PluginInstallLocalParams, PluginInstallParams, PluginRemoveParams, PluginSourceAddParams,
     PluginSourceRemoveParams, PluginSourcesResult, PluginsResult, ProxyStatus, RemoveParams,
     Request, Response, RpcError, RunActionParams, ServiceParams, ServicesResult, SettingsPatch,
-    SiteAddParams, SiteParams, SiteRemoved, SiteRoutesParams, SitesResult, StatusResult,
-    ToolFilter, TopicsParams, TopicsResult, code, method,
+    SiteAddParams, SiteInfo, SiteParams, SiteRemoved, SiteRoutesParams, SiteUpdateParams,
+    SitesResult, StatusResult, ToolFilter, TopicsParams, TopicsResult, code, method,
 };
 use javal_env_core::site;
 use plugin_code::Preparation;
@@ -559,19 +559,15 @@ async fn handle(req: Request, state: &State) -> Response {
                 .and_then(|sites| to_value(SitesResult { sites }))
         }
         method::SITES_ADD => match params::<SiteAddParams>(req.params) {
-            Ok(p) => {
-                let _guard = state.changes.lock().await;
-                let paths = state.paths.clone();
-                match blocking(move || sites::add(&paths, p)).await {
-                    Ok(mut info) => {
-                        info.warnings.extend(apply_sites(state).await);
-                        let st = hosts::sync(&state.paths, &state.helper()).await;
-                        info.warnings.extend(hosts::site_warning(&st, &info.domain));
-                        to_value(info)
-                    }
-                    Err(e) => Err(e),
-                }
-            }
+            Ok(p) => save_site(state, move |paths| sites::add(paths, p))
+                .await
+                .and_then(to_value),
+            Err(e) => Err(e),
+        },
+        method::SITES_UPDATE => match params::<SiteUpdateParams>(req.params) {
+            Ok(p) => save_site(state, move |paths| sites::update(paths, p))
+                .await
+                .and_then(to_value),
             Err(e) => Err(e),
         },
         method::SITES_REMOVE => match params::<SiteParams>(req.params) {
@@ -892,6 +888,22 @@ async fn handle(req: Request, state: &State) -> Response {
 
 fn rpc_err(e: installer::InstallError) -> RpcError {
     RpcError::new(e.code(), e.to_string())
+}
+
+/// Add or change a site with `save`, then bring the web servers, the front
+/// proxy and the hosts file in line. The site is saved even when that part
+/// has problems; they come back as warnings.
+async fn save_site(
+    state: &State,
+    save: impl FnOnce(&Paths) -> Result<SiteInfo, installer::InstallError> + Send + 'static,
+) -> Result<SiteInfo, RpcError> {
+    let _guard = state.changes.lock().await;
+    let paths = state.paths.clone();
+    let mut info = blocking(move || save(&paths)).await?;
+    info.warnings.extend(apply_sites(state).await);
+    let st = hosts::sync(&state.paths, &state.helper()).await;
+    info.warnings.extend(hosts::site_warning(&st, &info.domain));
+    Ok(info)
 }
 
 /// Web servers that serve sites (and so need the PHP pools).

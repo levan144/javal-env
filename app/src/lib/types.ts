@@ -72,6 +72,18 @@ export interface SiteAddParams {
   server?: string;
 }
 
+/** Params of `sites.update`: what is left out stays as it is. */
+export interface SiteUpdateParams {
+  name: string;
+  root?: string;
+  /** Empty: back to `<name>.test`. */
+  domain?: string;
+  /** Empty: static files only. */
+  php?: string;
+  server?: string;
+  proxy?: number;
+}
+
 export interface MetricSample {
   service: string;
   /** Unix milliseconds. */

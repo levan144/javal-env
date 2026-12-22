@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use javal_env_core::config::Config;
 use javal_env_core::paths::Paths;
 use javal_env_core::resolve::find_executable;
-use javal_env_core::rpc::{SiteAddParams, SiteInfo};
+use javal_env_core::rpc::{SiteAddParams, SiteInfo, SiteUpdateParams};
 use javal_env_core::site::{
     self, Layout, Listen, Site, SiteError, TlsFiles, apache_balancer, apache_vhost, nginx_server,
     nginx_upstream, pool_name, pool_port, slashes,
@@ -300,7 +300,6 @@ pub fn list(paths: &Paths) -> Result<Vec<SiteInfo>> {
 /// Validate and save a site (adding or replacing it). A replaced site keeps
 /// its path rules unless `p.routes` is given.
 pub fn add(paths: &Paths, p: SiteAddParams) -> Result<SiteInfo> {
-    let php = p.php.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
     let name = p.name.trim().to_owned();
     let existing = user_sites(paths)?;
     let routes = match p.routes {
@@ -313,33 +312,95 @@ pub fn add(paths: &Paths, p: SiteAddParams) -> Result<SiteInfo> {
     };
     let site = Site {
         name,
-        domain: p
-            .domain
-            .map(|d| d.trim().to_ascii_lowercase())
-            .filter(|d| !d.is_empty()),
+        domain: p.domain.as_deref().and_then(domain_field),
         root: Some(p.root.trim())
             .filter(|r| !r.is_empty())
             .map(PathBuf::from),
-        php,
-        server: p
-            .server
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty() && s != site::SERVERS[0]),
+        php: p.php.as_deref().and_then(php_field),
+        server: p.server.as_deref().and_then(server_field),
         proxy: p.proxy,
         routes,
     };
+    check_and_save(paths, &existing, None, &site)
+}
+
+/// Change the given fields of one of the user's sites.
+pub fn update(paths: &Paths, p: SiteUpdateParams) -> Result<SiteInfo> {
+    let existing = user_sites(paths)?;
+    let old = user_site(paths, &existing, &p.name)?;
+    if old.is_app() && (p.root.is_some() || p.php.is_some() || p.server.is_some()) {
+        return Err(InstallError::Invalid(format!(
+            "`{}` is an app on port {}; only its port and domain can change",
+            old.name,
+            old.proxy.unwrap_or_default()
+        )));
+    }
+    if !old.is_app() && p.proxy.is_some() {
+        return Err(InstallError::Invalid(format!(
+            "`{}` serves a folder; add it again with a proxy port to make it an app site",
+            old.name
+        )));
+    }
+    let mut site = old.clone();
+    if let Some(root) = &p.root {
+        site.root = Some(PathBuf::from(root.trim()));
+    }
+    if let Some(domain) = &p.domain {
+        site.domain = domain_field(domain);
+    }
+    if let Some(php) = &p.php {
+        site.php = php_field(php);
+    }
+    if let Some(server) = &p.server {
+        site.server = server_field(server);
+    }
+    if p.proxy.is_some() {
+        site.proxy = p.proxy;
+    }
+    check_and_save(paths, &existing, Some(old), &site)
+}
+
+/// `domain` as stored; none for the default.
+fn domain_field(s: &str) -> Option<String> {
+    Some(s.trim().to_ascii_lowercase()).filter(|d| !d.is_empty())
+}
+
+/// `php` as stored; none serves static files only.
+fn php_field(s: &str) -> Option<String> {
+    Some(s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+/// `server` as stored; none for the default one.
+fn server_field(s: &str) -> Option<String> {
+    Some(s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty() && s != site::SERVERS[0])
+}
+
+/// Save `site` if it can be served. What it has in common with `old` is not
+/// held against it: a site whose PHP version was removed can still move to
+/// another web server.
+fn check_and_save(
+    paths: &Paths,
+    existing: &[Site],
+    old: Option<&Site>,
+    site: &Site,
+) -> Result<SiteInfo> {
     site.validate().map_err(site_err)?;
+    let new_root = old.is_none_or(|o| o.root != site.root);
+    let new_server = old.is_none_or(|o| o.server() != site.server());
     if let Some(root) = &site.root {
         // Apache hands php-cgi the file path URL-encoded and the config
         // decodes it, so a literal `%` in the folder cannot survive. Checked
-        // only when adding: a site saved before stays loadable.
-        if site.server() == "apache" && root.to_string_lossy().contains('%') {
+        // only on a change: a site saved before stays loadable.
+        if (new_root || new_server)
+            && site.server() == "apache"
+            && root.to_string_lossy().contains('%')
+        {
             return Err(InstallError::Invalid(format!(
                 "folder {} contains `%`, which Apache sites cannot use; serve it with Nginx",
                 root.display()
             )));
         }
-        if !root.is_dir() {
+        if new_root && !root.is_dir() {
             return Err(InstallError::Invalid(format!(
                 "folder {} does not exist",
                 root.display()
@@ -359,36 +420,40 @@ pub fn add(paths: &Paths, p: SiteAddParams) -> Result<SiteInfo> {
     }
     let installed = installed_php(paths)?;
     let n = workers(paths)?;
-    if let Some(php) = &site.php {
+    if let Some(php) = &site.php
+        && old.is_none_or(|o| o.php != site.php)
+    {
         modules::require_enabled(paths, "php")?;
-        if site_pool(paths, &site, &installed, n).is_none() {
+        if site_pool(paths, site, &installed, n).is_none() {
             return Err(InstallError::NotFound(format!(
                 "PHP {php} is not installed; try `jve install php {php}`"
             )));
         }
     }
-    save(&site::sites_dir(paths), &site)?;
+    save(&site::sites_dir(paths), site)?;
     let layout = crate::services::site_layout(paths)?;
-    Ok(info(&site, &installed, paths, n, layout))
+    Ok(info(site, &installed, paths, n, layout))
+}
+
+/// The user's site `name` among `sites`.
+fn user_site<'a>(paths: &Paths, sites: &'a [Site], name: &str) -> Result<&'a Site> {
+    sites.iter().find(|s| s.name == name).ok_or_else(|| {
+        let builtin = load_sites(paths)
+            .map(|all| all.iter().any(|s| s.name == name))
+            .unwrap_or(false);
+        if builtin {
+            InstallError::Invalid(format!(
+                "`{name}` is built in and cannot be changed; add a site of your own instead"
+            ))
+        } else {
+            InstallError::NotFound(format!("no site named `{name}`"))
+        }
+    })
 }
 
 /// Replace the path rules of one of the user's sites.
 pub fn set_routes(paths: &Paths, name: &str, routes: Vec<site::PathRoute>) -> Result<SiteInfo> {
-    let mut site = user_sites(paths)?
-        .into_iter()
-        .find(|s| s.name == name)
-        .ok_or_else(|| {
-            let builtin = load_sites(paths)
-                .map(|all| all.iter().any(|s| s.name == name))
-                .unwrap_or(false);
-            if builtin {
-                InstallError::Invalid(format!(
-                    "`{name}` is built in; add a site of your own to give it path rules"
-                ))
-            } else {
-                InstallError::NotFound(format!("no site named `{name}`"))
-            }
-        })?;
+    let mut site = user_site(paths, &user_sites(paths)?, name)?.clone();
     site.routes = routes;
     site.validate().map_err(site_err)?;
     save(&site::sites_dir(paths), &site)?;
@@ -720,6 +785,129 @@ mod tests {
         let mut p = params("shop", &www, None);
         p.routes = Some(Vec::new());
         assert!(add(&paths, p).expect("clear").routes.is_empty());
+    }
+
+    #[test]
+    fn update_changes_only_what_is_given() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let paths = Paths::under(dir.path());
+        install_php(&paths, "8.3.14", &[]);
+        install_php(&paths, "8.4.2", &[]);
+        let (www, other) = (dir.path().join("www"), dir.path().join("50% off"));
+        fs::create_dir_all(&www).expect("www");
+        fs::create_dir_all(&other).expect("other");
+        let mut p = params("shop", &www, Some("8.3"));
+        p.domain = Some("store.test".into());
+        p.routes = Some(vec![site::PathRoute {
+            path: "/socket".into(),
+            port: 6001,
+        }]);
+        add(&paths, p).expect("site");
+        let change = |f: &dyn Fn(&mut SiteUpdateParams)| {
+            let mut p = SiteUpdateParams {
+                name: "shop".into(),
+                ..SiteUpdateParams::default()
+            };
+            f(&mut p);
+            update(&paths, p)
+        };
+
+        let s = change(&|p| p.php = Some("8.4".into())).expect("php");
+        assert_eq!(s.php_version.as_deref(), Some("8.4.2"));
+        assert_eq!((s.domain.as_str(), s.routes.len()), ("store.test", 1));
+        assert_eq!(s.root, www.display().to_string());
+
+        let s = change(&|p| p.server = Some("Apache".into())).expect("server");
+        assert_eq!(
+            (s.server.as_str(), s.php.as_deref()),
+            ("apache", Some("8.4"))
+        );
+        // Apache cannot serve this folder, Nginx can.
+        assert!(change(&|p| p.root = Some(other.display().to_string())).is_err());
+        let s = change(&|p| {
+            p.root = Some(other.display().to_string());
+            p.server = Some("nginx".into());
+        })
+        .expect("both");
+        assert_eq!(s.root, other.display().to_string());
+        assert!(change(&|p| p.server = Some("apache".into())).is_err());
+
+        let s = change(&|p| {
+            p.domain = Some(String::new());
+            p.php = Some(String::new());
+        })
+        .expect("reset");
+        assert_eq!((s.domain.as_str(), s.php), ("shop.test", None));
+
+        assert!(change(&|p| p.root = Some(www.join("gone").display().to_string())).is_err());
+        assert!(change(&|p| p.root = Some(String::new())).is_err());
+        assert!(change(&|p| p.php = Some("5.6".into())).is_err());
+        assert!(change(&|p| p.server = Some("iis".into())).is_err());
+        assert!(change(&|p| p.proxy = Some(3000)).is_err());
+        assert_eq!(list(&paths).expect("list").len(), 1);
+    }
+
+    #[test]
+    fn update_forgives_what_was_wrong_before() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let paths = Paths::under(dir.path());
+        install_php(&paths, "8.3.14", &[]);
+        let www = dir.path().join("www");
+        fs::create_dir_all(&www).expect("www");
+        add(&paths, params("shop", &www, Some("8.3"))).expect("site");
+        add(&paths, params("blog", &www, None)).expect("site");
+        fs::remove_dir_all(paths.versions_dir().join("php")).expect("uninstall");
+        fs::remove_dir_all(&www).expect("folder gone");
+        let p = SiteUpdateParams {
+            name: "shop".into(),
+            server: Some("apache".into()),
+            ..SiteUpdateParams::default()
+        };
+        let s = update(&paths, p.clone()).expect("moves to Apache");
+        assert_eq!(s.server, "apache");
+        assert!(s.warnings.len() >= 2, "{:?}", s.warnings);
+        let taken = SiteUpdateParams {
+            domain: Some("blog.test".into()),
+            ..p
+        };
+        let e = update(&paths, taken).expect_err("domain taken").to_string();
+        assert!(e.contains("blog"), "{e}");
+    }
+
+    #[test]
+    fn update_keeps_app_sites_apps() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let paths = Paths::under(dir.path());
+        let app = SiteAddParams {
+            name: "api".into(),
+            proxy: Some(3000),
+            ..SiteAddParams::default()
+        };
+        add(&paths, app).expect("app");
+        let p = SiteUpdateParams {
+            name: "api".into(),
+            proxy: Some(4000),
+            ..SiteUpdateParams::default()
+        };
+        assert_eq!(update(&paths, p.clone()).expect("port").proxy, Some(4000));
+        let php = SiteUpdateParams {
+            php: Some("8.3".into()),
+            ..p.clone()
+        };
+        assert!(update(&paths, php).is_err());
+        let reserved = SiteUpdateParams {
+            proxy: Some(80),
+            ..p.clone()
+        };
+        assert!(update(&paths, reserved).is_err());
+        let gone = SiteUpdateParams {
+            name: "nope".into(),
+            ..p
+        };
+        assert!(matches!(
+            update(&paths, gone),
+            Err(InstallError::NotFound(_))
+        ));
     }
 
     #[test]

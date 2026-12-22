@@ -44,7 +44,7 @@ are split out once their boundaries are stable.
   `versions.installed`, `versions.available`, `versions.install`, `versions.remove`,
   `modules.list`, `modules.enable`, `modules.disable`, `services.list`, `services.start`,
   `services.stop`, `services.restart`, `services.logs`, `db.credentials`, `db.set_password`, `db.create`, `sites.list`,
-  `sites.add`, `sites.remove`, `sites.set_routes`, `proxy.status`, `tls.status`, `tls.trust`, `tls.untrust`, `hosts.status`, `hosts.sync`,
+  `sites.add`, `sites.update`, `sites.remove`, `sites.set_routes`, `proxy.status`, `tls.status`, `tls.trust`, `tls.untrust`, `hosts.status`, `hosts.sync`,
   `helper.install`, `helper.uninstall`, `events.subscribe`, `events.unsubscribe`,
   `metrics.history`, `plugins.list`, `plugins.inspect_local`, `plugins.install_local`, `plugins.remove`,
   `plugins.available`, `plugins.install`, `plugins.update`, `plugins.sources.list`,
@@ -631,8 +631,11 @@ exactly one web server. Behind the front proxy every site's URL is plain
 (`http://shop.test:8080/`). `sites.list` reports `server`. A site whose server module is
 off or not installed gets a warning saying so. The files are the source of truth. Names, domains and roots are validated
 strictly because they end up inside web server config (no quotes, `$`, braces or `;`).
+`sites.update` changes only the fields it is given and checks only those, so a site whose PHP
+version or folder is gone can still be changed otherwise; clients: `jve site set`, MCP
+`update_site`, the app's Sites page.
 
-On every web server start, and after `sites.add` / `sites.remove` while it runs, the daemon
+On every web server start, and after a site is added, changed or removed while it runs, the daemon
 writes `services/<server>/sites/site-<name>.conf` for that server's sites plus
 `_php-upstreams.conf` (an Nginx `upstream`, or an Apache `balancer://` that
 `mod_proxy_fcgi` uses), lines up the PHP pools, then reloads each running server. Other `.conf` files in
@@ -956,7 +959,8 @@ TypeScript). The app is one more daemon client: it holds no state of its own.
 - **Pages:** overview (what runs, memory and CPU per service for up to an hour from
   `metrics.history` plus live samples, a switch per service, sites, ports in use, and what
   needs attention with a button that fixes it), services (on demand, restart, live log),
-  sites (add with folder picker, PHP version and server; path rules; remove), modules (the
+  sites (a list and the open site: PHP version, web server, folder, address and path rules
+  change in place; add with folder picker; remove), modules (the
   first-party marketplace: on/off per module, install a registry version, remove an
   installed one), plugins (browse, install, settings, sources), databases (shown only while
   MariaDB or PostgreSQL is on: connection details, change a password, create a database with
