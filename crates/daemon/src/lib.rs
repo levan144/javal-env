@@ -22,6 +22,7 @@ pub mod plugin_registry;
 pub mod plugins;
 pub mod process;
 pub mod proxy;
+pub mod service_version;
 pub mod services;
 pub mod settings;
 pub mod sites;
@@ -40,10 +41,10 @@ use javal_env_core::rpc::{
     ModuleSettingsPatch, ModulesResult, Notification, OnDemandParams, PingResult, PluginIdParams,
     PluginInstallLocalParams, PluginInstallParams, PluginRemoveParams, PluginSourceAddParams,
     PluginSourceRemoveParams, PluginSourcesResult, PluginsResult, ProxyStatus, RemoveParams,
-    Request, Response, RpcError, RunActionParams, ServiceParams, ServicesResult, SettingsPatch,
-    SiteAddParams, SiteConfig, SiteDetectParams, SiteInfo, SiteParams, SiteRemoved,
-    SiteRoutesParams, SiteRulesParams, SiteUpdateParams, SitesResult, StatusResult, ToolFilter,
-    TopicsParams, TopicsResult, code, method,
+    Request, Response, RpcError, RunActionParams, ServiceParams, ServiceVersionParams,
+    ServicesResult, SettingsPatch, SiteAddParams, SiteConfig, SiteDetectParams, SiteInfo,
+    SiteParams, SiteRemoved, SiteRoutesParams, SiteRulesParams, SiteUpdateParams, SitesResult,
+    StatusResult, ToolFilter, TopicsParams, TopicsResult, code, method,
 };
 use javal_env_core::site;
 use plugin_code::Preparation;
@@ -356,6 +357,7 @@ fn may_change_ports(method: &str) -> bool {
             | method::PLUGINS_INSTALL_LOCAL
             | method::PLUGINS_UPDATE
             | method::PLUGINS_REMOVE
+            | method::SERVICES_SET_VERSION
             | method::VERSIONS_INSTALL
             | method::VERSIONS_REMOVE
     )
@@ -592,6 +594,10 @@ async fn handle(req: Request, state: &State) -> Response {
                     Err(e) => Err(e),
                 }
             }
+            Err(e) => Err(e),
+        },
+        method::SERVICES_SET_VERSION => match params::<ServiceVersionParams>(req.params) {
+            Ok(p) => set_service_version(state, p).await.and_then(to_value),
             Err(e) => Err(e),
         },
         method::SERVICES_SET_ON_DEMAND => match params::<OnDemandParams>(req.params) {
@@ -1152,6 +1158,7 @@ async fn run_service_action(
                 .is_ok_and(|pages| pages.iter().any(|p| p.service == owned))
         };
         if action != method::SERVICES_START {
+            note_running(state, name).await;
             state.supervisor.stop(name).await;
             // A restart lines the pools and the proxy up when it starts again.
             if action == method::SERVICES_STOP {
@@ -1274,7 +1281,13 @@ async fn run_service_action(
             // Report back once it accepts connections (databases take a
             // moment), so a script can use it right after `jve start`.
             wait_listening(state, &targets, Duration::from_secs(15)).await;
+            let version = version_dir.as_deref().and_then(dir_name);
             problems.extend(wait_healthy(state, name, version_dir).await);
+            if let Some(version) = version
+                && matches!(state.supervisor.status(name).await, Status::Running { .. })
+            {
+                problems.extend(finish_move(state, name, version).await);
+            }
             let mut info = services::get(&state.paths, &state.supervisor, name)
                 .await
                 .map_err(rpc_err)?;
@@ -1752,6 +1765,110 @@ async fn sync_proxy(state: &State) -> Vec<String> {
         ondemand::watch_idle(state);
     }
     problems
+}
+
+fn dir_name(dir: &std::path::Path) -> Option<String> {
+    dir.file_name().map(|n| n.to_string_lossy().into_owned())
+}
+
+/// `version` of a server came up on its data: update the system tables of an
+/// older release, and note the version. Returns what went wrong.
+async fn finish_move(state: &State, name: &str, version: String) -> Option<String> {
+    let (paths, owned, now) = (state.paths.clone(), name.to_owned(), version.clone());
+    let updated = match blocking(move || service_version::old_tables(&paths, &owned, &now)).await {
+        Ok(None) => Ok(()),
+        Ok(Some(from)) => {
+            info!(service = %name, %from, to = %version, "updating the system tables");
+            dbadmin::upgrade_system_tables(&state.paths, &state.supervisor, name)
+                .await
+                .map_err(|e| format!("its system tables are still those of {from}: {e}; the next start tries again"))
+        }
+        Err(e) => Err(e.message),
+    };
+    let noted = note_version(state, name, version, updated.is_ok()).await;
+    let problem = updated.and(noted).err();
+    if let Some(p) = &problem {
+        warn!(service = %name, problem = %p, "database version");
+    }
+    problem
+}
+
+/// Note the version a running service has on its data, whichever way it came
+/// up: by itself after a crash, or before this daemon started.
+async fn note_running(state: &State, name: &str) {
+    if matches!(state.supervisor.status(name).await, Status::Running { .. })
+        && let Some(spec) = state.supervisor.active_spec(name).await
+        && let Some(version) = spec.version_dir.as_deref().and_then(dir_name)
+        && let Err(problem) = note_version(state, name, version, false).await
+    {
+        warn!(service = %name, %problem, "database version");
+    }
+}
+
+async fn note_version(
+    state: &State,
+    name: &str,
+    version: String,
+    tables_done: bool,
+) -> Result<(), String> {
+    let (paths, owned) = (state.paths.clone(), name.to_owned());
+    let changed =
+        blocking(move || service_version::note_used(&paths, &owned, &version, tables_done))
+            .await
+            .map_err(|e| e.message)?;
+    if changed {
+        // Clients ask before they move data to a newer release.
+        state.supervisor.notify(name);
+    }
+    Ok(())
+}
+
+/// `services.set_version`: save the choice, and move a running service to it.
+/// An error after that says that the choice is saved.
+async fn set_service_version(
+    state: &State,
+    p: ServiceVersionParams,
+) -> Result<javal_env_core::rpc::ServiceInfo, RpcError> {
+    let guard = state.changes.lock().await;
+    let (paths, service) = (state.paths.clone(), p.service.clone());
+    note_running(state, &service).await;
+    blocking(move || service_version::set(&paths, &p)).await?;
+    // Clients show the choice, also of a service whose status stays.
+    state.supervisor.notify(&service);
+    let running = state
+        .supervisor
+        .active_spec(&service)
+        .await
+        .and_then(|s| s.version_dir.as_deref().and_then(dir_name));
+    let Some(running) = running else {
+        return service_info(state, &service).await;
+    };
+    let saved = |e: RpcError, what: &str| {
+        RpcError::new(
+            e.code,
+            format!("the choice is saved, but {service} {what}: {}", e.message),
+        )
+    };
+    // Checked before the stop: a service that could not start again stays up.
+    let (paths, name) = (state.paths.clone(), service.clone());
+    let next = blocking(move || services::check_startable(&paths, &name))
+        .await
+        .map_err(|e| saved(e, &format!("still runs {running}")))?;
+    if next == running {
+        return service_info(state, &service).await;
+    }
+    let info = service_action_locked(state, &guard, method::SERVICES_RESTART, &service)
+        .await
+        .map_err(|e| saved(e, "did not start again"))?;
+    if info.status != "running" {
+        let why = RpcError::new(
+            code::INSTALL_FAILED,
+            info.message
+                .unwrap_or_else(|| format!("see its log, {}", info.log)),
+        );
+        return Err(saved(why, &format!("does not stay up on {next}")));
+    }
+    Ok(info)
 }
 
 /// `services.set_on_demand`: save the setting, then let the proxy know

@@ -16,6 +16,7 @@ use javal_env_core::site::{self, Layout};
 use javal_env_core::version::{Version, installed_versions};
 
 use crate::installer::InstallError;
+use crate::service_version;
 use crate::sites::{self, POOL_PREFIX, Pool, pool_of_worker};
 use crate::supervisor::{ServiceSpec, Status, SuperviseError, Supervisor, tail};
 
@@ -131,29 +132,10 @@ pub(crate) fn highest_version(paths: &Paths, tool: &str) -> Result<Option<String
         .map(|v| v.to_string()))
 }
 
-/// The major version recorded in an existing PostgreSQL data folder.
-fn data_major(t: &ServiceTemplate, state: &Path) -> Option<String> {
-    if t.config.as_deref() != Some("postgresql") {
-        return None;
-    }
-    let text = fs::read_to_string(state.join("data").join("PG_VERSION")).ok()?;
-    let major = text.trim();
-    (!major.is_empty() && major.bytes().all(|b| b.is_ascii_digit())).then(|| major.to_owned())
-}
-
-/// Highest installed version of `tool` whose first part is `major`.
-fn version_with_major(paths: &Paths, tool: &str, major: &str) -> Result<Option<String>> {
-    let versions = installed_versions(&paths.versions_dir(), tool)
-        .map_err(|e| InstallError::Failed(format!("reading versions of {tool}: {e}")))?;
-    Ok(versions
-        .iter()
-        .filter_map(|v| Version::parse(v))
-        .filter(|v| v.to_string().split('.').next() == Some(major))
-        .max()
-        .map(|v| v.to_string()))
-}
-
-fn lookup<'a>(catalog: &'a Catalog, name: &str) -> Result<(&'a Manifest, &'a ServiceTemplate)> {
+pub(crate) fn lookup<'a>(
+    catalog: &'a Catalog,
+    name: &str,
+) -> Result<(&'a Manifest, &'a ServiceTemplate)> {
     catalog
         .service(name)
         .ok_or_else(|| InstallError::NotFound(format!("unknown service `{name}`")))
@@ -197,8 +179,14 @@ async fn info(
         since,
         version: match running {
             Some(v) => Some(v),
-            None => highest_version(paths, &m.tool)?,
+            // One that cannot start is still shown by its newest version.
+            None => match service_version::resolve(paths, m, t) {
+                Ok(v) => Some(v),
+                Err(_) => highest_version(paths, &m.tool)?,
+            },
         },
+        chosen_version: service_version::choice(paths, &t.name)?,
+        data_version: service_version::data_version(paths, m, t).map(|v| v.to_string()),
         ports,
         message,
         log: log_path(paths, &t.name).display().to_string(),
@@ -325,6 +313,8 @@ async fn pool_info(
         pid: running.first().map(|r| r.0),
         since: running.first().map(|r| r.1),
         version: Some(pool.version.clone()),
+        chosen_version: None,
+        data_version: None,
         ports: pool.ports.clone(),
         message: failed,
         log: log_path(paths, &pool.name).display().to_string(),
@@ -364,44 +354,16 @@ pub async fn get(paths: &Paths, sup: &Supervisor, name: &str) -> Result<ServiceI
     .await
 }
 
-/// The version a service runs: the newest installed, or for a PostgreSQL
-/// data folder the major that made it.
-pub(crate) fn service_version(paths: &Paths, m: &Manifest, t: &ServiceTemplate) -> Result<String> {
-    let state = state_dir(paths, &t.name);
-    let version = match data_major(t, &state) {
-        // A PostgreSQL data folder only works with the major that made it.
-        Some(major) => version_with_major(paths, &m.tool, &major)?.ok_or_else(|| {
-            InstallError::NotFound(format!(
-                "the {} data folder {} was created by {} {major}, which is not installed; \
-                 install it with `jve install {} {major}` (newer majors need a data upgrade)",
-                m.name,
-                state.join("data").display(),
-                m.name,
-                m.tool
-            ))
-        })?,
-        None => highest_version(paths, &m.tool)?.ok_or_else(|| {
-            InstallError::NotFound(format!(
-                "no version of {} is installed; try `jve install {}`",
-                m.name, m.tool
-            ))
-        })?,
-    };
-    Ok(version)
-}
-
 /// Build the spec for `name`: checks the module is on, a version is
 /// installed and its binary exists, and writes the service's config.
 pub fn prepare(paths: &Paths, name: &str) -> Result<ServiceSpec> {
     prepare_with_notes(paths, name).map(|(spec, _)| spec)
 }
 
-/// [`prepare`], plus problems that do not stop the service (Nginx without
-/// HTTPS because port 443 is taken, for example).
-/// Fail fast, without touching anything, when `name` cannot start: unknown,
-/// module off, or the installed version lacks its program. Lets callers
-/// check before they take shared resources such as ports 80/443.
-pub fn check_startable(paths: &Paths, name: &str) -> Result<()> {
+/// The version `name` would run. Fails fast, without touching anything, when
+/// it cannot start: unknown, module off, or the version lacks its program.
+/// Lets callers check before they take shared resources such as ports 80/443.
+pub fn check_startable(paths: &Paths, name: &str) -> Result<String> {
     let catalog = catalog(paths)?;
     let (m, t) = lookup(&catalog, name)?;
     if !enabled(paths)?.contains(&m.id) {
@@ -411,7 +373,7 @@ pub fn check_startable(paths: &Paths, name: &str) -> Result<()> {
             m.short_name()
         )));
     }
-    let version = service_version(paths, m, t)?;
+    let version = service_version::resolve(paths, m, t)?;
     let version_dir = paths.versions_dir().join(&m.tool).join(&version);
     if find_program(&version_dir, &t.binary, t.launcher).is_none() {
         return Err(InstallError::NotFound(format!(
@@ -421,9 +383,11 @@ pub fn check_startable(paths: &Paths, name: &str) -> Result<()> {
             launcher_noun(t.launcher)
         )));
     }
-    Ok(())
+    Ok(version)
 }
 
+/// [`prepare`], plus problems that do not stop the service (Nginx without
+/// HTTPS because port 443 is taken, for example).
 pub fn prepare_with_notes(paths: &Paths, name: &str) -> Result<(ServiceSpec, Vec<String>)> {
     let catalog = catalog(paths)?;
     let (m, t) = lookup(&catalog, name)?;
@@ -435,7 +399,7 @@ pub fn prepare_with_notes(paths: &Paths, name: &str) -> Result<(ServiceSpec, Vec
         )));
     }
     let state = state_dir(paths, &t.name);
-    let version = service_version(paths, m, t)?;
+    let version = service_version::resolve(paths, m, t)?;
     let version_dir = paths.versions_dir().join(&m.tool).join(&version);
     let program = find_program(&version_dir, &t.binary, t.launcher).ok_or_else(|| {
         InstallError::NotFound(format!(

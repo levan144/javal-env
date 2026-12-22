@@ -261,6 +261,8 @@ mod tests {
             pid: None,
             since: None,
             version: None,
+            chosen_version: None,
+            data_version: None,
             ports: Vec::new(),
             message: None,
             log: String::new(),

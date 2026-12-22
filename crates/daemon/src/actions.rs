@@ -211,7 +211,7 @@ fn version_dir_of(
         (Some(dir), _) => return Ok(dir),
         // The version the service would run (a database folder may need a
         // particular major).
-        (None, Some(t)) => crate::services::service_version(paths, m, t)?,
+        (None, Some(t)) => crate::service_version::resolve(paths, m, t)?,
         (None, None) => crate::services::highest_version(paths, &m.tool)?.ok_or_else(|| {
             InstallError::NotFound(format!(
                 "no version of {} is installed; try `jve install {}`",

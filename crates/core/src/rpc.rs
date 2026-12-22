@@ -43,6 +43,7 @@ pub mod method {
     pub const SERVICES_RESTART: &str = "services.restart";
     /// Start a web service on its first request and stop it when idle.
     pub const SERVICES_SET_ON_DEMAND: &str = "services.set_on_demand";
+    pub const SERVICES_SET_VERSION: &str = "services.set_version";
     /// Last lines of a service log. Params: [`super::LogsParams`].
     /// Result: [`super::LogsResult`].
     pub const SERVICES_LOGS: &str = "services.logs";
@@ -677,9 +678,17 @@ pub struct ServiceInfo {
     /// Unix seconds when the current process started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<u64>,
-    /// Version that runs (highest installed).
+    /// Version that runs, or would run on a start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// Version chosen with `services.set_version`, as written (`11.4`);
+    /// without one the newest installed runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen_version: Option<String>,
+    /// Newest version that used a database's files. A newer release changes
+    /// them for good, an older one is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_version: Option<String>,
     pub ports: Vec<u16>,
     /// Why it failed, when `status` is `failed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -718,6 +727,17 @@ pub struct OnDemandParams {
     /// the current value when already on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_minutes: Option<u16>,
+}
+
+/// Params of `services.set_version`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceVersionParams {
+    pub service: String,
+    /// An installed version or the start of one (`11.4`); none or `latest`
+    /// for the newest installed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
