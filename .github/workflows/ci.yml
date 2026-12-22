@@ -83,6 +83,8 @@ jobs:
           # Server archives of the Windows check; see scripts/windows-servers.ps1.
           key: ${{ hashFiles('scripts/windows-servers.json') }}
           cache-directories: ~/javal-env-archives
+          # A failed check after the build must not cost the next run a full build.
+          cache-on-failure: true
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10
