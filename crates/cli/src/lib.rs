@@ -24,9 +24,9 @@ use javal_env_core::rpc::{
     OnDemandParams, PluginIdParams, PluginInfo, PluginInstallLocalParams, PluginInstallParams,
     PluginRemoveParams, PluginSourceAddParams, PluginSourceRemoveParams, PluginSourcesResult,
     PluginsAvailableResult, PluginsResult, ProxyStatus, RemoveParams, RunActionParams, ServiceInfo,
-    ServiceParams, ServicesResult, Settings, SettingsPatch, SiteAddParams, SiteInfo, SiteParams,
-    SiteRemoved, SiteRoutesParams, SiteUpdateParams, SitesResult, StatusResult, TlsStatus,
-    ToolFilter, TopicsParams, method, topic,
+    ServiceParams, ServicesResult, Settings, SettingsPatch, SiteAddParams, SiteDetectParams,
+    SiteDetected, SiteInfo, SiteParams, SiteRemoved, SiteRoutesParams, SiteUpdateParams,
+    SitesResult, StatusResult, TlsStatus, ToolFilter, TopicsParams, method, topic,
 };
 use serde_json::Value;
 
@@ -392,6 +392,18 @@ enum SiteCmd {
         /// front proxy.
         #[arg(long, conflicts_with_all = ["path", "php", "server"])]
         proxy: Option<u16>,
+    },
+    /// Open a site's project folder in the file manager, a terminal or an editor.
+    Open {
+        name: String,
+        /// folder, terminal, or an editor such as vscode or phpstorm.
+        #[arg(long = "in", value_name = "PROGRAM", default_value = "folder")]
+        program: String,
+    },
+    /// Show what a project folder holds and how to add it.
+    Detect {
+        /// The current folder if omitted.
+        path: Option<PathBuf>,
     },
     /// Change a site; what you leave out stays as it is.
     #[command(group(clap::ArgGroup::new("change").required(true).multiple(true)
@@ -940,6 +952,42 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 println!("{}", serde_json::to_string(&s)?);
             } else {
                 print_site(&s);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Site {
+            action: SiteCmd::Open { name, program },
+        } => {
+            let mut c = client(&endpoint).await?;
+            let list: SitesResult = c.call_as(method::SITES_LIST, Value::Null).await?;
+            let Some(site) = list.sites.into_iter().find(|s| s.name == name) else {
+                anyhow::bail!("no site named `{name}`");
+            };
+            anyhow::ensure!(
+                !site.folder.is_empty(),
+                "`{name}` is an app and has no folder"
+            );
+            javal_env_core::desktop::open(&program, std::path::Path::new(&site.folder))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Site {
+            action: SiteCmd::Detect { path },
+        } => {
+            // The daemon may run with another working folder.
+            let folder = std::path::absolute(path.unwrap_or_else(|| PathBuf::from(".")))?
+                .display()
+                .to_string();
+            let mut c = client(&endpoint).await?;
+            let d: SiteDetected = c
+                .call_as(
+                    method::SITES_DETECT,
+                    serde_json::to_value(SiteDetectParams { folder })?,
+                )
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&d)?);
+            } else {
+                print!("{}", detected_text(&d));
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -1799,6 +1847,21 @@ fn edit_routes(
     routes
 }
 
+/// What a folder holds, and the command that adds it.
+fn detected_text(d: &SiteDetected) -> String {
+    let name = d.name.as_deref().unwrap_or("<name>");
+    let what = d.label.as_deref().unwrap_or("Not recognised");
+    let add = match d.port {
+        Some(port) => format!("jve site add {name} --proxy {port}"),
+        None => format!(
+            "jve site add {name} \"{}\"{}",
+            d.root,
+            if d.php { " --php latest" } else { "" }
+        ),
+    };
+    format!("{what}\n  folder: {}\n  add it: {add}\n", d.folder)
+}
+
 fn print_site(s: &SiteInfo) {
     let php = match (&s.php_version, &s.php, s.proxy) {
         (_, _, Some(_)) => "app".to_owned(),
@@ -2429,6 +2492,13 @@ mod tests {
                 action: SiteCmd::Route(RouteCmd::Add { port: 6001, .. })
             }
         ));
+        for ok in [
+            &["jve", "site", "open", "shop"][..],
+            &["jve", "site", "open", "shop", "--in", "vscode"],
+            &["jve", "site", "detect"],
+        ] {
+            assert!(Cli::try_parse_from(ok).is_ok(), "{ok:?}");
+        }
         assert!(Cli::try_parse_from(["jve", "site", "set", "shop", "--php", "8.4"]).is_ok());
         assert!(
             Cli::try_parse_from([
@@ -2518,6 +2588,27 @@ mod tests {
         let sig_bytes = std::fs::read(sig).expect("sig");
         javal_env_core::registry::verify_index(body, &sig_bytes, &[public], 1, 0)
             .expect("verifies");
+    }
+
+    #[test]
+    fn detected_projects_say_how_to_add_them() {
+        let mut d = SiteDetected {
+            folder: "/www/shop".into(),
+            root: "/www/shop/public".into(),
+            kind: Some("laravel".into()),
+            label: Some("Laravel".into()),
+            php: true,
+            port: None,
+            name: Some("shop".into()),
+        };
+        let text = detected_text(&d);
+        assert!(text.starts_with("Laravel\n"), "{text}");
+        assert!(
+            text.contains(r#"jve site add shop "/www/shop/public" --php latest"#),
+            "{text}"
+        );
+        d.port = Some(3000);
+        assert!(detected_text(&d).contains("jve site add shop --proxy 3000"));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Copy, ExternalLink, Play, Plus, TriangleAlert, X } from "@lucide/svelte";
+  import { CodeXml, Copy, ExternalLink, FolderOpen, Play, Plus, SquareTerminal, TriangleAlert, X } from "@lucide/svelte";
   import type { Snippet } from "svelte";
   import { daemon } from "../daemon";
   import { serviceLabel } from "../format";
@@ -7,12 +7,12 @@
   import { isLive, siteState } from "../services";
   import { parsePort, withRoute } from "../sites";
   import { app, errorText, refreshServices, refreshSites, serviceAction, toast } from "../state.svelte";
-  import type { PathRoute, SiteInfo, SiteUpdateParams } from "../types";
+  import type { DesktopTool, PathRoute, SiteDetected, SiteInfo, SiteUpdateParams } from "../types";
   import Segmented from "./Segmented.svelte";
   import StateDot from "./StateDot.svelte";
 
   /** One site: what it is, and every setting changed in place. */
-  let { site, php }: { site: SiteInfo; php: string[] } = $props();
+  let { site, php, tools }: { site: SiteInfo; php: string[]; tools: DesktopTool[] } = $props();
 
   let busy = $state(false);
   let editing = $state<"domain" | "port" | "route" | "remove" | null>(null);
@@ -66,8 +66,14 @@
     } catch (e) {
       toast("error", errorText(e));
     }
-    if (dir && dir !== root) {
-      await call<SiteInfo>("sites.update", { name, root: dir }, (s) => `${s.domain} serves the new folder`);
+    if (!dir) return;
+    // For a project, serve its public folder and never the files around it.
+    const found = await (await daemon()).call<SiteDetected>("sites.detect", { folder: dir }).catch(() => null);
+    const next = found?.root ?? dir;
+    if (next === root) {
+      toast("ok", dir === root ? "The site already serves this folder" : `The site already serves the public part of this project: ${root}`);
+    } else {
+      await call<SiteInfo>("sites.update", { name, root: next }, (s) => `${s.domain} serves the new folder`);
     }
   }
 
@@ -77,6 +83,14 @@
     editing = what;
     text = value;
     routePort = "";
+  }
+
+  async function openIn(tool: DesktopTool) {
+    try {
+      await (await daemon()).openSite(site.name, tool.id);
+    } catch (e) {
+      toast("error", errorText(e));
+    }
   }
 
   async function copy(value: string) {
@@ -109,7 +123,7 @@
   <header class="flex flex-wrap items-start gap-x-4 gap-y-3">
     <div class="min-w-0 flex-1">
       <h1 class="title truncate">{site.domain}</h1>
-      <p class="mt-1 flex items-center gap-2.5 text-soft"><StateDot tone={status.tone} />{status.text}</p>
+      <p class="mt-1 flex items-center gap-2.5 text-soft"><StateDot tone={status.tone} />{site.project && !site.module ? `${site.project}, ` : ""}{status.text}</p>
     </div>
     {#if startable}
       <button class="btn" disabled={busy} onclick={() => run(async () => (await serviceAction("start", site.server), `Asked ${serviceLabel(site.server)} to start`))}>
@@ -118,6 +132,15 @@
     {/if}
     <a class="btn btn-primary" href={site.url} target="_blank" rel="noreferrer"><ExternalLink class="size-4" /> Open site</a>
   </header>
+
+  {#if site.folder && !site.module && tools.length > 0}
+    <div class="flex flex-wrap gap-2" role="group" aria-label="Open the project folder in">
+      {#each tools as t (t.id)}
+        {@const Icon = t.id === "folder" ? FolderOpen : t.id === "terminal" ? SquareTerminal : CodeXml}
+        <button class="btn" title={site.folder} onclick={() => openIn(t)}><Icon class="size-4" /> {t.label}</button>
+      {/each}
+    </div>
+  {/if}
 
   {#if site.warnings?.length}
     <section class="rounded-[14px] border border-(--alert-line) bg-(--alert) px-5 py-4" aria-label="Problems">

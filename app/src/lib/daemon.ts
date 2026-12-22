@@ -2,7 +2,7 @@
 // which holds the connections. Outside the app (`pnpm dev` in a browser) a
 // fake daemon answers instead, so the UI can be worked on without Windows.
 
-import type { DaemonEvent, RpcFailure } from "./types";
+import type { DaemonEvent, DesktopTool, RpcFailure } from "./types";
 
 export interface Connection {
   connected: boolean;
@@ -31,6 +31,10 @@ export interface Transport {
   pickFolder(): Promise<string | null>;
   /** Open a local site in the default browser. */
   openUrl(url: string): Promise<void>;
+  /** Programs on this computer that can open a site's folder. */
+  desktopTools(): Promise<DesktopTool[]>;
+  /** Open the project folder of site `name` with one of them. */
+  openSite(name: string, tool: string): Promise<void>;
   /** Start the daemon after it was stopped. */
   startDaemon(): Promise<void>;
   /** Messages from the app itself, such as a failed tray action. */
@@ -52,14 +56,16 @@ function inTauri(): boolean {
 async function tauriTransport(): Promise<Transport> {
   const { invoke } = await import("@tauri-apps/api/core");
   const { listen } = await import("@tauri-apps/api/event");
-  const call = async <T>(method: string, params?: unknown): Promise<T> => {
+  const command = async <T>(name: string, args?: Record<string, unknown>): Promise<T> => {
     try {
-      return await invoke<T>("rpc", { method, params: params ?? null });
+      return await invoke<T>(name, args);
     } catch (e) {
       const f = e as Partial<RpcFailure>;
       throw new DaemonError({ code: f.code ?? -1, message: f.message ?? String(e) });
     }
   };
+  const call = <T>(method: string, params?: unknown): Promise<T> =>
+    command<T>("rpc", { method, params: params ?? null });
   return {
     call,
     onEvent: (h) => listen<DaemonEvent>("daemon://event", (e) => h(e.payload)),
@@ -92,14 +98,9 @@ async function tauriTransport(): Promise<Transport> {
     async openUrl(url) {
       await invoke("open_url", { url });
     },
-    async startDaemon() {
-      try {
-        await invoke("start_daemon");
-      } catch (e) {
-        const f = e as Partial<RpcFailure>;
-        throw new DaemonError({ code: f.code ?? -1, message: f.message ?? String(e) });
-      }
-    },
+    desktopTools: () => command<DesktopTool[]>("desktop_tools"),
+    openSite: (name, tool) => command<void>("open_site", { name, tool }),
+    startDaemon: () => command<void>("start_daemon"),
     async pickFolder() {
       const { open } = await import("@tauri-apps/plugin-dialog");
       const picked = await open({ directory: true, multiple: false });

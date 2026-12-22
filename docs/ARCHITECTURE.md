@@ -44,7 +44,7 @@ are split out once their boundaries are stable.
   `versions.installed`, `versions.available`, `versions.install`, `versions.remove`,
   `modules.list`, `modules.enable`, `modules.disable`, `services.list`, `services.start`,
   `services.stop`, `services.restart`, `services.logs`, `db.credentials`, `db.set_password`, `db.create`, `sites.list`,
-  `sites.add`, `sites.update`, `sites.remove`, `sites.set_routes`, `proxy.status`, `tls.status`, `tls.trust`, `tls.untrust`, `hosts.status`, `hosts.sync`,
+  `sites.detect`, `sites.add`, `sites.update`, `sites.remove`, `sites.set_routes`, `proxy.status`, `tls.status`, `tls.trust`, `tls.untrust`, `hosts.status`, `hosts.sync`,
   `helper.install`, `helper.uninstall`, `events.subscribe`, `events.unsubscribe`,
   `metrics.history`, `plugins.list`, `plugins.inspect_local`, `plugins.install_local`, `plugins.remove`,
   `plugins.available`, `plugins.install`, `plugins.update`, `plugins.sources.list`,
@@ -634,6 +634,14 @@ strictly because they end up inside web server config (no quotes, `$`, braces or
 `sites.update` changes only the fields it is given and checks only those, so a site whose PHP
 version or folder is gone can still be changed otherwise; clients: `jve site set`, MCP
 `update_site`, the app's Sites page.
+
+`sites.detect {folder}` looks at a project folder before it is added: framework, folder to serve
+(`public` for Laravel), whether it needs PHP, or the port of its own dev server. It checks file
+names and `package.json` only (`core/framework.rs`, one table line per framework). Sites also
+report `project` and `folder`, the project's own folder. Clients open that folder themselves
+(`core/desktop.rs`: the app's site buttons, `jve site open`), because the file manager, terminal
+and editors belong to the user's session. Only programs in that table run, by full path, without
+a shell; the page passes a site name, never a path.
 
 On every web server start, and after a site is added, changed or removed while it runs, the daemon
 writes `services/<server>/sites/site-<name>.conf` for that server's sites plus

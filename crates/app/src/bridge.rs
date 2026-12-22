@@ -91,6 +91,7 @@ pub fn is_read_only(m: &str) -> bool {
                 | "logs"
                 | "credentials"
                 | "get"
+                | "detect"
         )
     })
 }

@@ -9,6 +9,7 @@
 #![deny(unsafe_code)]
 
 pub mod config;
+pub mod framework;
 pub mod hosts;
 pub mod module;
 pub mod paths;
@@ -21,6 +22,8 @@ pub mod site;
 pub mod template;
 pub mod version;
 
+#[cfg(feature = "ipc")]
+pub mod desktop;
 #[cfg(feature = "ipc")]
 pub mod ipc;
 #[cfg(feature = "ipc")]

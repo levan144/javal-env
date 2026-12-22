@@ -74,6 +74,9 @@ pub mod method {
     pub const DB_CREATE: &str = "db.create";
     /// All sites with their resolved PHP version. Returns [`super::SitesResult`].
     pub const SITES_LIST: &str = "sites.list";
+    /// Look at a folder before adding it as a site
+    /// ([`super::SiteDetectParams`]). Returns [`super::SiteDetected`].
+    pub const SITES_DETECT: &str = "sites.detect";
     /// Add or replace a site ([`super::SiteAddParams`]); reloads the web server
     /// when it runs. Returns [`super::SiteInfo`].
     pub const SITES_ADD: &str = "sites.add";
@@ -924,6 +927,44 @@ pub struct SiteInfo {
     /// its module and cannot be removed with `sites.remove`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub module: Option<String>,
+    /// The project's own folder, the one to open in an editor: for a
+    /// Laravel site the one above `root`. Empty for an app site.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub folder: String,
+    /// What the project is ("Laravel"), if recognised.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteDetectParams {
+    /// Absolute folder: a project, or the folder it serves.
+    pub folder: String,
+}
+
+/// What a folder holds and how to add it as a site.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteDetected {
+    /// The project's own folder.
+    pub folder: String,
+    /// Folder to serve (`root` of `sites.add`).
+    pub root: String,
+    /// `laravel`, `wordpress`, `nextjs`...; none when not recognised.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// `kind` for people ("Laravel").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// It needs PHP.
+    pub php: bool,
+    /// It runs its own dev server, usually on this port: add it with
+    /// `proxy` instead of `root`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// A site name made from the folder's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
