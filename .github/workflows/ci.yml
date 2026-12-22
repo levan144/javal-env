@@ -118,7 +118,12 @@ jobs:
         if: runner.os == 'Windows'
         timeout-minutes: 10
         shell: pwsh
-        run: ./scripts/windows-servers.ps1 -Bin target/release
+        run: |
+          # The runner's own IIS holds port 80.
+          Stop-Service W3SVC, WAS -Force -ErrorAction Continue
+          Get-NetTCPConnection -LocalPort 80, 443 -State Listen -ErrorAction SilentlyContinue |
+            Format-Table LocalAddress, LocalPort, OwningProcess
+          ./scripts/windows-servers.ps1 -Bin target/release
 
   frontend:
     name: Desktop app frontend
