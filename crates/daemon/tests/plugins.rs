@@ -85,6 +85,8 @@ fn main() {
     rt.block_on(actions_run());
     #[cfg(feature = "wasm")]
     rt.block_on(plugin_code());
+    #[cfg(feature = "wasm")]
+    rt.block_on(plugin_code_hooks());
     println!("plugins: all tests passed");
 }
 
@@ -1340,4 +1342,155 @@ ports = [{port}]
     assert!(!svc.join("conf").join("main.conf").exists());
     let r = call(&state, method::SERVICES_STOP, json!({"service": "codesvc"})).await;
     assert!(r.error.is_none(), "{r:?}");
+}
+
+/// The hooks that do things: before a start, after a stop, readiness and
+/// actions.
+#[cfg(feature = "wasm")]
+async fn plugin_code_hooks() {
+    use javal_env_core::rpc::ActionResult;
+    const ID: &str = "dev.example.hooksvc";
+    let tmp = tempfile::tempdir().expect("tmp");
+    let paths = Paths::under(tmp.path().join("home"));
+    let src = tmp.path().join("src");
+    let port = free_port();
+    let text = format!(
+        r#"api = 1
+id = "{ID}"
+name = "Hook service"
+version = "0.1.0"
+tool = "fakesvc"
+category = "other"
+
+[code]
+hooks = ["before-start", "after-stop", "health", "run-action"]
+programs = ["fakesvc", "missing"]
+connect = true
+
+[settings.mode]
+type = "string"
+default = ""
+
+[[services]]
+name = "hooksvc"
+binary = "fakesvc"
+args = ["--listen", "127.0.0.1:{port}"]
+ports = [{port}]
+
+[services.env]
+FAKESVC_MARK = "svc-env"
+
+[[actions]]
+id = "do"
+code = true
+timeout_secs = 20
+
+[actions.inputs.mode]
+type = "string"
+default = ""
+
+[actions.inputs.own]
+type = "int"
+default = {port}
+
+[[actions]]
+id = "wipe"
+code = true
+confirm = "Really?"
+"#
+    );
+    std::fs::create_dir_all(&src).expect("mkdir");
+    std::fs::write(src.join("plugin.toml"), text).expect("manifest");
+    let wasm = guest::build_guest(env!("CARGO_TARGET_TMPDIR"), "");
+    std::fs::write(src.join("plugin.wasm"), wasm).expect("wasm");
+    let state = State::new("test".into(), paths.clone(), None);
+    let p: PluginInfo = ok(call(
+        &state,
+        method::PLUGINS_INSTALL_LOCAL,
+        json!({ "path": src.display().to_string() }),
+    )
+    .await);
+    assert_eq!(p.permissions.code_programs, ["fakesvc", "missing"]);
+    assert!(p.permissions.code_connects);
+    assert_eq!(p.permissions.actions, ["do", "wipe"]);
+
+    let svc = paths.data_dir().join("services").join("hooksvc");
+    let read = |rel: &str| std::fs::read_to_string(svc.join(rel)).unwrap_or_default();
+    let set = |mode: &str| {
+        call(
+            &state,
+            method::MODULES_SET_SETTINGS,
+            json!({ "module": ID, "values": { "mode": mode } }),
+        )
+    };
+    let start = || {
+        call(
+            &state,
+            method::SERVICES_START,
+            json!({ "service": "hooksvc" }),
+        )
+    };
+    let stop = || {
+        call(
+            &state,
+            method::SERVICES_STOP,
+            json!({ "service": "hooksvc" }),
+        )
+    };
+    let run = |action: &str, mode: &str| {
+        call(
+            &state,
+            method::MODULES_RUN_ACTION,
+            json!({ "module": ID, "action": action, "inputs": { "mode": mode } }),
+        )
+    };
+    install_fake_version(&paths);
+
+    // Not ready at first: the start waits until it is.
+    let _: ModuleSettings = ok(set("warm-up").await);
+    let info: ServiceInfo = ok(start().await);
+    assert_eq!(info.message, None);
+    assert_eq!((read("starts"), read("checks")), ("1".into(), "3".into()));
+
+    // Actions: files, ports, programs with the service's rules.
+    let r: ActionResult = ok(run("do", "").await);
+    assert!(r.ok && r.exit_code.is_none(), "{r:?}");
+    assert_eq!(r.output, "do for Some(\"hooksvc\") with 1 settings");
+    let r: ActionResult = ok(run("do", "ports").await);
+    assert_eq!(r.output, "own: YES\nother: no\nlisten: no\n");
+    let r: ActionResult = ok(run("do", "program missing").await);
+    assert!(!r.ok, "{r:?}");
+    assert!(r.output.contains("has no program `missing`"), "{r:?}");
+    let r: ActionResult = ok(run("do", "program cmd").await);
+    assert!(r.output.contains("[code] lists"), "{r:?}");
+    let r: ActionResult = ok(run("do", "refuse").await);
+    assert_eq!((r.ok, r.output.as_str()), (false, "cannot do that"));
+    let r: ActionResult = ok(run("do", "large").await);
+    assert!(r.truncated && r.output.len() == 64 * 1024);
+    let e = run("do", "panic").await.error.expect("a crash");
+    assert!(e.message.contains("the action is broken"), "{}", e.message);
+    let e = run("wipe", "").await.error.expect("asks first");
+    assert!(e.message.contains("Really?"), "{}", e.message);
+
+    // After the stop the hook has run before the answer comes.
+    assert_eq!(read("stops"), "");
+    assert!(stop().await.error.is_none());
+    assert_eq!(read("stops"), "1");
+
+    // A refused start runs nothing.
+    let _: ModuleSettings = ok(set("no").await);
+    let e = start().await.error.expect("refused");
+    assert!(e.message.contains("start hooksvc: no"), "{}", e.message);
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err()
+    );
+    assert_eq!(read("stops"), "1");
+    let log = std::fs::read_to_string(paths.logs_dir().join("hooksvc.log")).expect("log");
+    for line in ["start hooksvc", "health hooksvc", "stop hooksvc"] {
+        assert!(log.contains(&format!("[plugin] info: {line}")), "{log}");
+    }
+    // What the daemon notes down is out of the code's reach.
+    assert!(!svc.join("run.json").exists());
 }

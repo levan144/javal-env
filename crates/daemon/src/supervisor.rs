@@ -67,6 +67,38 @@ pub struct ServiceSpec {
     /// Keep running when the daemon exits, with the run record at this
     /// path so the next daemon can [`Supervisor::adopt`] it.
     pub outlive: Option<PathBuf>,
+    /// Call the [`AfterStop`] hook once the service ended for good.
+    pub after_stop: bool,
+}
+
+/// Longest the [`AfterStop`] hook is waited for.
+const AFTER_STOP_LIMIT: Duration = Duration::from_secs(15);
+
+/// Called with the spec of a service that ended for good, before it counts
+/// as stopped, so a restart waits for it.
+#[derive(Clone)]
+pub struct AfterStop(Arc<dyn Fn(ServiceSpec) -> JoinHandle<()> + Send + Sync>);
+
+impl AfterStop {
+    pub fn new(f: impl Fn(ServiceSpec) -> JoinHandle<()> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    async fn call(hook: Option<&Self>, spec: &ServiceSpec) {
+        let Some(hook) = hook.filter(|_| spec.after_stop) else {
+            return;
+        };
+        let work = (hook.0)(spec.clone());
+        if tokio::time::timeout(AFTER_STOP_LIMIT, work).await.is_err() {
+            warn!(service = %spec.name, "cleaning up after the stop did not finish");
+        }
+    }
+}
+
+impl std::fmt::Debug for AfterStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AfterStop")
+    }
 }
 
 /// What a daemon leaves behind for a service that outlives it.
@@ -227,6 +259,7 @@ pub struct Supervisor {
     events: broadcast::Sender<String>,
     /// Set by [`Supervisor::stop_all`]: nothing starts any more.
     closed: std::sync::atomic::AtomicBool,
+    after_stop: Option<AfterStop>,
 }
 
 impl Default for Supervisor {
@@ -256,7 +289,14 @@ impl Supervisor {
             stop_timeout,
             events: broadcast::channel(256).0,
             closed: std::sync::atomic::AtomicBool::new(false),
+            after_stop: None,
         }
+    }
+
+    /// Call `hook` for services with [`ServiceSpec::after_stop`].
+    pub fn after_stop(mut self, hook: AfterStop) -> Self {
+        self.after_stop = Some(hook);
+        self
     }
 
     /// Names of services as their status changes (each change once).
@@ -363,7 +403,14 @@ impl Supervisor {
         let (ctl_tx, ctl_rx) = watch::channel(Ctl::Run);
         let name = spec.name.clone();
         let timings = (self.backoff_base, self.stop_timeout);
-        let task = tokio::spawn(run(spec.clone(), first, shared.clone(), ctl_rx, timings));
+        let task = tokio::spawn(run(
+            spec.clone(),
+            first,
+            shared.clone(),
+            ctl_rx,
+            timings,
+            self.after_stop.clone(),
+        ));
         let now = shared.get();
         entries.insert(
             name,
@@ -422,6 +469,9 @@ impl Supervisor {
             };
             if let Some(t) = e.spec.stop_timeout {
                 backstop = backstop.max(t * 3);
+            }
+            if e.spec.after_stop {
+                backstop += AFTER_STOP_LIMIT;
             }
             if !matches!(e.shared.get(), Status::Failed { .. } | Status::Stopped) {
                 e.shared.set(Status::Stopping);
@@ -609,7 +659,9 @@ async fn run(
     status: Arc<Shared>,
     mut ctl: watch::Receiver<Ctl>,
     (backoff_base, stop_timeout): (Duration, Duration),
+    after_stop: Option<AfterStop>,
 ) {
+    let after_stop = after_stop.as_ref();
     let mut crashes: Vec<Instant> = Vec::new();
     loop {
         let exited = tokio::select! {
@@ -629,6 +681,7 @@ async fn run(
             .await;
             remove_record(&spec);
             status.set_group(None);
+            AfterStop::call(after_stop, &spec).await;
             status.set(Status::Stopped);
             info!(service = %spec.name, "service stopped");
             return;
@@ -643,6 +696,7 @@ async fn run(
         warn!(service = %spec.name, %detail, crashes = count, "service exited");
         if count >= MAX_CRASHES {
             remove_record(&spec);
+            AfterStop::call(after_stop, &spec).await;
             status.set(Status::Failed {
                 message: format!(
                     "exited {count} times in {} s (last: {detail}); see {}",
@@ -661,6 +715,7 @@ async fn run(
         if stopped {
             // Nothing runs: no record to leave behind either way.
             remove_record(&spec);
+            AfterStop::call(after_stop, &spec).await;
             if *ctl.borrow() == Ctl::Stop {
                 status.set(Status::Stopped);
             }
@@ -677,6 +732,7 @@ async fn run(
             }
             Err(message) => {
                 remove_record(&spec);
+                AfterStop::call(after_stop, &spec).await;
                 status.set(Status::Failed { message });
                 return;
             }

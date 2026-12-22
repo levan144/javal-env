@@ -93,6 +93,11 @@ impl State {
             // One waker, so a request and a connection share a start.
             let waker = Arc::new(ondemand::DaemonWaker::new(me.clone()));
             proxy.set_waker(waker.clone());
+            let hook_paths = paths.clone();
+            let after_stop = supervisor::AfterStop::new(move |spec| {
+                let paths = hook_paths.clone();
+                tokio::task::spawn_blocking(move || plugin_code::after_stop(&paths, &spec))
+            });
             Self {
                 started: Instant::now(),
                 endpoint,
@@ -100,7 +105,7 @@ impl State {
                 shim_exe,
                 shutdown,
                 changes: Mutex::new(()),
-                supervisor: Arc::new(Supervisor::default()),
+                supervisor: Arc::new(Supervisor::default().after_stop(after_stop)),
                 metrics: Arc::new(metrics::Metrics::default()),
                 helper: std::sync::Mutex::new(hosts::Helper::system()),
                 proxy,
@@ -1160,6 +1165,7 @@ async fn run_service_action(
                     .filter(|p| !spec.idle_ports.contains(p))
                     .map(|p| (spec.name.clone(), *p))
                     .collect();
+                let version_dir = spec.version_dir.clone();
                 // The daemon may hold its ports; let go at the last moment,
                 // so that connections wait instead of being refused.
                 state.held.release(name).await;
@@ -1184,10 +1190,10 @@ async fn run_service_action(
                 if behind_proxy {
                     problems.extend(sync_proxy(state).await);
                 }
-                Ok::<_, RpcError>((targets, problems))
+                Ok::<_, RpcError>((targets, problems, version_dir))
             }
             .await;
-            let (targets, problems) = match started {
+            let (targets, mut problems, version_dir) = match started {
                 Ok(v) => v,
                 Err(e) => {
                     // The server is down (a restart stopped it, or it never
@@ -1209,6 +1215,7 @@ async fn run_service_action(
             // Report back once it accepts connections (databases take a
             // moment), so a script can use it right after `jve start`.
             wait_listening(state, &targets, Duration::from_secs(15)).await;
+            problems.extend(wait_healthy(state, name, version_dir).await);
             let mut info = services::get(&state.paths, &state.supervisor, name)
                 .await
                 .map_err(rpc_err)?;
@@ -1269,6 +1276,23 @@ async fn wait_listening(state: &State, targets: &[(String, u16)], limit: Duratio
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
+}
+
+/// Wait (bounded) until the plugin's own `health` hook, if it has one, says
+/// the service is ready. Returns what it still waits for otherwise.
+async fn wait_healthy(state: &State, name: &str, version_dir: Option<PathBuf>) -> Option<String> {
+    let (paths, sup, name) = (
+        state.paths.clone(),
+        state.supervisor.clone(),
+        name.to_owned(),
+    );
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let running = || matches!(runtime.block_on(sup.status(&name)), Status::Running { .. });
+        plugin_code::wait_healthy(&paths, &name, version_dir.as_deref(), &running)
+    })
+    .await
+    .unwrap_or_else(|e| Some(format!("its health check failed: {e}")))
 }
 
 async fn stop_pool(state: &State, pool: &str) {

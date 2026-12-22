@@ -8,13 +8,16 @@
 //! costs nothing while its hooks are not running; `<data>/cache/wasm` keeps
 //! the compiled form.
 
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
-use javal_env_core::module::{CodeHook, Manifest, ServiceTemplate};
+use javal_env_core::module::{ActionDef, CodeHook, Manifest, Origin, ServiceTemplate};
 use javal_env_core::paths::Paths;
-use javal_env_core::plugin::{self, Secrets};
+use javal_env_core::plugin::{self, Secrets, SettingValue};
 
 use crate::installer::InstallError;
+use crate::supervisor::ServiceSpec;
 
 type Result<T> = std::result::Result<T, InstallError>;
 
@@ -26,7 +29,8 @@ pub struct Generated {
     pub text: String,
 }
 
-fn has_hook(m: &Manifest, hook: CodeHook) -> bool {
+/// Whether the plugin implements `hook` in its own code.
+pub fn has_hook(m: &Manifest, hook: CodeHook) -> bool {
     m.code.as_ref().is_some_and(|c| c.hooks.contains(&hook))
 }
 
@@ -48,7 +52,7 @@ pub fn check_settings(paths: &Paths, dir: &Path, m: &Manifest) -> Result<()> {
     if !render && !validate {
         return Ok(());
     }
-    let code = sandbox::Code::load(paths, dir, m)?;
+    let code = sandbox::Code::load(paths, dir, m)?.with(quick());
     if validate {
         code.validate()?;
     }
@@ -72,9 +76,140 @@ pub fn render(
     if !has_hook(m, CodeHook::RenderFiles) {
         return Ok(Vec::new());
     }
-    let files = sandbox::Code::load(paths, dir, m)?.render(&t.name, Some(log))?;
+    let files = sandbox::Code::load(paths, dir, m)?
+        .with(quick())
+        .render(&t.name, Some(log))?;
     check_files(m, t, &files)?;
     Ok(files)
+}
+
+/// Time for hooks that only turn settings into an answer.
+const QUICK_LIMIT: Duration = Duration::from_secs(5);
+const BEFORE_START_LIMIT: Duration = Duration::from_secs(60);
+const AFTER_STOP_LIMIT: Duration = Duration::from_secs(10);
+/// How long a start waits for the `health` hook to be content.
+const HEALTHY_WITHIN: Duration = Duration::from_secs(15);
+
+/// What a hook runs with.
+struct Call<'a> {
+    limit: Duration,
+    /// Its files, programs and ports; `None` for the hooks without access.
+    place: Option<Place<'a>>,
+}
+
+struct Place<'a> {
+    paths: &'a Paths,
+    m: &'a Manifest,
+    /// The service it is about; none for actions of a plugin without any.
+    service: Option<&'a ServiceTemplate>,
+    /// Where its programs come from.
+    version_dir: Option<&'a Path>,
+}
+
+fn quick() -> Call<'static> {
+    Call {
+        limit: QUICK_LIMIT,
+        place: None,
+    }
+}
+
+/// The plugin's code, with access to service `t`.
+fn load_for<'a>(
+    paths: &'a Paths,
+    m: &'a Manifest,
+    service: Option<&'a ServiceTemplate>,
+    version_dir: Option<&'a Path>,
+    limit: Duration,
+) -> Result<sandbox::Code<'a>> {
+    let Origin::Plugin { dir, .. } = &m.origin else {
+        return Err(InstallError::Failed(format!("{} is not a plugin", m.name)));
+    };
+    sandbox::Code::load(paths, dir, m)?.open(Call {
+        limit,
+        place: Some(Place {
+            paths,
+            m,
+            service,
+            version_dir,
+        }),
+    })
+}
+
+/// Hook `before-start` of service `t`, when the plugin has it.
+pub fn before_start(
+    paths: &Paths,
+    m: &Manifest,
+    t: &ServiceTemplate,
+    version_dir: &Path,
+) -> Result<()> {
+    if !has_hook(m, CodeHook::BeforeStart) {
+        return Ok(());
+    }
+    load_for(paths, m, Some(t), Some(version_dir), BEFORE_START_LIMIT)?
+        .before_start(&t.name, &crate::services::log_path(paths, &t.name))
+}
+
+/// Hook `after-stop` for a service that ended. The service is down either
+/// way, so a problem is only logged, also in the service's log.
+pub fn after_stop(paths: &Paths, spec: &ServiceSpec) {
+    let done = crate::modules::catalog(paths).and_then(|catalog| {
+        // The plugin may have changed since the start.
+        let Some((m, t)) = catalog
+            .service(&spec.name)
+            .filter(|(m, _)| has_hook(m, CodeHook::AfterStop))
+        else {
+            return Ok(());
+        };
+        let version_dir = spec.version_dir.as_deref();
+        load_for(paths, m, Some(t), version_dir, AFTER_STOP_LIMIT)?.after_stop(&t.name, &spec.log)
+    });
+    if let Err(e) = done {
+        tracing::warn!(service = %spec.name, error = %e, "the after-stop hook failed");
+        sandbox::note(&spec.log, &format!("after-stop failed: {e}"));
+    }
+}
+
+/// Ask the `health` hook of service `name`, when its plugin has one, until
+/// it is content, `running` says the service is gone or the time is up.
+/// Returns what it still waits for.
+pub fn wait_healthy(
+    paths: &Paths,
+    name: &str,
+    version_dir: Option<&Path>,
+    running: &dyn Fn() -> bool,
+) -> Option<String> {
+    let asked = crate::modules::catalog(paths).and_then(|catalog| {
+        let Some((m, t)) = catalog
+            .service(name)
+            .filter(|(m, _)| has_hook(m, CodeHook::Health))
+        else {
+            return Ok(());
+        };
+        load_for(paths, m, Some(t), version_dir, HEALTHY_WITHIN)?.wait_healthy(
+            name,
+            &crate::services::log_path(paths, name),
+            running,
+        )
+    });
+    asked.err().map(|e| format!("it is not ready: {e}"))
+}
+
+/// Hook `run-action`: what the plugin answers, good or bad.
+pub fn run_action(
+    paths: &Paths,
+    m: &Manifest,
+    a: &ActionDef,
+    inputs: &BTreeMap<String, SettingValue>,
+    version_dir: Option<&Path>,
+) -> Result<std::result::Result<String, String>> {
+    let service = a.service_of(m);
+    let log = service.map(|s| crate::services::log_path(paths, &s.name));
+    load_for(paths, m, service, version_dir, a.timeout())?.run_action(
+        &a.id,
+        service.map(|s| s.name.as_str()),
+        inputs,
+        log.as_deref(),
+    )
 }
 
 fn check_files(m: &Manifest, t: &ServiceTemplate, files: &[Generated]) -> Result<()> {
@@ -102,18 +237,25 @@ fn check_files(m: &Manifest, t: &ServiceTemplate, files: &[Generated]) -> Result
 
 #[cfg(feature = "wasm")]
 mod sandbox {
+    use std::collections::BTreeMap;
     use std::fs;
     use std::io::Write;
-    use std::path::Path;
-    use std::time::Instant;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::Duration;
 
-    use javal_env_core::module::{CodeHook, Manifest};
+    use javal_env_core::module::{
+        CodeHook, Launcher, Manifest, Origin, binds_everywhere, expand_arg,
+    };
     use javal_env_core::paths::Paths;
     use javal_env_core::plugin::{CODE_FILE, MAX_CODE_BYTES, Secrets, SettingValue};
-    use javal_env_wasm::{Call, CodeError, LogLine, PluginCode};
+    use javal_env_core::resolve::find_program;
+    use javal_env_wasm::{
+        Access, Budget, Call, CodeError, LogLine, PluginCode, ProgramOutput, Programs, Running,
+    };
     use tracing::{info, warn};
 
-    use super::{Generated, InstallError, Result};
+    use super::{Generated, InstallError, Place, Result};
 
     fn load(paths: &Paths, dir: &Path) -> Result<PluginCode> {
         let file = dir.join(CODE_FILE);
@@ -145,36 +287,51 @@ mod sandbox {
             .try_for_each(|h| code.check_hook(*h).map_err(error))
     }
 
-    /// A plugin's code with its settings, for calls that share one deadline.
+    /// Pause between two questions to the `health` hook.
+    const HEALTH_INTERVAL: Duration = Duration::from_millis(250);
+
+    /// A plugin's code with its settings and what it may touch.
     pub struct Code<'a> {
         code: PluginCode,
         m: &'a Manifest,
         settings: Vec<(String, SettingValue)>,
-        deadline: Instant,
+        access: Access,
+        budget: Budget,
     }
 
     impl<'a> Code<'a> {
-        /// The time starts here, after compiling.
         pub fn load(paths: &Paths, dir: &Path, m: &'a Manifest) -> Result<Self> {
-            let code = load(paths, dir)?.hiding(Secrets::of(m));
-            let settings = m.values.iter().map(|(k, v)| (k.clone(), v.clone()));
             Ok(Self {
-                code,
+                code: load(paths, dir)?.hiding(Secrets::of(m)),
                 m,
-                settings: settings.collect(),
-                deadline: javal_env_wasm::deadline(),
+                settings: pairs(&m.values),
+                access: Access::default(),
+                budget: Budget::new(Duration::ZERO),
             })
         }
 
+        /// Start the time that all following calls share. Compiling is over
+        /// by now and does not count.
+        pub fn with(mut self, call: super::Call<'_>) -> Self {
+            self.budget = Budget::new(call.limit);
+            self
+        }
+
+        /// [`Code::with`], and open the folders the call may use.
+        pub fn open(mut self, call: super::Call<'_>) -> Result<Self> {
+            if let Some(place) = &call.place {
+                self.access = access(place)?;
+            }
+            Ok(self.with(call))
+        }
+
         pub fn validate(&self) -> Result<()> {
-            let call = self.code.validate_settings(&self.settings, self.deadline);
+            let call = self.code.validate_settings(&self.settings, self.budget);
             finish(self.m, call, None)
         }
 
         pub fn render(&self, service: &str, log: Option<&Path>) -> Result<Vec<Generated>> {
-            let call = self
-                .code
-                .render_files(service, &self.settings, self.deadline);
+            let call = self.code.render_files(service, &self.settings, self.budget);
             let files = finish(self.m, call, log)?;
             Ok(files
                 .into_iter()
@@ -183,6 +340,178 @@ mod sandbox {
                     text: f.content,
                 })
                 .collect())
+        }
+
+        pub fn before_start(&self, service: &str, log: &Path) -> Result<()> {
+            let call = self
+                .code
+                .before_start(service, &self.settings, &self.access, self.budget);
+            finish(self.m, call, Some(log))
+        }
+
+        pub fn after_stop(&self, service: &str, log: &Path) -> Result<()> {
+            let call = self
+                .code
+                .after_stop(service, &self.settings, &self.access, self.budget);
+            finish(self.m, call, Some(log))
+        }
+
+        /// Only the last answer is logged, not every try.
+        pub fn wait_healthy(
+            &self,
+            service: &str,
+            log: &Path,
+            running: &dyn Fn() -> bool,
+        ) -> Result<()> {
+            loop {
+                let limit = self.budget.left().min(javal_env_wasm::TIME_LIMIT);
+                let call = self.code.check_health(
+                    service,
+                    &self.settings,
+                    &self.access,
+                    Budget::new(limit),
+                );
+                // A crash will not get better by asking again.
+                let again = matches!(call.result, Err(CodeError::Refused(_)));
+                if !again || self.budget.left() <= HEALTH_INTERVAL || !running() {
+                    return finish(self.m, call, Some(log));
+                }
+                std::thread::sleep(HEALTH_INTERVAL);
+            }
+        }
+
+        pub fn run_action(
+            &self,
+            id: &str,
+            service: Option<&str>,
+            inputs: &BTreeMap<String, SettingValue>,
+            log: Option<&Path>,
+        ) -> Result<std::result::Result<String, String>> {
+            let call = self.code.run_action(
+                id,
+                service,
+                &pairs(inputs),
+                &self.settings,
+                &self.access,
+                self.budget,
+            );
+            finish(self.m, call, log)
+        }
+    }
+
+    fn pairs(values: &BTreeMap<String, SettingValue>) -> Vec<(String, SettingValue)> {
+        values.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    /// The service's folder, the plugin's own, and what `[code]` asks for.
+    fn access(p: &Place<'_>) -> Result<Access> {
+        let state = match p.service {
+            Some(t) => crate::services::state_dir(p.paths, &t.name),
+            None => crate::actions::module_dir(p.paths, &p.m.id),
+        };
+        fs::create_dir_all(&state)
+            .map_err(|e| InstallError::Failed(format!("creating {}: {e}", state.display())))?;
+        let code = p.m.code.as_ref();
+        let ports = if code.is_some_and(|c| c.connect) {
+            p.m.services.iter().flat_map(|s| s.ports.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        let allowed = code.map(|c| c.programs.clone()).unwrap_or_default();
+        let logs = p.paths.logs_dir();
+        let env = match (p.service, p.version_dir) {
+            (Some(t), Some(v)) => crate::services::service_env(t, v, &state, &logs),
+            _ => Vec::new(),
+        };
+        let programs = Runner {
+            allowed,
+            version_dir: p.version_dir.map(Path::to_path_buf),
+            state: state.clone(),
+            logs,
+            env,
+        };
+        Ok(Access {
+            state: Some(state),
+            plugin: match &p.m.origin {
+                Origin::Plugin { dir, .. } => Some(dir.clone()),
+                Origin::Builtin => None,
+            },
+            ports,
+            programs: Some(Arc::new(programs)),
+        })
+    }
+
+    /// Runs the programs `[code]` lists, from the service's tool version,
+    /// under the rules actions follow.
+    struct Runner {
+        allowed: Vec<String>,
+        version_dir: Option<PathBuf>,
+        state: PathBuf,
+        logs: PathBuf,
+        env: Vec<(String, String)>,
+    }
+
+    impl Runner {
+        fn command(
+            &self,
+            name: &str,
+            args: &[String],
+        ) -> std::result::Result<(PathBuf, Vec<String>), String> {
+            if !self.allowed.iter().any(|a| a == name) {
+                return Err(format!(
+                    "`{name}` is not one of the `programs` that [code] lists"
+                ));
+            }
+            let dir = self
+                .version_dir
+                .as_deref()
+                .ok_or("no version is installed")?;
+            let find = |l| find_program(dir, name, l).map(|p| (p, l));
+            let (program, launcher) = find(Launcher::Exe)
+                .or_else(|| find(Launcher::Script))
+                .ok_or_else(|| format!("{} has no program `{name}`", dir.display()))?;
+            let args: Vec<String> = args
+                .iter()
+                .map(|a| expand_arg(a, dir, &self.state, &self.logs))
+                .collect();
+            crate::services::check_script_args(name, launcher, &args).map_err(|e| e.to_string())?;
+            if let Some(a) = args.iter().find(|a| binds_everywhere(a)) {
+                return Err(format!(
+                    "`{a}` would listen on every network interface; use 127.0.0.1"
+                ));
+            }
+            if args.iter().any(|a| a.contains('\0')) {
+                return Err("an argument holds a zero byte".to_owned());
+            }
+            Ok((program, args))
+        }
+    }
+
+    impl Programs for Runner {
+        fn run<'a>(&'a self, name: &'a str, args: &'a [String], limit: Duration) -> Running<'a> {
+            Box::pin(async move {
+                let (program, args) = self.command(name, args)?;
+                let done =
+                    crate::actions::run_program(&program, &args, &self.env, &self.state, limit)
+                        .await?;
+                Ok(ProgramOutput {
+                    exit_code: done.status.code(),
+                    stdout: String::from_utf8_lossy(&done.stdout).into_owned(),
+                    stderr: String::from_utf8_lossy(&done.stderr).into_owned(),
+                })
+            })
+        }
+    }
+
+    /// Add a line to a service's log.
+    pub fn note(log: &Path, text: &str) {
+        let added = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+            .and_then(|mut f| writeln!(f, "[plugin] {text}"));
+        if let Err(e) = added {
+            warn!(path = %log.display(), error = %e, "could not write to a service log");
         }
     }
 
@@ -224,10 +553,12 @@ mod sandbox {
 
 #[cfg(not(feature = "wasm"))]
 mod sandbox {
+    use std::collections::BTreeMap;
     use std::path::Path;
 
     use javal_env_core::module::{CodeHook, Manifest};
     use javal_env_core::paths::Paths;
+    use javal_env_core::plugin::SettingValue;
 
     use super::{Generated, InstallError, Result};
 
@@ -242,19 +573,55 @@ mod sandbox {
     }
 
     /// Never made: loading always fails.
-    pub enum Code {}
+    pub struct Code<'a>(#[allow(dead_code)] &'a ());
 
-    impl Code {
+    impl Code<'_> {
         pub fn load(_: &Paths, _: &Path, _: &Manifest) -> Result<Self> {
             missing()
         }
 
+        pub fn with(self, call: super::Call<'_>) -> Self {
+            let _ = (call.limit, call.place);
+            self
+        }
+
+        pub fn open(self, call: super::Call<'_>) -> Result<Self> {
+            if let Some(p) = &call.place {
+                let _ = (p.paths, p.m, p.service, p.version_dir);
+            }
+            Ok(self.with(call))
+        }
+
         pub fn validate(&self) -> Result<()> {
-            match *self {}
+            missing()
         }
 
         pub fn render(&self, _: &str, _: Option<&Path>) -> Result<Vec<Generated>> {
-            match *self {}
+            missing()
+        }
+
+        pub fn before_start(&self, _: &str, _: &Path) -> Result<()> {
+            missing()
+        }
+
+        pub fn after_stop(&self, _: &str, _: &Path) -> Result<()> {
+            missing()
+        }
+
+        pub fn wait_healthy(&self, _: &str, _: &Path, _: &dyn Fn() -> bool) -> Result<()> {
+            missing()
+        }
+
+        pub fn run_action(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: &BTreeMap<String, SettingValue>,
+            _: Option<&Path>,
+        ) -> Result<std::result::Result<String, String>> {
+            missing()
         }
     }
+
+    pub fn note(_: &Path, _: &str) {}
 }

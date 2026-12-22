@@ -155,3 +155,138 @@ impl exports::javal_env::plugin::validate::Guest for Plugin {
         Ok(())
     }
 }
+
+#[cfg(not(feature = "render-only"))]
+mod access {
+    //! The hooks that may touch files, programs and ports.
+
+    use std::fmt::Write as _;
+    use std::fs;
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+
+    use super::exports::javal_env::plugin::{actions, after_stop, before_start, health};
+    use super::javal_env::plugin::programs;
+    use super::{Level, Plugin, Setting, Value, log, text};
+
+    fn number(settings: &[Setting], key: &str) -> u16 {
+        settings
+            .iter()
+            .find(|s| s.key == key)
+            .and_then(|s| match s.value {
+                Value::Number(n) => u16::try_from(n).ok(),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    fn lines(of: &[(&str, bool)]) -> String {
+        let mut out = String::new();
+        for (what, reached) in of {
+            let _ = writeln!(out, "{what}: {}", if *reached { "YES" } else { "no" });
+        }
+        out
+    }
+
+    fn files() -> String {
+        let _ = fs::create_dir_all("/state/data");
+        let own = fs::write("/state/data/version", "2").is_ok()
+            && fs::read_to_string("/state/data/version").is_ok_and(|t| t == "2");
+        // Leads out of the folder on the host.
+        #[allow(deprecated)]
+        let _ = fs::soft_link("..", "/state/up");
+        lines(&[
+            ("own file", own),
+            ("plugin.toml", fs::read("/plugin/plugin.toml").is_ok()),
+            ("change the plugin", fs::write("/plugin/new", "x").is_ok()),
+            ("outside", fs::read("/state/../outside").is_ok()),
+            ("outside through a link", fs::read("/state/up/outside").is_ok()),
+            ("root", fs::read_dir("/").is_ok()),
+        ])
+    }
+
+    fn ports(inputs: &[Setting]) -> String {
+        let connect = |key| {
+            TcpStream::connect((Ipv4Addr::LOCALHOST, number(inputs, key)))
+                .is_ok_and(|s| s.peer_addr().is_ok())
+        };
+        lines(&[
+            ("own", connect("own")),
+            ("other", connect("other")),
+            ("listen", TcpListener::bind("127.0.0.1:0").is_ok()),
+        ])
+    }
+
+    fn program(name: &str) -> Result<String, String> {
+        let args = ["--in", "{state}", "a b"].map(str::to_owned);
+        let out = programs::run(name, &args)?;
+        Ok(format!("{:?} {} {}", out.exit_code, out.stdout.trim_end(), out.stderr.trim_end()))
+    }
+
+    impl actions::Guest for Plugin {
+        fn run_action(
+            id: String,
+            service: Option<String>,
+            inputs: Vec<Setting>,
+            settings: Vec<Setting>,
+        ) -> Result<String, String> {
+            let mode = text(&inputs, "mode");
+            if let Some(name) = mode.strip_prefix("program ") {
+                return program(name);
+            }
+            match mode {
+                "files" => Ok(files()),
+                "ports" => Ok(ports(&inputs)),
+                "refuse" => Err("cannot do that".to_owned()),
+                "panic" => panic!("the action is broken"),
+                "large" => Ok("x".repeat(100 * 1024)),
+                _ => Ok(format!(
+                    "{id} for {service:?} with {} settings",
+                    settings.len()
+                )),
+            }
+        }
+    }
+
+    fn answer(what: &str, service: &str, settings: &[Setting]) -> Result<(), String> {
+        log(Level::Info, &format!("{what} {service}"));
+        if text(settings, "mode") == "no" {
+            return Err(format!("{what} {service}: no"));
+        }
+        Ok(())
+    }
+
+    /// Add one to the number in a file; from 1 when there is none.
+    fn count(file: &str) -> u32 {
+        let n = fs::read_to_string(file)
+            .ok()
+            .and_then(|t| t.parse::<u32>().ok())
+            .unwrap_or_default()
+            + 1;
+        let _ = fs::write(file, n.to_string());
+        n
+    }
+
+    impl before_start::Guest for Plugin {
+        fn before_start(service: String, settings: Vec<Setting>) -> Result<(), String> {
+            count("/state/starts");
+            let _ = fs::remove_file("/state/checks");
+            answer("start", &service, &settings)
+        }
+    }
+
+    impl after_stop::Guest for Plugin {
+        fn after_stop(service: String, settings: Vec<Setting>) -> Result<(), String> {
+            count("/state/stops");
+            answer("stop", &service, &settings)
+        }
+    }
+
+    impl health::Guest for Plugin {
+        fn check_health(service: String, settings: Vec<Setting>) -> Result<(), String> {
+            if text(&settings, "mode") == "warm-up" && count("/state/checks") < 3 {
+                return Err("still loading".to_owned());
+            }
+            answer("health", &service, &settings)
+        }
+    }
+}

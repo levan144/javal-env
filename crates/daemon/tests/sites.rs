@@ -45,6 +45,7 @@ fn fake_worker(dir: &Path, name: &str) -> ServiceSpec {
         stop_event: None,
         stop_timeout: None,
         outlive: None,
+        after_stop: false,
     }
 }
 

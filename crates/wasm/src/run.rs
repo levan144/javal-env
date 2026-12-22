@@ -1,17 +1,19 @@
 //! One call into plugin code: a fresh store with its limits, on a thread of
 //! its own.
 
-use std::sync::mpsc;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use javal_env_core::plugin::Secrets;
 use wasmtime::component::{HasSelf, Linker, ResourceTable};
 use wasmtime::{Engine, ResourceLimiter, Store, UpdateDeadline};
-use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
+use wasmtime_wasi::sockets::SocketAddrUse;
+use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxView, WasiView};
 
-use crate::bindings::javal_env::plugin::{logging, types};
+use crate::bindings::javal_env::plugin::{logging, programs, types};
 use crate::stderr::Tail;
-use crate::{Call, CodeError, Level, LogLine, MAX_LOG_LINES, MAX_MEMORY, TIME_LIMIT};
+use crate::{Access, Budget, Call, CodeError, Level, LogLine, MAX_LOG_LINES, MAX_MEMORY, Programs};
 
 /// How often running code is checked against its deadline.
 const TICK: Duration = Duration::from_millis(50);
@@ -31,31 +33,67 @@ pub struct Sandbox {
     table: ResourceTable,
     limits: Limits,
     secrets: Secrets,
+    programs: Option<Arc<dyn Programs>>,
+    budget: Budget,
     log: Vec<LogLine>,
     dropped: usize,
 }
 
 impl Sandbox {
-    fn new(stderr: Tail, secrets: Secrets) -> Self {
+    fn new(
+        stderr: Tail,
+        secrets: Secrets,
+        access: &Access,
+        budget: Budget,
+    ) -> Result<Self, String> {
         let mut table = ResourceTable::new();
         table.set_max_capacity(MAX_HANDLES);
         // The builder's defaults share nothing: no files, arguments,
         // environment or standard streams, and every address is refused.
-        let wasi = WasiCtx::builder()
-            .stderr(stderr)
-            .allow_tcp(false)
+        let mut wasi = WasiCtx::builder();
+        wasi.stderr(stderr)
+            .allow_tcp(!access.ports.is_empty())
             .allow_udp(false)
             .allow_ip_name_lookup(false)
-            .max_random_size(64 * 1024)
-            .build();
-        Self {
-            wasi,
+            .max_random_size(64 * 1024);
+        let ports = access.ports.clone();
+        wasi.socket_addr_check(move |addr, usage| {
+            let ok = may_use(&ports, addr, usage);
+            Box::pin(async move { ok })
+        });
+        let folders = [
+            (&access.state, "/state", FsPerms::ReadWrite),
+            (&access.plugin, "/plugin", FsPerms::ReadOnly),
+        ];
+        for (dir, name, perms) in folders {
+            if let Some(dir) = dir {
+                wasi.preopened_dir(dir, name, perms)
+                    .map_err(|e| format!("opening {}: {e:#}", dir.display()))?;
+            }
+        }
+        Ok(Self {
+            wasi: wasi.build(),
             table,
             limits: Limits::default(),
             secrets,
+            programs: access.programs.clone(),
+            budget,
             log: Vec::new(),
             dropped: 0,
+        })
+    }
+}
+
+/// Connections to `ports` on 127.0.0.1 and nothing else. Connecting binds a
+/// local address first, which WASI asks about as a bind to any free port;
+/// that alone lets nobody in, since listening is refused.
+fn may_use(ports: &[u16], addr: SocketAddr, usage: SocketAddrUse) -> bool {
+    match usage {
+        SocketAddrUse::TcpConnect => {
+            addr.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST) && ports.contains(&addr.port())
         }
+        SocketAddrUse::TcpBind => addr.port() == 0,
+        _ => false,
     }
 }
 
@@ -85,6 +123,24 @@ impl logging::Host for Sandbox {
             },
             text: self.secrets.one_line(&text, MAX_TEXT),
         });
+    }
+}
+
+impl programs::Host for Sandbox {
+    async fn run(
+        &mut self,
+        program: String,
+        args: Vec<String>,
+    ) -> Result<programs::Output, String> {
+        let Some(programs) = &self.programs else {
+            return Err("this hook cannot run programs".to_owned());
+        };
+        let out = programs.run(&program, &args, self.budget.left()).await?;
+        Ok(programs::Output {
+            exit_code: out.exit_code,
+            stdout: out.stdout,
+            stderr: out.stderr,
+        })
     }
 }
 
@@ -144,12 +200,13 @@ impl ResourceLimiter for Limits {
     }
 }
 
-/// Offer the sandbox's imports: WASI 0.2 (with nothing behind files and
-/// sockets) and our log.
+/// Offer the sandbox's imports: WASI 0.2 (with only what [`Access`] names
+/// behind files and sockets), our log and programs.
 pub fn link(linker: &mut Linker<Sandbox>) -> wasmtime::Result<()> {
     wasmtime_wasi::p2::add_to_linker_async(linker)?;
     types::add_to_linker::<_, HasSelf<_>>(linker, |s| s)?;
-    logging::add_to_linker::<_, HasSelf<_>>(linker, |s| s)
+    logging::add_to_linker::<_, HasSelf<_>>(linker, |s| s)?;
+    programs::add_to_linker::<_, HasSelf<_>>(linker, |s| s)
 }
 
 /// Run `f` in a fresh sandbox and wait for it. `f` returns the hook's own
@@ -161,13 +218,14 @@ pub fn link(linker: &mut Linker<Sandbox>) -> wasmtime::Result<()> {
 pub fn call<T: Send>(
     engine: &Engine,
     secrets: &Secrets,
-    deadline: Instant,
+    access: &Access,
+    budget: Budget,
     f: impl AsyncFnOnce(&mut Store<Sandbox>) -> wasmtime::Result<Result<T, String>> + Send,
 ) -> Call<T> {
     std::thread::scope(|scope| {
         let worker = std::thread::Builder::new()
             .name("plugin-code".to_owned())
-            .spawn_scoped(scope, || call_here(engine, secrets, deadline, f));
+            .spawn_scoped(scope, || call_here(engine, secrets, access, budget, f));
         match worker.map(std::thread::ScopedJoinHandle::join) {
             Ok(Ok(call)) => call,
             Ok(Err(_)) => failed("the sandbox stopped unexpectedly".to_owned()),
@@ -186,7 +244,8 @@ fn failed<T>(message: String) -> Call<T> {
 fn call_here<T>(
     engine: &Engine,
     secrets: &Secrets,
-    deadline: Instant,
+    access: &Access,
+    budget: Budget,
     f: impl AsyncFnOnce(&mut Store<Sandbox>) -> wasmtime::Result<Result<T, String>>,
 ) -> Call<T> {
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -197,7 +256,12 @@ fn call_here<T>(
         Err(e) => return failed(format!("starting the event loop: {e}")),
     };
     let stderr = Tail::default();
-    let mut store = Store::new(engine, Sandbox::new(stderr.clone(), secrets.clone()));
+    let sandbox = match Sandbox::new(stderr.clone(), secrets.clone(), access, budget) {
+        Ok(s) => s,
+        Err(e) => return failed(e),
+    };
+    let deadline = budget.deadline;
+    let mut store = Store::new(engine, sandbox);
     store.limiter(|s| &mut s.limits);
     store.set_hostcall_fuel(MAX_TRANSFER);
     // Two guards share one deadline: the ticks stop code that computes, the
@@ -213,6 +277,8 @@ fn call_here<T>(
     let result = with_ticks(engine, || {
         runtime.block_on(async { tokio::time::timeout_at(deadline.into(), f(&mut store)).await })
     });
+    // A file the plugin opened may block (a pipe, say): not waited for.
+    runtime.shutdown_background();
     let late = Instant::now() >= deadline;
     let sandbox = store.into_data();
     let mut log = sandbox.log;
@@ -230,8 +296,8 @@ fn call_here<T>(
                 m => m,
             },
         )),
-        Err(_) => Err(CodeError::Failed(too_slow())),
-        Ok(Err(_)) if late => Err(CodeError::Failed(too_slow())),
+        Err(_) => Err(CodeError::Failed(too_slow(budget))),
+        Ok(Err(_)) if late => Err(CodeError::Failed(too_slow(budget))),
         Ok(Err(e)) => Err(CodeError::Failed(crash_text(
             &e,
             sandbox.limits.refused,
@@ -242,8 +308,8 @@ fn call_here<T>(
     Call { result, log }
 }
 
-fn too_slow() -> String {
-    format!("it took longer than {} seconds", TIME_LIMIT.as_secs())
+fn too_slow(budget: Budget) -> String {
+    format!("it took longer than {} seconds", budget.limit.as_secs())
 }
 
 /// Why the code crashed: the memory limit, else what it printed (a Rust
@@ -298,5 +364,36 @@ mod tests {
         assert!(l.refused);
         assert!(l.memory_growing(0, MAX_MEMORY / 2, None).expect("ok"));
         assert!(!l.table_growing(0, 1, None).expect("ok"));
+    }
+
+    #[test]
+    fn only_own_ports_can_be_reached() {
+        let at = |a: &str| a.parse::<SocketAddr>().expect("address");
+        let connect = |a: &str| may_use(&[2121], at(a), SocketAddrUse::TcpConnect);
+        assert!(connect("127.0.0.1:2121"));
+        for other in [
+            "127.0.0.1:80",
+            "127.0.0.2:2121",
+            "[::1]:2121",
+            "10.0.0.1:2121",
+        ] {
+            assert!(!connect(other), "{other}");
+        }
+        assert!(may_use(&[2121], at("0.0.0.0:0"), SocketAddrUse::TcpBind));
+        assert!(!may_use(
+            &[2121],
+            at("127.0.0.1:2121"),
+            SocketAddrUse::TcpBind
+        ));
+        assert!(!may_use(
+            &[2121],
+            at("127.0.0.1:2121"),
+            SocketAddrUse::TcpListen
+        ));
+        assert!(!may_use(
+            &[2121],
+            at("127.0.0.1:2121"),
+            SocketAddrUse::UdpSend
+        ));
     }
 }

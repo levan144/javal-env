@@ -46,6 +46,7 @@ fn fake_spec(dir: &Path, name: &str) -> ServiceSpec {
         stop_event: None,
         stop_timeout: None,
         outlive: None,
+        after_stop: false,
     }
 }
 

@@ -229,6 +229,10 @@ export interface PluginPermissions {
   web?: string[];
   /** Hooks its own sandboxed code runs for. */
   code?: string[];
+  /** Programs that code may run. */
+  code_programs?: string[];
+  /** That code may connect to the plugin's own ports. */
+  code_connects?: boolean;
 }
 
 /** An installed plugin (`plugins.list`). */

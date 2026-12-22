@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use javal_env_core::config::Config;
 use javal_env_core::module::{
-    Catalog, Launcher, Manifest, Origin, ServiceTemplate, expand_arg, is_script_safe_arg,
+    Catalog, CodeHook, Launcher, Manifest, Origin, ServiceTemplate, expand_arg, is_script_safe_arg,
 };
 use javal_env_core::paths::Paths;
 use javal_env_core::resolve::{find_executable, find_program};
@@ -101,7 +101,7 @@ pub async fn adopt_running(paths: &Paths, sup: &Supervisor) -> Vec<String> {
 
 /// Where a service that outlives the daemon keeps its run record.
 pub fn run_record_path(paths: &Paths, service: &str) -> PathBuf {
-    state_dir(paths, service).join("run.json")
+    paths.records_dir().join(format!("{service}.json"))
 }
 
 pub fn log_path(paths: &Paths, service: &str) -> PathBuf {
@@ -452,6 +452,7 @@ pub fn prepare_with_notes(paths: &Paths, name: &str) -> Result<(ServiceSpec, Vec
     render_files(paths, m, t, &version_dir, &state, &logs)?;
     let env = service_env(t, &version_dir, &state, &logs);
     run_init_steps(m, t, &version_dir, &state, &logs, &env)?;
+    crate::plugin_code::before_start(paths, m, t, &version_dir)?;
     let expand = |args: &[String]| -> Vec<String> {
         args.iter()
             .map(|a| expand_arg(a, &version_dir, &state, &logs))
@@ -480,6 +481,7 @@ pub fn prepare_with_notes(paths: &Paths, name: &str) -> Result<(ServiceSpec, Vec
         stop_timeout: t.stop_timeout_secs.map(std::time::Duration::from_secs),
         outlive: (t.outlive && crate::process::OUTLIVE_SUPPORTED)
             .then(|| run_record_path(paths, &t.name)),
+        after_stop: crate::plugin_code::has_hook(m, CodeHook::AfterStop),
     };
     Ok((spec, notes))
 }
@@ -515,11 +517,12 @@ fn render_files(
         files.push((f.dest.clone(), text));
     }
     let generated = crate::plugin_code::render(paths, dir, m, t, &log_path(paths, &t.name))?;
-    remove_old_generated(state, t, &generated)?;
+    remove_old_generated(state, &generated_record_path(paths, &t.name), t, &generated)?;
     files.extend(generated.into_iter().map(|g| (g.dest, g.text)));
     for (dest, text) in files {
         let text = expand_arg(&text, version_dir, state, logs);
         let dest = state_path(state, &dest);
+        check_no_links(state, &dest)?;
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| InstallError::Failed(format!("creating {}: {e}", parent.display())))?;
@@ -530,20 +533,36 @@ fn render_files(
     Ok(())
 }
 
-/// Paths the plugin's code made last time, one per line. Its own files can
-/// not take this name: they never start with a dot.
-const GENERATED_RECORD: &str = ".generated-files";
+/// Where the paths the plugin's code made last time are kept, one per line.
+pub fn generated_record_path(paths: &Paths, service: &str) -> PathBuf {
+    paths.records_dir().join(format!("{service}.files"))
+}
+
+/// Refuse to write to or delete `path` through a link inside the state
+/// folder: plugin code can make links there, and a link could lead this
+/// daemon, which is not in the sandbox, anywhere.
+fn check_no_links(state: &Path, path: &Path) -> Result<()> {
+    for p in path.ancestors().take_while(|p| *p != state) {
+        if fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink()) {
+            return Err(InstallError::Failed(format!(
+                "{} is a link; Javal Env does not write through links",
+                p.display()
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// Delete files the plugin's code made for an earlier start and no longer
 /// makes, so a config folder read with a wildcard holds no leftovers, and
 /// record the ones it makes now.
 fn remove_old_generated(
     state: &Path,
+    record: &Path,
     t: &ServiceTemplate,
     now: &[crate::plugin_code::Generated],
 ) -> Result<()> {
-    let record = state.join(GENERATED_RECORD);
-    let old = match fs::read_to_string(&record) {
+    let old = match fs::read_to_string(record) {
         Ok(text) => text,
         Err(_) if now.is_empty() => return Ok(()),
         Err(_) => String::new(),
@@ -554,6 +573,7 @@ fn remove_old_generated(
         let gone = !now.iter().any(|g| g.dest.eq_ignore_ascii_case(path));
         if gone && javal_env_core::plugin::check_generated(t, path, "").is_ok() {
             let path = state_path(state, path);
+            check_no_links(state, &path)?;
             match fs::remove_file(&path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                     return Err(InstallError::Failed(format!(
@@ -566,7 +586,11 @@ fn remove_old_generated(
         }
     }
     let list: String = now.iter().map(|g| format!("{}\n", g.dest)).collect();
-    fs::write(&record, list)
+    if let Some(dir) = record.parent() {
+        fs::create_dir_all(dir)
+            .map_err(|e| InstallError::Failed(format!("creating {}: {e}", dir.display())))?;
+    }
+    fs::write(record, list)
         .map_err(|e| InstallError::Failed(format!("writing {}: {e}", record.display())))
 }
 
@@ -642,6 +666,7 @@ fn run_init_steps(
         if creates.exists() {
             continue;
         }
+        check_no_links(state, &creates)?;
         let program = find_program(version_dir, &step.binary, step.launcher).ok_or_else(|| {
             InstallError::NotFound(format!(
                 "{} has no `{}` {} for its setup",
@@ -661,6 +686,7 @@ fn run_init_steps(
             .unwrap_or(javal_env_core::module::INIT_DEFAULT_TIMEOUT_SECS);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
         let log = state.join("logs").join("init.log");
+        check_no_links(state, &log)?;
         run_bounded_for(&program, &args, env, state, &log, None, deadline, secs).map_err(|e| {
             InstallError::Failed(format!(
                 "{} setup step {} failed: {} (see {})",
@@ -1390,6 +1416,25 @@ pub fn of_module(paths: &Paths, id: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_written_through_links() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let state = tmp.path().join("state");
+        fs::create_dir_all(state.join("conf")).expect("mkdir");
+        std::os::unix::fs::symlink("../..", state.join("conf/up")).expect("link");
+        std::os::unix::fs::symlink("nowhere", state.join("conf/dangling")).expect("link");
+        check_no_links(&state, &state.join("conf/a.conf")).expect("a plain path");
+        for bad in ["conf/up/a.conf", "conf/up", "conf/dangling"] {
+            let e = check_no_links(&state, &state.join(bad)).expect_err(bad);
+            assert!(e.to_string().contains("is a link"), "{e}");
+        }
+        // A data folder that is itself behind a link is the user's choice.
+        std::os::unix::fs::symlink(&state, tmp.path().join("moved")).expect("link");
+        let moved = tmp.path().join("moved");
+        check_no_links(&moved, &moved.join("conf/a.conf")).expect("above the state folder");
+    }
 
     #[test]
     fn mariadb_spec_and_config() {

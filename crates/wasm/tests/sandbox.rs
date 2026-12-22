@@ -4,12 +4,16 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use javal_env_core::module::CodeHook;
 use javal_env_core::plugin::SettingValue;
-use javal_env_wasm::{Call, CodeError, GeneratedFile, Level, MAX_LOG_LINES, PluginCode, deadline};
+use javal_env_wasm::{
+    Access, Budget, Call, CodeError, GeneratedFile, Level, MAX_LOG_LINES, PluginCode,
+    ProgramOutput, Programs, Running, TIME_LIMIT,
+};
 
 fn guest() -> &'static [u8] {
     static WASM: OnceLock<Vec<u8>> = OnceLock::new();
@@ -31,7 +35,7 @@ fn text(key: &str, value: &str) -> (String, SettingValue) {
 }
 
 fn render(mode: &str) -> Call<Vec<GeneratedFile>> {
-    code().render_files("web", &[text("mode", mode)], deadline())
+    code().render_files("web", &[text("mode", mode)], Budget::new(TIME_LIMIT))
 }
 
 fn failure(mode: &str) -> String {
@@ -54,7 +58,7 @@ fn settings_go_in_and_files_come_out() {
         ("tls".to_owned(), SettingValue::Bool(false)),
         ("users".to_owned(), SettingValue::List(vec![user])),
     ];
-    let call = code().render_files("web", &settings, deadline());
+    let call = code().render_files("web", &settings, Budget::new(TIME_LIMIT));
     let files = call.result.expect("render");
     assert_eq!(files[0].path, "{state}/conf/main.conf");
     assert_eq!(files[0].content, "root {state}/www\nfor web\n");
@@ -71,12 +75,12 @@ fn settings_go_in_and_files_come_out() {
 fn settings_are_accepted_or_refused() {
     let code = code();
     assert_eq!(
-        code.validate_settings(&[text("mode", "")], deadline())
+        code.validate_settings(&[text("mode", "")], Budget::new(TIME_LIMIT))
             .result,
         Ok(())
     );
     assert_eq!(
-        code.validate_settings(&[text("mode", "invalid")], deadline())
+        code.validate_settings(&[text("mode", "invalid")], Budget::new(TIME_LIMIT))
             .result,
         Err(CodeError::Refused("mode cannot be `invalid`".to_owned()))
     );
@@ -101,7 +105,7 @@ fn endless_work_and_endless_waits_are_stopped() {
     let code = code();
     for mode in ["loop", "sleep"] {
         let started = Instant::now();
-        let call = code.render_files("web", &[text("mode", mode)], deadline());
+        let call = code.render_files("web", &[text("mode", mode)], Budget::new(TIME_LIMIT));
         assert_eq!(
             call.result,
             Err(CodeError::Failed(
@@ -115,10 +119,10 @@ fn endless_work_and_endless_waits_are_stopped() {
 }
 
 #[test]
-fn calls_can_share_a_deadline() {
+fn calls_can_share_a_budget() {
     let code = code();
     let started = Instant::now();
-    let soon = started + Duration::from_millis(500);
+    let soon = Budget::new(Duration::from_millis(500));
     for _ in 0..4 {
         let call = code.render_files("web", &[text("mode", "loop")], soon);
         assert!(call.result.is_err());
@@ -199,4 +203,146 @@ fn compiled_code_is_cached() {
     let started = Instant::now();
     PluginCode::load(guest(), dir.path()).expect("second load");
     eprintln!("cached load took {:?}", started.elapsed());
+}
+
+/// Answers with what it was asked; `hang` never answers.
+#[derive(Default)]
+struct Fake {
+    ended: Arc<AtomicBool>,
+}
+
+struct SetOnDrop(Arc<AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Programs for Fake {
+    fn run<'a>(&'a self, program: &'a str, args: &'a [String], limit: Duration) -> Running<'a> {
+        Box::pin(async move {
+            assert!(limit <= TIME_LIMIT);
+            match program {
+                "tool" => Ok(ProgramOutput {
+                    exit_code: Some(3),
+                    stdout: args.join("|"),
+                    stderr: "hm".to_owned(),
+                }),
+                "hang" => {
+                    let _ended = SetOnDrop(self.ended.clone());
+                    std::future::pending().await
+                }
+                _ => Err(format!("no {program} here")),
+            }
+        })
+    }
+}
+
+fn act(mode: &str, access: &Access, budget: Budget) -> Call<Result<String, String>> {
+    let inputs = [text("mode", mode)];
+    code().run_action("do", Some("web"), &inputs, &[], access, budget)
+}
+
+#[test]
+fn hooks_with_access_reach_their_folders_and_nothing_else() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (state, plugin) = (tmp.path().join("state"), tmp.path().join("plugin"));
+    for d in [&state, &plugin] {
+        std::fs::create_dir(d).expect("mkdir");
+    }
+    std::fs::write(tmp.path().join("outside"), "x").expect("write");
+    std::fs::write(plugin.join("plugin.toml"), "api = 1").expect("write");
+    let access = Access {
+        state: Some(state.clone()),
+        plugin: Some(plugin.clone()),
+        ..Access::default()
+    };
+    let out = act("files", &access, Budget::new(TIME_LIMIT))
+        .result
+        .expect("no crash")
+        .expect("worked");
+    assert_eq!(
+        out,
+        "own file: YES\nplugin.toml: YES\nchange the plugin: no\noutside: no\n\
+         outside through a link: no\nroot: no\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(state.join("data/version")).expect("written"),
+        "2"
+    );
+    assert_eq!(std::fs::read_dir(&plugin).expect("read").count(), 1);
+    // Without access the same code finds nothing.
+    let out = act("files", &Access::default(), Budget::new(TIME_LIMIT));
+    let out = out.result.expect("no crash").expect("worked");
+    assert!(!out.contains("YES"), "{out}");
+}
+
+#[test]
+fn only_own_ports_answer() {
+    let own = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let other = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = |l: &std::net::TcpListener| l.local_addr().expect("address").port();
+    let inputs = [
+        text("mode", "ports"),
+        ("own".to_owned(), SettingValue::Int(port(&own).into())),
+        ("other".to_owned(), SettingValue::Int(port(&other).into())),
+    ];
+    let ask = |ports: Vec<u16>| {
+        let access = Access {
+            ports,
+            ..Access::default()
+        };
+        let budget = Budget::new(TIME_LIMIT);
+        code()
+            .run_action("do", None, &inputs, &[], &access, budget)
+            .result
+            .expect("no crash")
+            .expect("worked")
+    };
+    assert_eq!(ask(vec![port(&own)]), "own: YES\nother: no\nlisten: no\n");
+    assert_eq!(ask(Vec::new()), "own: no\nother: no\nlisten: no\n");
+}
+
+#[test]
+fn programs_run_through_the_caller() {
+    let fake = Fake::default();
+    let ended = fake.ended.clone();
+    let access = Access {
+        programs: Some(Arc::new(fake)),
+        ..Access::default()
+    };
+    let ask = |mode: &str, limit| act(mode, &access, Budget::new(limit)).result;
+    assert_eq!(
+        ask("program tool", TIME_LIMIT),
+        Ok(Ok("Some(3) --in|{state}|a b hm".to_owned()))
+    );
+    assert_eq!(
+        ask("program other", TIME_LIMIT),
+        Ok(Err("no other here".to_owned()))
+    );
+    // Giving up on the plugin also ends its program.
+    let e = ask("program hang", Duration::from_secs(1)).expect_err("too slow");
+    assert!(e.to_string().contains("longer than 1 seconds"), "{e}");
+    assert!(ended.load(Ordering::SeqCst));
+    let e = act("program tool", &Access::default(), Budget::new(TIME_LIMIT));
+    let e = e.result.expect("no crash").expect_err("nothing to run");
+    assert_eq!(e, "this hook cannot run programs");
+}
+
+#[test]
+fn start_stop_and_health_hooks_answer() {
+    let code = code();
+    let ask = |mode: &str| {
+        let settings = [text("mode", mode)];
+        let (a, b) = (Access::default(), Budget::new(TIME_LIMIT));
+        [
+            code.before_start("web", &settings, &a, b).result,
+            code.after_stop("web", &settings, &a, b).result,
+            code.check_health("web", &settings, &a, b).result,
+        ]
+    };
+    assert_eq!(ask(""), [Ok(()), Ok(()), Ok(())]);
+    let no = |what: &str| Err(CodeError::Refused(format!("{what} web: no")));
+    assert_eq!(ask("no"), [no("start"), no("stop"), no("health")]);
 }

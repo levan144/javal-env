@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use javal_env_daemon::supervisor::{
-    RunRecord, ServiceSpec, Status, SuperviseError, Supervisor, live_record, tail,
+    AfterStop, RunRecord, ServiceSpec, Status, SuperviseError, Supervisor, live_record, tail,
 };
 
 const FAKE_ENV: &str = "JAVAL_ENV_TEST_FAKE";
@@ -48,6 +48,7 @@ fn spec(dir: &Path, name: &str, mode: &str, ports: Vec<u16>) -> ServiceSpec {
         stop_event: None,
         stop_timeout: None,
         outlive: None,
+        after_stop: false,
     }
 }
 
@@ -231,6 +232,39 @@ async fn status_changes_are_announced() {
     assert_eq!(rx.recv().await.expect("stopped"), "ev");
     assert_eq!(sup.status("ev").await, Status::Stopped);
     assert!(sup.usage().await.is_empty());
+}
+
+#[tokio::test]
+async fn after_stop_is_called_once_the_service_ended() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (tx, mut called) = tokio::sync::mpsc::unbounded_channel();
+    let hook = AfterStop::new(move |spec| {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            tx.send(spec.name).expect("test is listening");
+        })
+    });
+    let sup = Supervisor::new(Duration::from_millis(10), Duration::from_secs(2)).after_stop(hook);
+    let with_hook = |name: &str, mode: &str| ServiceSpec {
+        after_stop: true,
+        ..spec(dir.path(), name, mode, vec![])
+    };
+    // It is done before the service counts as stopped.
+    sup.start(with_hook("web", "run")).await.expect("start");
+    assert!(called.try_recv().is_err());
+    sup.stop("web").await;
+    assert_eq!(called.try_recv().expect("called"), "web");
+    // Once for a service given up on, not for each crash.
+    sup.start(with_hook("bad", "crash")).await.expect("start");
+    wait_for(&sup, "bad", "failed").await;
+    assert_eq!(called.try_recv().expect("called"), "bad");
+    // Only for services that ask for it.
+    sup.start(spec(dir.path(), "plain", "run", vec![]))
+        .await
+        .expect("start");
+    sup.stop("plain").await;
+    assert!(called.try_recv().is_err());
 }
 
 fn kill_pid(pid: u32) {

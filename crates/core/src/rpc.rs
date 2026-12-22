@@ -407,10 +407,16 @@ pub struct PluginPermissions {
     /// Host names its web pages get through the front proxy (`[[web]]`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub web: Vec<String>,
-    /// Hooks its own code (`plugin.wasm`) runs for, in a sandbox without
-    /// files, network or programs.
+    /// Hooks its own code (`plugin.wasm`) runs for, in a sandbox that reaches
+    /// no files but its services' folders.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub code: Vec<String>,
+    /// Programs from its tool that its code may run.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub code_programs: Vec<String>,
+    /// Its code may connect to its services' ports.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub code_connects: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

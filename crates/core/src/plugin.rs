@@ -51,8 +51,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::module::{
-    BUILTIN_PREFIX, Catalog, CodeHook, LocalText, Manifest, ModuleError, Origin, ServiceTemplate,
-    binds_everywhere,
+    BUILTIN_PREFIX, Catalog, CodeDef, CodeHook, LocalText, Manifest, ModuleError, Origin,
+    ServiceTemplate, binds_everywhere,
 };
 use crate::paths::Paths;
 use crate::registry::current_platform;
@@ -650,6 +650,15 @@ pub fn check_plugin_rules(m: &Manifest) -> Result<(), String> {
 
 /// Rules for a `[code]` block: hooks named once, each with something to do.
 fn check_code(m: &Manifest) -> Result<(), String> {
+    let runs_actions = |c: &CodeDef| c.hooks.contains(&CodeHook::RunAction);
+    if let Some(a) = m.actions.iter().find(|a| a.code)
+        && !m.code.as_ref().is_some_and(runs_actions)
+    {
+        return Err(format!(
+            "action `{}` has `code = true`, but [code] does not list the hook `run-action`",
+            a.id
+        ));
+    }
     let Some(code) = &m.code else {
         return Ok(());
     };
@@ -660,15 +669,34 @@ fn check_code(m: &Manifest) -> Result<(), String> {
         if code.hooks[..i].contains(h) {
             return Err(format!("[code] lists the hook `{}` twice", h.name()));
         }
-        let missing = match h {
-            CodeHook::RenderFiles if m.services.is_empty() => "services",
-            CodeHook::ValidateSettings if m.settings.is_empty() => "settings",
-            _ => continue,
+        let code_actions = m.actions.iter().any(|a| a.code);
+        let (something, missing) = match h {
+            CodeHook::ValidateSettings => (!m.settings.is_empty(), "settings"),
+            CodeHook::RunAction => (code_actions, "actions with `code = true`"),
+            _ => (!m.services.is_empty(), "services"),
         };
+        if something {
+            continue;
+        }
         return Err(format!(
             "[code] lists the hook `{}`, but the plugin has no {missing}",
             h.name()
         ));
+    }
+    if let Some(p) = code
+        .programs
+        .iter()
+        .find(|p| !crate::registry::is_valid_name(p) || p.contains('.'))
+    {
+        return Err(format!("[code] program `{p}` must be a plain program name"));
+    }
+    let uses_access = code.hooks.iter().any(|h| h.has_access());
+    if (code.connect || !code.programs.is_empty()) && !uses_access {
+        return Err(
+            "[code] has `programs` or `connect`, but render-files and validate-settings cannot \
+             use them"
+                .to_owned(),
+        );
     }
     Ok(())
 }
@@ -1112,6 +1140,8 @@ pub fn permissions(m: &Manifest) -> crate::rpc::PluginPermissions {
             .flat_map(|c| &c.hooks)
             .map(|h| h.name().to_owned())
             .collect(),
+        code_programs: m.code.iter().flat_map(|c| c.programs.clone()).collect(),
+        code_connects: m.code.as_ref().is_some_and(|c| c.connect),
     }
 }
 
@@ -1561,6 +1591,56 @@ choices = ["read", "write"]
         let e =
             plugin(&bare.replace("render-files", "validate-settings")).expect_err("no settings");
         assert!(e.to_string().contains("has no settings"), "{e}");
+    }
+
+    #[test]
+    fn code_says_what_it_may_touch() {
+        let with = |code: &str| {
+            plugin(&MAILPIT.replace("[description]", &format!("[code]\n{code}\n[description]")))
+        };
+        let m = with(
+            "hooks = [\"before-start\", \"after-stop\", \"health\"]\nprograms = [\"mailpit\"]\n\
+             connect = true",
+        )
+        .expect("valid");
+        let p = permissions(&m);
+        assert_eq!(p.code, ["before-start", "after-stop", "health"]);
+        assert_eq!(p.code_programs, ["mailpit"]);
+        assert!(p.code_connects);
+        for (code, why) in [
+            (
+                "hooks = [\"health\"]\nprograms = [\"../sh\"]",
+                "plain program name",
+            ),
+            (
+                "hooks = [\"render-files\"]\nconnect = true",
+                "cannot use them",
+            ),
+            ("hooks = [\"run-action\"]", "no actions with `code = true`"),
+        ] {
+            let e = with(code).expect_err(code).to_string();
+            assert!(e.contains(why), "{e}");
+        }
+    }
+
+    #[test]
+    fn code_actions_have_no_program() {
+        let with = |code: &str, action: &str| {
+            let text = MAILPIT.replace("[description]", &format!("{code}\n[description]"));
+            plugin(&format!("{text}\n[[actions]]\nid = \"do\"\n{action}\n"))
+        };
+        let hook = "[code]\nhooks = [\"run-action\"]";
+        let m = with(hook, "code = true").expect("valid");
+        assert_eq!(permissions(&m).actions, ["do"]);
+        for (code, action, why) in [
+            (hook, "code = true\nbinary = \"mailpit\"", "cannot have"),
+            (hook, "code = true\nargs = [\"x\"]", "cannot have"),
+            ("", "code = true", "does not list the hook `run-action`"),
+            ("", "", "plain program name"),
+        ] {
+            let e = with(code, action).expect_err(action).to_string();
+            assert!(e.contains(why), "{e}");
+        }
     }
 
     #[test]
