@@ -15,12 +15,17 @@ The official plugins in [`plugins/`](../plugins) are working examples:
 ## Quick start
 
 ```sh
-mkdir my-plugin && cd my-plugin    # write plugin.toml (below)
+jve plugin new dev.example.mything # a folder `mything` to start from
+cd mything                         # edit plugin.toml (below)
 jve plugin lint                    # check it, as the registry would
 jve plugin install --dev .         # install it unsigned, for testing
 jve plugin settings dev.example.mything
 jve start mything
 ```
+
+`jve plugin new dev.example.mything --code` starts a plugin with [code of its own](#code): the
+plugin in `plugin/`, a Rust project in `code/` that uses every hook, and a README with the
+build commands.
 
 Change the folder and run `jve plugin install --dev .` again to update it.
 
@@ -185,7 +190,8 @@ hooks = ["render-files", "validate-settings"]
 | `run-action` | when the user runs an [action](#actions) with `code = true` | text to show, or an error |
 
 The interface is [`plugin.wit`](../crates/wasm/wit/plugin.wit) (`javal-env:plugin@1.0.0`).
-In Rust, with the `wit-bindgen` crate, `crate-type = ["cdylib"]` and a copy of that file in
+`jve plugin new <id> --code` writes a Rust project with all hooks to start from; its source is
+[here](../crates/cli/templates/plugin-code/code/src/lib.rs). By hand, with the `wit-bindgen` crate, `crate-type = ["cdylib"]` and a copy of that file in
 `wit/`:
 
 ```rust

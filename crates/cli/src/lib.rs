@@ -3,6 +3,7 @@
 #![deny(unsafe_code)]
 
 mod pack;
+mod scaffold;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -233,6 +234,18 @@ enum PluginCmd {
     Source {
         #[command(subcommand)]
         action: SourceCmd,
+    },
+    /// Start a plugin of your own: writes a folder with a working manifest.
+    New {
+        /// Id of the plugin: a reverse domain of yours, e.g.
+        /// `dev.example.mything`.
+        id: String,
+        /// Folder to create; the last part of the id if omitted.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Also write a Rust project for code of its own (`plugin.wasm`).
+        #[arg(long)]
+        code: bool,
     },
     /// Zip a plugin folder for a registry and print its index entry.
     Pack {
@@ -1298,6 +1311,30 @@ async fn plugin_cmd(
                         }
                     );
                 }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        PluginCmd::New { id, dir, code } => {
+            let dir = scaffold::create(&id, dir.as_deref(), code)?;
+            if json {
+                let plugin = if code {
+                    dir.join("plugin")
+                } else {
+                    dir.clone()
+                };
+                println!(
+                    "{}",
+                    serde_json::json!({ "dir": dir.display().to_string(), "plugin": plugin.display().to_string() })
+                );
+            } else if code {
+                println!("created {}", dir.display());
+                println!("build its code as its README.md says, then install it");
+            } else {
+                println!("created {}", dir.display());
+                println!(
+                    "edit plugin.toml, then run `jve plugin lint` and \
+                     `jve plugin install --dev .` there"
+                );
             }
             Ok(ExitCode::SUCCESS)
         }

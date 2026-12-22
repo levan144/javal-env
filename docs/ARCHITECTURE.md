@@ -337,6 +337,9 @@ out. The file is part of the package, so its hash is signed like the templates.
   keys by content, compiler settings and version and trims itself. Engine and code are
   dropped after each use, so nothing stays in memory. The daemon's cargo feature `wasm` (on
   by default) leaves all of it out; such a build refuses plugins with code.
+- **Starting point:** `jve plugin new <id> [--code]` only writes files, so it needs no daemon.
+  Its templates are in `crates/cli/templates`; a test builds the generated code and runs every
+  hook in the sandbox, so template and interface cannot drift apart.
 - **Logs and errors** from the code are cut to one line, and values of secret settings are
   blanked in them before anything is cut, since AI clients below full access can read both.
 

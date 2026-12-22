@@ -1,0 +1,64 @@
+# All fields: https://github.com/levan144/javal-env/blob/main/docs/PLUGINS.md
+api = 1
+id = "dev.example.mything"
+name = "My Thing"
+version = "0.1.0"
+# Registry tool whose versions this plugin runs.
+tool = "mything"
+# language, web-server, database, web-app, tool, cache, mail, storage, search,
+# queue or other
+category = "other"
+# Commands to add to the PATH, such as ["mything"].
+binaries = []
+
+[description]
+en = "One sentence on what it does."
+
+# What plugin.wasm (built from ../code) does. Remove the hooks you do not need,
+# here and in the code.
+[code]
+hooks = [
+    "validate-settings",
+    "render-files",
+    "before-start",
+    "health",
+    "after-stop",
+    "run-action",
+]
+# May connect to the ports below on 127.0.0.1.
+connect = true
+# Programs of the tool that the code may run, such as ["mything"].
+programs = []
+
+[settings.port]
+type = "port"
+label = "Port"
+default = 7070
+
+[settings.users]
+type = "list"
+label = "Users"
+default = []
+
+[settings.users.fields.name]
+type = "string"
+label = "Name"
+default = ""
+required = true
+
+[settings.users.fields.password]
+type = "secret"
+label = "Password"
+default = ""
+
+[[services]]
+name = "mything"
+# Program in the tool's folder, or in its bin/.
+binary = "mything"
+args = ["--listen", "127.0.0.1:{settings.port}", "--users", "{state}/conf/users.conf"]
+ports = ["{settings.port}"]
+
+[[actions]]
+id = "info"
+label = "Show data format"
+code = true
