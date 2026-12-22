@@ -862,7 +862,8 @@ Database files only move forward (`service_version.rs`). PostgreSQL needs the ma
 `data/.javal-env-version` (`ServiceInfo.data_version`): it stays on that release (the first
 two numbers) until the choice names another, so installing a newer one or removing the old
 one never upgrades data by itself, and an older release is refused. The first start on a
-newer release runs `mariadb-upgrade --upgrade-system-tables`. Database plugins are not
+newer release runs `mariadb-upgrade --upgrade-system-tables`; the note's second line is the
+version those tables are for, so a failed update is tried again on the next start. Database plugins are not
 covered: their code can put links into the folder that the daemon must not follow.
 
 ## HTTPS (local CA)

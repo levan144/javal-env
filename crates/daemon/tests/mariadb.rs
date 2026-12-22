@@ -115,6 +115,10 @@ fn fake_client() -> ! {
 /// `mariadb-upgrade`: keep its arguments next to it.
 fn fake_upgrade() -> ! {
     let exe = std::env::current_exe().expect("exe");
+    if std::env::var_os("MYSQL_PWD").is_none() {
+        eprintln!("access denied");
+        std::process::exit(1);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     std::fs::write(exe.with_file_name("upgrade.log"), args.join(" ")).expect("log");
     std::process::exit(0);
@@ -264,6 +268,10 @@ async fn other_versions(state: &State, paths: &Paths, svc: &Path) {
     assert_eq!(old.version.as_deref(), Some("11.4.4"));
     assert!(!newer.join("upgrade.log").exists());
 
+    // Without the password the system tables cannot follow yet.
+    let password = svc.join("password");
+    let kept = std::fs::read(&password).expect("password");
+    std::fs::remove_file(&password).expect("hide");
     let new = info(
         admin(
             state,
@@ -272,6 +280,11 @@ async fn other_versions(state: &State, paths: &Paths, svc: &Path) {
         )
         .await,
     );
+    let problem = new.message.expect("told");
+    assert!(problem.contains("access denied"), "{problem}");
+    std::fs::write(&password, kept).expect("show");
+    let new = info(call(state, method::SERVICES_RESTART).await);
+    assert_eq!(new.message, None);
     assert_eq!(new.status, "running", "{new:?}");
     assert_eq!(new.version.as_deref(), Some("11.8.2"));
     assert_eq!(new.chosen_version.as_deref(), Some("11.8"));

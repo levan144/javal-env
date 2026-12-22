@@ -1158,6 +1158,7 @@ async fn run_service_action(
                 .is_ok_and(|pages| pages.iter().any(|p| p.service == owned))
         };
         if action != method::SERVICES_START {
+            note_running(state, name).await;
             state.supervisor.stop(name).await;
             // A restart lines the pools and the proxy up when it starts again.
             if action == method::SERVICES_STOP {
@@ -1285,7 +1286,7 @@ async fn run_service_action(
             if let Some(version) = version
                 && matches!(state.supervisor.status(name).await, Status::Running { .. })
             {
-                problems.extend(note_data_version(state, name, version).await);
+                problems.extend(finish_move(state, name, version).await);
             }
             let mut info = services::get(&state.paths, &state.supervisor, name)
                 .await
@@ -1770,24 +1771,56 @@ fn dir_name(dir: &std::path::Path) -> Option<String> {
     dir.file_name().map(|n| n.to_string_lossy().into_owned())
 }
 
-/// A server came up on its data: finish a move to a newer release, and note
-/// the version. Returns what went wrong.
-async fn note_data_version(state: &State, name: &str, version: String) -> Option<String> {
+/// `version` of a server came up on its data: update the system tables of an
+/// older release, and note the version. Returns what went wrong.
+async fn finish_move(state: &State, name: &str, version: String) -> Option<String> {
     let (paths, owned, now) = (state.paths.clone(), name.to_owned(), version.clone());
-    let moved = blocking(move || service_version::moved_up_from(&paths, &owned, &now)).await;
-    let upgraded = match moved {
+    let updated = match blocking(move || service_version::old_tables(&paths, &owned, &now)).await {
+        Ok(None) => Ok(()),
         Ok(Some(from)) => {
-            info!(service = %name, %from, to = %version, "database moved to a newer release");
+            info!(service = %name, %from, to = %version, "updating the system tables");
             dbadmin::upgrade_system_tables(&state.paths, &state.supervisor, name)
                 .await
-                .map_err(rpc_err)
+                .map_err(|e| format!("its system tables are still those of {from}: {e}; the next start tries again"))
         }
-        Ok(None) => Ok(()),
-        Err(e) => Err(e),
+        Err(e) => Err(e.message),
     };
+    let noted = note_version(state, name, version, updated.is_ok()).await;
+    let problem = updated.and(noted).err();
+    if let Some(p) = &problem {
+        warn!(service = %name, problem = %p, "database version");
+    }
+    problem
+}
+
+/// Note the version a running service has on its data, whichever way it came
+/// up: by itself after a crash, or before this daemon started.
+async fn note_running(state: &State, name: &str) {
+    if matches!(state.supervisor.status(name).await, Status::Running { .. })
+        && let Some(spec) = state.supervisor.active_spec(name).await
+        && let Some(version) = spec.version_dir.as_deref().and_then(dir_name)
+        && let Err(problem) = note_version(state, name, version, false).await
+    {
+        warn!(service = %name, %problem, "database version");
+    }
+}
+
+async fn note_version(
+    state: &State,
+    name: &str,
+    version: String,
+    tables_done: bool,
+) -> Result<(), String> {
     let (paths, owned) = (state.paths.clone(), name.to_owned());
-    let noted = blocking(move || service_version::note_used(&paths, &owned, &version)).await;
-    upgraded.and(noted).err().map(|e| e.message)
+    let changed =
+        blocking(move || service_version::note_used(&paths, &owned, &version, tables_done))
+            .await
+            .map_err(|e| e.message)?;
+    if changed {
+        // Clients ask before they move data to a newer release.
+        state.supervisor.notify(name);
+    }
+    Ok(())
 }
 
 /// `services.set_version`: save the choice, and move a running service to it.
@@ -1798,6 +1831,7 @@ async fn set_service_version(
 ) -> Result<javal_env_core::rpc::ServiceInfo, RpcError> {
     let guard = state.changes.lock().await;
     let (paths, service) = (state.paths.clone(), p.service.clone());
+    note_running(state, &service).await;
     blocking(move || service_version::set(&paths, &p)).await?;
     // Clients show the choice, also of a service whose status stays.
     state.supervisor.notify(&service);

@@ -91,36 +91,72 @@ pub(crate) fn set(paths: &Paths, p: &ServiceVersionParams) -> Result<()> {
     Ok(())
 }
 
+/// What [`note_used`] wrote: the newest version that used the data, and the
+/// one its system tables are for (older when their update failed).
+struct Note {
+    used: Version,
+    tables: Version,
+}
+
+fn read_note(paths: &Paths, m: &Manifest, t: &ServiceTemplate) -> Option<Note> {
+    let text = fs::read_to_string(note_file(paths, m, t)?).ok()?;
+    let mut lines = text.lines();
+    let used = Version::parse(lines.next()?)?;
+    let tables = lines.next().and_then(Version::parse);
+    Some(Note {
+        tables: tables.unwrap_or_else(|| used.clone()),
+        used,
+    })
+}
+
 /// The newest version that used the data of a built-in database, as noted.
 pub(crate) fn data_version(paths: &Paths, m: &Manifest, t: &ServiceTemplate) -> Option<Version> {
-    Version::parse(&fs::read_to_string(note_file(paths, m, t)?).ok()?)
+    read_note(paths, m, t).map(|n| n.used)
 }
 
-/// [`data_version`] of `service` when `version` is of a newer release: its
-/// first start on this data.
-pub(crate) fn moved_up_from(paths: &Paths, service: &str, version: &str) -> Result<Option<String>> {
+/// The version that the system tables of `service` are for, when `version`
+/// is of a newer release and has to update them.
+pub(crate) fn old_tables(paths: &Paths, service: &str, version: &str) -> Result<Option<String>> {
     let catalog = crate::modules::catalog(paths)?;
     let (m, t) = services::lookup(&catalog, service)?;
-    Ok(data_version(paths, m, t)
-        .filter(|used| Version::parse(version).is_some_and(|v| release(&v) > release(used)))
-        .map(|used| used.to_string()))
+    Ok(read_note(paths, m, t)
+        .map(|n| n.tables)
+        .filter(|old| Version::parse(version).is_some_and(|v| release(&v) > release(old)))
+        .map(|old| old.to_string()))
 }
 
-/// Remember that `version` used the data of `service`. Call it once the
-/// server is up: one that dies at once must not keep the user from going
-/// back to the version that worked.
-pub(crate) fn note_used(paths: &Paths, service: &str, version: &str) -> Result<()> {
+/// Remember that `version` used the data of `service`, and with
+/// `tables_done` that the system tables are for it. Call it once the server
+/// is up: one that dies at once must not keep the user from going back to
+/// the version that worked. Returns whether the note changed.
+pub(crate) fn note_used(
+    paths: &Paths,
+    service: &str,
+    version: &str,
+    tables_done: bool,
+) -> Result<bool> {
     let catalog = crate::modules::catalog(paths)?;
     let (m, t) = services::lookup(&catalog, service)?;
-    let Some(file) = note_file(paths, m, t) else {
-        return Ok(());
+    let (Some(file), Some(now)) = (note_file(paths, m, t), Version::parse(version)) else {
+        return Ok(false);
     };
-    let newer = Version::parse(version)
-        .is_some_and(|now| data_version(paths, m, t).is_none_or(|before| now > before));
-    if newer {
-        crate::installer::write_atomic(&file, version.as_bytes())?;
+    let before = read_note(paths, m, t);
+    let (used, tables) = match &before {
+        None => (now.clone(), now),
+        Some(b) => (
+            now.clone().max(b.used.clone()),
+            if tables_done {
+                now.max(b.tables.clone())
+            } else {
+                b.tables.clone()
+            },
+        ),
+    };
+    if before.is_some_and(|b| b.used == used && b.tables == tables) {
+        return Ok(false);
     }
-    Ok(())
+    crate::installer::write_atomic(&file, format!("{used}\n{tables}\n").as_bytes())?;
+    Ok(true)
 }
 
 fn pick(paths: &Paths, m: &Manifest, t: &ServiceTemplate, choice: Option<&str>) -> Result<String> {
@@ -311,15 +347,12 @@ mod tests {
         let paths = Paths::under(dir.path());
         install(&paths, "mariadb", &["11.4.4", "11.4.9"]);
         let data = data(&paths, "mariadb");
-        note_used(&paths, "mariadb", "11.4.9").expect("note");
+        let note = |v, done| note_used(&paths, "mariadb", v, done).expect("note");
+        assert!(note("11.4.9", true));
         // A patch release back is fine, and does not lower the note.
         choose(&paths, "mariadb", Some("11.4.4")).expect("patch");
         assert_eq!(runs(&paths, "mariadb").as_deref(), Ok("11.4.4"));
-        note_used(&paths, "mariadb", "11.4.4").expect("note");
-        assert_eq!(
-            fs::read_to_string(data.join(USED_BY)).expect("note"),
-            "11.4.9"
-        );
+        assert!(!note("11.4.4", true));
         // A newer release waits until the choice names it.
         install(&paths, "mariadb", &["11.8.2", "11.9.1"]);
         for broad in [None, Some("11")] {
@@ -327,10 +360,14 @@ mod tests {
             assert_eq!(runs(&paths, "mariadb").as_deref(), Ok("11.4.9"));
         }
         choose(&paths, "mariadb", Some("11.8")).expect("up");
-        let moved = |v| moved_up_from(&paths, "mariadb", v).expect("moved");
-        assert_eq!(moved("11.8.2").as_deref(), Some("11.4.9"));
-        assert_eq!(moved("11.4.4"), None);
-        note_used(&paths, "mariadb", "11.8.2").expect("note");
+        let old = |v| old_tables(&paths, "mariadb", v).expect("tables");
+        assert_eq!(old("11.4.4"), None);
+        assert_eq!(old("11.8.2").as_deref(), Some("11.4.9"));
+        // A failed update of the system tables is due again on the next start.
+        assert!(note("11.8.2", false));
+        assert_eq!(old("11.8.2").as_deref(), Some("11.4.9"));
+        assert!(note("11.8.2", true));
+        assert_eq!(old("11.8.2"), None);
         let down = |v| {
             choose(&paths, "mariadb", Some(v))
                 .expect_err("down")

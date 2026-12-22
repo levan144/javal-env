@@ -142,6 +142,7 @@ export async function serviceAction(
   const seen = statusSeen.get(name) ?? 0;
   try {
     const info = await d.call<ServiceInfo>(`services.${action}`, { service: name });
+    if (info.message && action !== "stop") toast("error", info.message);
     // Covers a missed event, but never overrides a newer one.
     if ((statusSeen.get(name) ?? 0) !== seen) return;
     const i = app.services.findIndex((s) => s.name === info.name);
