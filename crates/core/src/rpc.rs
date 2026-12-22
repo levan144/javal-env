@@ -77,6 +77,9 @@ pub mod method {
     /// Add or replace a site ([`super::SiteAddParams`]); reloads the web server
     /// when it runs. Returns [`super::SiteInfo`].
     pub const SITES_ADD: &str = "sites.add";
+    /// Change some fields of a site ([`super::SiteUpdateParams`]) and reload
+    /// the web servers that run. Returns [`super::SiteInfo`].
+    pub const SITES_UPDATE: &str = "sites.update";
     /// Remove a site ([`super::SiteParams`]); reloads the web server when it runs.
     /// Returns [`super::SiteRemoved`].
     pub const SITES_REMOVE: &str = "sites.remove";
@@ -952,6 +955,30 @@ pub struct SiteAddParams {
     /// `nginx` (default) or `apache`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
+}
+
+/// Params of `sites.update`: fields left out stay as they are. A site keeps
+/// its kind: a folder site has `root`, `php` and `server`, an app site
+/// `proxy`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteUpdateParams {
+    pub name: String,
+    /// Absolute folder to serve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    /// Empty goes back to `<name>.test`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    /// PHP version request; empty turns PHP off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub php: Option<String>,
+    /// `nginx` or `apache`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    /// App site: its port on `127.0.0.1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

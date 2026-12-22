@@ -75,7 +75,7 @@ impl std::str::FromStr for Level {
 
 /// Level each tool needs. A tool missing here needs [`Level::Full`], so a
 /// new tool is never offered at a lower level by mistake.
-const NEEDS: [(&str, Level); 42] = [
+const NEEDS: [(&str, Level); 43] = [
     ("status", Level::Read),
     ("list_services", Level::Read),
     ("service_logs", Level::Read),
@@ -98,6 +98,7 @@ const NEEDS: [(&str, Level); 42] = [
     ("add_site", Level::Change),
     ("remove_site", Level::Change),
     ("set_site_routes", Level::Change),
+    ("update_site", Level::Change),
     ("enable_module", Level::Change),
     ("disable_module", Level::Change),
     ("install_version", Level::Change),
@@ -179,6 +180,22 @@ pub struct AddSiteArg {
     /// App site: send every request to this port on 127.0.0.1 (a Node, Go
     /// or Python dev server) instead of serving a folder. Leave out `root`,
     /// `php` and `server`. Needs the front proxy.
+    pub proxy: Option<u16>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct UpdateSiteArg {
+    /// Site name as `list_sites` shows it.
+    pub name: String,
+    /// Absolute path of the folder to serve.
+    pub root: Option<String>,
+    /// Domain ending in `.test` or `.localhost`; `""` goes back to `<name>.test`.
+    pub domain: Option<String>,
+    /// Installed PHP version such as `8.3`; `""` turns PHP off.
+    pub php: Option<String>,
+    /// `nginx` or `apache`.
+    pub server: Option<String>,
+    /// App site: its port on 127.0.0.1.
     pub proxy: Option<u16>,
 }
 
@@ -1396,6 +1413,27 @@ impl JavalEnvMcp {
             "proxy": a.proxy,
         });
         self.simple("add_site", method::SITES_ADD, strip_nulls(params))
+            .await
+    }
+
+    #[tool(
+        description = "Change a site's PHP version, web server, folder, domain or app port. What you leave out stays as it is, so prefer this to add_site for a site that exists. Applies at once while its web server runs.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn update_site(
+        &self,
+        Parameters(a): Parameters<UpdateSiteArg>,
+    ) -> Result<CallToolResult, McpError> {
+        let params = json!({
+            "name": a.name, "root": a.root, "domain": a.domain, "php": a.php, "server": a.server,
+            "proxy": a.proxy,
+        });
+        self.simple("update_site", method::SITES_UPDATE, strip_nulls(params))
             .await
     }
 

@@ -25,8 +25,8 @@ use javal_env_core::rpc::{
     PluginRemoveParams, PluginSourceAddParams, PluginSourceRemoveParams, PluginSourcesResult,
     PluginsAvailableResult, PluginsResult, ProxyStatus, RemoveParams, RunActionParams, ServiceInfo,
     ServiceParams, ServicesResult, Settings, SettingsPatch, SiteAddParams, SiteInfo, SiteParams,
-    SiteRemoved, SiteRoutesParams, SitesResult, StatusResult, TlsStatus, ToolFilter, TopicsParams,
-    method, topic,
+    SiteRemoved, SiteRoutesParams, SiteUpdateParams, SitesResult, StatusResult, TlsStatus,
+    ToolFilter, TopicsParams, method, topic,
 };
 use serde_json::Value;
 
@@ -391,6 +391,30 @@ enum SiteCmd {
         /// Go or Python dev server) instead of serving a folder. Needs the
         /// front proxy.
         #[arg(long, conflicts_with_all = ["path", "php", "server"])]
+        proxy: Option<u16>,
+    },
+    /// Change a site; what you leave out stays as it is.
+    #[command(group(clap::ArgGroup::new("change").required(true).multiple(true)
+        .args(["path", "php", "no_php", "domain", "server", "proxy"])))]
+    Set {
+        name: String,
+        /// Folder to serve.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// PHP version (`8.3`, `latest`).
+        #[arg(long)]
+        php: Option<String>,
+        /// Serve static files only.
+        #[arg(long, conflicts_with = "php")]
+        no_php: bool,
+        /// Host name ending in .test or .localhost.
+        #[arg(long)]
+        domain: Option<String>,
+        /// Web server: nginx or apache.
+        #[arg(long, value_parser = ["nginx", "apache"])]
+        server: Option<String>,
+        /// App site: its port on 127.0.0.1.
+        #[arg(long)]
         proxy: Option<u16>,
     },
     /// Remove a site (its files are not touched).
@@ -909,6 +933,44 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         // Adding again replaces the site; the daemon keeps
                         // its path rules.
                         routes: None,
+                    })?,
+                )
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&s)?);
+            } else {
+                print_site(&s);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Site {
+            action:
+                SiteCmd::Set {
+                    name,
+                    path,
+                    php,
+                    no_php,
+                    domain,
+                    server,
+                    proxy,
+                },
+        } => {
+            // The daemon may run with another working folder.
+            let root = path
+                .map(std::path::absolute)
+                .transpose()?
+                .map(|p| p.display().to_string());
+            let mut c = client(&endpoint).await?;
+            let s: SiteInfo = c
+                .call_as(
+                    method::SITES_UPDATE,
+                    serde_json::to_value(SiteUpdateParams {
+                        name,
+                        root,
+                        domain,
+                        php: if no_php { Some(String::new()) } else { php },
+                        server,
+                        proxy,
                     })?,
                 )
                 .await?;
@@ -2367,6 +2429,19 @@ mod tests {
                 action: SiteCmd::Route(RouteCmd::Add { port: 6001, .. })
             }
         ));
+        assert!(Cli::try_parse_from(["jve", "site", "set", "shop", "--php", "8.4"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "jve", "site", "set", "shop", "--no-php", "--server", "apache"
+            ])
+            .is_ok()
+        );
+        for bad in [
+            &["jve", "site", "set", "shop"][..],
+            &["jve", "site", "set", "shop", "--php", "8.4", "--no-php"],
+        ] {
+            assert!(Cli::try_parse_from(bad).is_err(), "{bad:?}");
+        }
         assert!(Cli::try_parse_from(["jve", "site", "route", "rm", "shop", "/socket"]).is_ok());
         assert!(Cli::try_parse_from(["jve", "site", "route", "ls", "shop"]).is_ok());
         let c = Cli::try_parse_from(["jve", "site", "rm", "shop"]).expect("rm");

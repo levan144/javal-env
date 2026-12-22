@@ -6,9 +6,12 @@ export type Page = (typeof PAGES)[number];
 
 export interface Route {
   page: Page;
-  /** What the page shows: a service on `services`, `new` on `sites`. */
+  /** What the page shows: a service on `services`, a site or [`NEW`] on `sites`. */
   detail: string | null;
 }
+
+/** Detail of `sites` that opens the New site dialog. No site can have this name. */
+export const NEW = "+";
 
 /** Unknown pages open the overview. */
 export function parseRoute(hash: string): Route {

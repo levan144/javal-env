@@ -116,6 +116,26 @@ async fn add_list_remove() {
     assert_eq!(pool.status, "stopped");
     assert_eq!(pool.ports.len(), 4);
 
+    // Only what is given changes.
+    let r = call(
+        &state,
+        method::SITES_UPDATE,
+        json!({"name": "shop", "server": "apache"}),
+    )
+    .await;
+    let info: SiteInfo = serde_json::from_value(r.result.expect("updated")).expect("info");
+    assert_eq!(
+        (info.server.as_str(), info.php.as_deref()),
+        ("apache", Some("8.3"))
+    );
+    let r = call(
+        &state,
+        method::SITES_UPDATE,
+        json!({"name": "shop", "sever": "nginx"}),
+    )
+    .await;
+    assert_eq!(r.error.expect("typo").code, code::INVALID_PARAMS);
+
     let r = call(&state, method::SITES_REMOVE, json!({"name": "shop"})).await;
     assert!(r.error.is_none(), "{r:?}");
     let r = call(&state, method::SITES_REMOVE, json!({"name": "shop"})).await;

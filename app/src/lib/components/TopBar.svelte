@@ -1,6 +1,6 @@
 <script lang="ts">
   import { LoaderCircle, Plus, Search } from "@lucide/svelte";
-  import { href } from "../route";
+  import { href, NEW } from "../route";
   import { toStart, toStop } from "../services";
   import { all, allServices, app } from "../state.svelte";
 
@@ -31,6 +31,6 @@
         {/if}
       </button>
     {/if}
-    <a class="btn btn-primary" href={href("sites", "new")}><Plus class="size-4" /> New site</a>
+    <a class="btn btn-primary" href={href("sites", NEW)}><Plus class="size-4" /> New site</a>
   </div>
 </header>
