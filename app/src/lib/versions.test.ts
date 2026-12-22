@@ -16,12 +16,11 @@ describe("version choices", () => {
   });
 
   it("asks only before a database moves up a release", () => {
-    expect(upgradesData("mariadb", "database", "11.4.4", "11.8.2")).toBe(true);
-    expect(upgradesData("mariadb", "database", "9.7.1", "10.1.0")).toBe(true);
-    expect(upgradesData("mariadb", "database", "11.4.4", "11.4.9")).toBe(false);
-    expect(upgradesData("mariadb", "database", "11.8.2", "11.4.4")).toBe(false);
-    expect(upgradesData("mariadb", "database", "11.4.4", "")).toBe(false);
-    expect(upgradesData("postgresql", "database", "16.3", "16.6")).toBe(false);
-    expect(upgradesData("nginx", "web-server", "1.28.3", "1.30.9")).toBe(false);
+    expect(upgradesData("11.4.4", "11.8.2")).toBe(true);
+    expect(upgradesData("9.7.1", "10.1.0")).toBe(true);
+    expect(upgradesData("11.4.4", "11.4.9")).toBe(false);
+    expect(upgradesData("11.8.2", "11.4.4")).toBe(false);
+    expect(upgradesData("11.4.4", "")).toBe(false);
+    expect(upgradesData(undefined, "1.30.9")).toBe(false);
   });
 });

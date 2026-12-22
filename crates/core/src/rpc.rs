@@ -685,6 +685,10 @@ pub struct ServiceInfo {
     /// without one the newest installed runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chosen_version: Option<String>,
+    /// Newest version that used a database's files. A newer release changes
+    /// them for good, an older one is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_version: Option<String>,
     pub ports: Vec<u16>,
     /// Why it failed, when `status` is `failed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

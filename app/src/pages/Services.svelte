@@ -40,9 +40,8 @@
 
   async function useVersion(s: ServiceInfo, select: HTMLSelectElement) {
     const version = select.value;
-    const category = modules.find((m) => m.id === s.module)?.category;
-    const question = `Move ${serviceLabel(s.name)} to ${version}? Your databases move with it and cannot go back to ${s.version}.`;
-    if (!upgradesData(s.name, category, s.version, version) || confirm(question)) {
+    const question = `Move ${serviceLabel(s.name)} to ${version}? Your databases move with it and cannot go back to ${s.data_version}.`;
+    if (!upgradesData(s.data_version, version) || confirm(question)) {
       busy[s.name] = true;
       await setVersion(s.name, version);
       busy[s.name] = false;

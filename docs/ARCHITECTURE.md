@@ -858,9 +858,12 @@ silently replaced. CLI `jve use <service> [version|latest]`; MCP `set_service_ve
 (change); app Services page.
 
 Database files only move forward (`service_version.rs`). PostgreSQL needs the major in
-`PG_VERSION`. Other databases note the newest version that started on their data in
-`data/.javal-env-version`: without a choice they stay on that release (first two numbers),
-so installing a newer one never upgrades data by itself, and an older release is refused.
+`PG_VERSION`. MariaDB notes the newest version that came up on its data in
+`data/.javal-env-version` (`ServiceInfo.data_version`): it stays on that release (the first
+two numbers) until the choice names another, so installing a newer one or removing the old
+one never upgrades data by itself, and an older release is refused. The first start on a
+newer release runs `mariadb-upgrade --upgrade-system-tables`. Database plugins are not
+covered: their code can put links into the folder that the daemon must not follow.
 
 ## HTTPS (local CA)
 

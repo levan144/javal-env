@@ -18,6 +18,7 @@ fn main() {
         Some("mariadbd") => fake_server(),
         Some("mariadb-install-db") => fake_install(),
         Some("mariadb") => fake_client(),
+        Some("mariadb-upgrade") => fake_upgrade(),
         _ => {}
     }
     let rt = tokio::runtime::Runtime::new().expect("runtime");
@@ -108,6 +109,14 @@ fn fake_client() -> ! {
     } else if sql.contains("SCHEMATA") {
         println!("{}", u8::from(sql.contains("'taken'")));
     }
+    std::process::exit(0);
+}
+
+/// `mariadb-upgrade`: keep its arguments next to it.
+fn fake_upgrade() -> ! {
+    let exe = std::env::current_exe().expect("exe");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    std::fs::write(exe.with_file_name("upgrade.log"), args.join(" ")).expect("log");
     std::process::exit(0);
 }
 
@@ -216,15 +225,45 @@ async fn admin_on_a_running_server(state: &State, bin: &Path, svc: &Path) {
 }
 
 /// A newer release waits until it is chosen, a running server moves to it,
-/// and its data cannot go back.
-async fn other_versions(state: &State, paths: &Paths) {
+/// and its data cannot go back, unless the newer one never came up.
+async fn other_versions(state: &State, paths: &Paths, svc: &Path) {
     let newer = paths.versions_dir().join("mariadb/11.8.2/bin");
     exe(&newer, "mariadbd");
+    exe(&newer, "mariadb");
+    exe(&newer, "mariadb-upgrade");
     let info = |r: Response| -> ServiceInfo {
         serde_json::from_value(r.result.expect("info")).expect("info")
     };
     let old = info(call(state, method::SERVICES_START).await);
     assert_eq!(old.version.as_deref(), Some("11.4.4"));
+    assert_eq!(old.data_version.as_deref(), Some("11.4.4"));
+
+    std::fs::write(svc.join("crash-server"), "").expect("marker");
+    let e = admin(
+        state,
+        method::SERVICES_SET_VERSION,
+        json!({"version": "11.8"}),
+    )
+    .await
+    .error
+    .expect("dies at once");
+    assert!(
+        e.message.contains("does not stay up on 11.8.2"),
+        "{}",
+        e.message
+    );
+    std::fs::remove_file(svc.join("crash-server")).expect("unmark");
+    let r = admin(
+        state,
+        method::SERVICES_SET_VERSION,
+        json!({"version": "11.4"}),
+    )
+    .await;
+    assert!(r.error.is_none(), "{r:?}");
+    let old = info(call(state, method::SERVICES_START).await);
+    assert_eq!(old.version.as_deref(), Some("11.4.4"));
+    assert!(!newer.join("upgrade.log").exists());
+
     let new = info(
         admin(
             state,
@@ -236,7 +275,13 @@ async fn other_versions(state: &State, paths: &Paths) {
     assert_eq!(new.status, "running", "{new:?}");
     assert_eq!(new.version.as_deref(), Some("11.8.2"));
     assert_eq!(new.chosen_version.as_deref(), Some("11.8"));
+    assert_eq!(new.data_version.as_deref(), Some("11.8.2"));
     assert_ne!(new.pid, old.pid);
+    let log = std::fs::read_to_string(newer.join("upgrade.log")).expect("system tables");
+    assert!(
+        log.contains("--upgrade-system-tables") && log.contains("--port=3307"),
+        "{log}"
+    );
     let e = admin(
         state,
         method::SERVICES_SET_VERSION,
@@ -354,7 +399,7 @@ async fn first_start_creates_data_and_waits_for_port() {
     .await;
     assert!(r.error.is_none(), "{r:?}");
 
-    other_versions(&state, &paths).await;
+    other_versions(&state, &paths, &svc).await;
 
     // A server that dies at once does not hold the call for the full wait.
     std::fs::write(svc.join("crash-server"), "").expect("marker");

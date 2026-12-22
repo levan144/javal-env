@@ -2486,6 +2486,7 @@ mod tests {
             since: None,
             version: None,
             chosen_version: None,
+            data_version: None,
             ports: vec![18080],
             message: None,
             log: String::new(),

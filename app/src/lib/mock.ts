@@ -46,7 +46,7 @@ export function mockTransport(): Transport {
   const services: ServiceInfo[] = [
     { ...service("apache", "sleeping", "2.4.62", [80, 443]), on_demand: { idle_minutes: 15, active: true } },
     service("mailpit", "running", "1.21.8", [1025, 8025]),
-    service("mariadb", "running", "11.4.4", [3307]),
+    { ...service("mariadb", "running", "11.4.4", [3307]), data_version: "11.4.4" },
     service("nginx", "running", "1.27.3", [18080]),
     service("php-8.3", "running", "8.3.14", [20830, 20831, 20832, 20833]),
     {
@@ -353,6 +353,7 @@ export function mockTransport(): Transport {
       ...service(name, asleep ? "sleeping" : status, cur.version ?? "", cur.ports),
       ...(cur.on_demand ? { on_demand: cur.on_demand } : {}),
       ...(cur.chosen_version ? { chosen_version: cur.chosen_version } : {}),
+      ...(cur.data_version ? { data_version: cur.data_version } : {}),
     };
     services[i] = next;
     emit({ topic: "service", service: next });
@@ -412,6 +413,7 @@ export function mockTransport(): Transport {
         });
       }
       cur.version = version;
+      if (cur.data_version) cur.data_version = version;
       if (p.version) cur.chosen_version = p.version;
       else delete cur.chosen_version;
       return setStatus(p.service, cur.status);

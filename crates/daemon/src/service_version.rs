@@ -91,19 +91,32 @@ pub(crate) fn set(paths: &Paths, p: &ServiceVersionParams) -> Result<()> {
     Ok(())
 }
 
+/// The newest version that used the data of a built-in database, as noted.
+pub(crate) fn data_version(paths: &Paths, m: &Manifest, t: &ServiceTemplate) -> Option<Version> {
+    Version::parse(&fs::read_to_string(note_file(paths, m, t)?).ok()?)
+}
+
+/// [`data_version`] of `service` when `version` is of a newer release: its
+/// first start on this data.
+pub(crate) fn moved_up_from(paths: &Paths, service: &str, version: &str) -> Result<Option<String>> {
+    let catalog = crate::modules::catalog(paths)?;
+    let (m, t) = services::lookup(&catalog, service)?;
+    Ok(data_version(paths, m, t)
+        .filter(|used| Version::parse(version).is_some_and(|v| release(&v) > release(used)))
+        .map(|used| used.to_string()))
+}
+
 /// Remember that `version` used the data of `service`. Call it once the
-/// service has started: from then on its files may have a newer format.
+/// server is up: one that dies at once must not keep the user from going
+/// back to the version that worked.
 pub(crate) fn note_used(paths: &Paths, service: &str, version: &str) -> Result<()> {
     let catalog = crate::modules::catalog(paths)?;
     let (m, t) = services::lookup(&catalog, service)?;
-    let Some(file) = used_by_file(paths, m, t) else {
+    let Some(file) = note_file(paths, m, t) else {
         return Ok(());
     };
-    let newer = match (used_by(&file), Version::parse(version)) {
-        (Some(before), Some(now)) => now > before,
-        (None, Some(_)) => true,
-        (_, None) => false,
-    };
+    let newer = Version::parse(version)
+        .is_some_and(|now| data_version(paths, m, t).is_none_or(|before| now > before));
     if newer {
         crate::installer::write_atomic(&file, version.as_bytes())?;
     }
@@ -126,18 +139,33 @@ fn pick(paths: &Paths, m: &Manifest, t: &ServiceTemplate, choice: Option<&str>) 
         .collect();
     let data = services::state_dir(paths, &t.name).join("data");
     let major = data_major(t, &data);
-    let used = used_by_file(paths, m, t).and_then(|f| used_by(&f));
+    // Unless the choice names another release, stay on the one of the data.
+    let used = data_version(paths, m, t);
+    let stay = used.as_ref().filter(|used| request.matches(used));
     let fitting = || {
         installed
             .iter()
             .filter(|v| request.matches(v))
             .filter(|v| major.is_none_or(|major| v.parts().first() == Some(&major)))
+            .filter(|v| stay.is_none_or(|used| release(v) == release(used)))
     };
-    let same_release = used
-        .as_ref()
-        .filter(|_| choice.is_none())
-        .and_then(|used| fitting().filter(|v| release(v) == release(used)).max());
-    let Some(found) = same_release.or_else(|| fitting().max()) else {
+    // By its full name first: `8.4.0` and `8.4.0-rc1` compare as equal.
+    let named = fitting().find(|v| Some(v.to_string().as_str()) == choice);
+    let Some(found) = named.or_else(|| fitting().max()) else {
+        if let Some(used) = stay
+            && installed.iter().any(|v| request.matches(v))
+        {
+            return Err(InstallError::NotFound(format!(
+                "{name} {used} used the data folder {}, and that release is not installed. \
+                 Install it with `jve install {} {}`, or move the data to a newer one for good \
+                 with `jve use {} <version>`",
+                data.display(),
+                m.tool,
+                release_name(used),
+                t.name,
+                name = m.name,
+            )));
+        }
         return Err(InstallError::NotFound(match (major, choice) {
             (Some(major), Some(c)) if installed.iter().any(|v| request.matches(v)) => format!(
                 "{name} {c} cannot open the data folder {}, which {name} {major} created \
@@ -166,13 +194,13 @@ fn pick(paths: &Paths, m: &Manifest, t: &ServiceTemplate, choice: Option<&str>) 
     if let Some(used) = used
         && release(found) < release(&used)
     {
-        let line = release(&used).map(|n| n.to_string()).join(".");
         return Err(InstallError::Invalid(format!(
             "{name} {found} cannot open the data folder {}: {name} {used} used it, and database \
              files cannot go back to an older release. Install that release with \
-             `jve install {} {line}`, or move the folder away to start with an empty one",
+             `jve install {} {}`, or move the folder away to start with an empty one",
             data.display(),
             m.tool,
+            release_name(&used),
             name = m.name,
         )));
     }
@@ -186,18 +214,19 @@ fn release(v: &Version) -> [u64; 2] {
     [part(0), part(1)]
 }
 
-/// Where the newest release that used the data is noted; `None` for services
-/// without such data (or PostgreSQL, whose folder says it itself).
-fn used_by_file(paths: &Paths, m: &Manifest, t: &ServiceTemplate) -> Option<PathBuf> {
-    if m.category != Category::Database || is_postgresql(t) {
+fn release_name(v: &Version) -> String {
+    release(v).map(|n| n.to_string()).join(".")
+}
+
+/// Where [`note_used`] writes; `None` without data. Only for built-in
+/// databases: a plugin's code can put links into its folder, which the
+/// daemon must not follow. PostgreSQL's folder names its version itself.
+fn note_file(paths: &Paths, m: &Manifest, t: &ServiceTemplate) -> Option<PathBuf> {
+    if m.category != Category::Database || m.is_plugin() || is_postgresql(t) {
         return None;
     }
     let data = services::state_dir(paths, &t.name).join("data");
     data.is_dir().then(|| data.join(USED_BY))
-}
-
-fn used_by(file: &Path) -> Option<Version> {
-    Version::parse(&fs::read_to_string(file).ok()?)
 }
 
 fn is_postgresql(t: &ServiceTemplate) -> bool {
@@ -285,36 +314,52 @@ mod tests {
         note_used(&paths, "mariadb", "11.4.9").expect("note");
         // A patch release back is fine, and does not lower the note.
         choose(&paths, "mariadb", Some("11.4.4")).expect("patch");
+        assert_eq!(runs(&paths, "mariadb").as_deref(), Ok("11.4.4"));
         note_used(&paths, "mariadb", "11.4.4").expect("note");
         assert_eq!(
             fs::read_to_string(data.join(USED_BY)).expect("note"),
             "11.4.9"
         );
-        choose(&paths, "mariadb", None).expect("clear");
-        // A newer release waits until it is chosen.
-        install(&paths, "mariadb", &["11.8.2"]);
-        assert_eq!(runs(&paths, "mariadb").as_deref(), Ok("11.4.9"));
+        // A newer release waits until the choice names it.
+        install(&paths, "mariadb", &["11.8.2", "11.9.1"]);
+        for broad in [None, Some("11")] {
+            choose(&paths, "mariadb", broad).expect("broad");
+            assert_eq!(runs(&paths, "mariadb").as_deref(), Ok("11.4.9"));
+        }
         choose(&paths, "mariadb", Some("11.8")).expect("up");
+        let moved = |v| moved_up_from(&paths, "mariadb", v).expect("moved");
+        assert_eq!(moved("11.8.2").as_deref(), Some("11.4.9"));
+        assert_eq!(moved("11.4.4"), None);
         note_used(&paths, "mariadb", "11.8.2").expect("note");
-        let e = choose(&paths, "mariadb", Some("11.4"))
-            .expect_err("down")
-            .to_string();
-        assert!(
-            e.contains("cannot go back") && e.contains("jve install mariadb 11.8"),
-            "{e}"
-        );
+        let down = |v| {
+            choose(&paths, "mariadb", Some(v))
+                .expect_err("down")
+                .to_string()
+        };
+        let e = down("11.4");
+        assert!(e.contains("cannot go back"), "{e}");
+        assert!(e.contains("jve install mariadb 11.8"), "{e}");
         assert_eq!(runs(&paths, "mariadb").as_deref(), Ok("11.8.2"));
-        // Nor when the release that used it is removed.
+        // Removing the release that used it moves it neither up nor down.
         choose(&paths, "mariadb", None).expect("clear");
         fs::remove_dir_all(paths.versions_dir().join("mariadb/11.8.2")).expect("remove");
-        assert!(
-            runs(&paths, "mariadb")
-                .expect_err("only older")
-                .contains("cannot go back")
-        );
+        let e = runs(&paths, "mariadb").expect_err("its release is gone");
+        assert!(e.contains("jve install mariadb 11.8"), "{e}");
+        assert!(down("11.4").contains("cannot go back"));
         // An empty data folder has no history.
         fs::remove_dir_all(&data).expect("start over");
-        assert_eq!(runs(&paths, "mariadb").as_deref(), Ok("11.4.9"));
+        assert_eq!(runs(&paths, "mariadb").as_deref(), Ok("11.9.1"));
+    }
+
+    #[test]
+    fn a_full_name_beats_an_equal_version() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let paths = Paths::under(dir.path());
+        install(&paths, "nginx", &["1.30.0", "1.30.0-rc1"]);
+        for v in ["1.30.0", "1.30.0-rc1"] {
+            choose(&paths, "nginx", Some(v)).expect("choose");
+            assert_eq!(runs(&paths, "nginx").as_deref(), Ok(v));
+        }
     }
 
     #[test]

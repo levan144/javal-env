@@ -22,12 +22,9 @@ function release(version: string): [number, number] {
   return [major, minor];
 }
 
-/**
- * Whether moving a database from `from` to `to` changes its files for good.
- * PostgreSQL never does that; the daemon keeps it on the major of its data.
- */
-export function upgradesData(service: string, category: string | undefined, from: string | undefined, to: string): boolean {
-  if (category !== "database" || service === "postgresql" || !from || !to) return false;
-  const [a, b] = [release(from), release(to)];
+/** Whether running `to` changes files last used by `data` for good (`ServiceInfo.data_version`). */
+export function upgradesData(data: string | undefined, to: string): boolean {
+  if (!data || !to) return false;
+  const [a, b] = [release(data), release(to)];
   return b[0] > a[0] || (b[0] === a[0] && b[1] > a[1]);
 }

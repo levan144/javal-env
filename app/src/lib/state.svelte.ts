@@ -103,13 +103,16 @@ export async function startDaemon(): Promise<void> {
 }
 
 /** Change a setting of one service and report the outcome. */
-async function setOnService(method: string, params: Record<string, unknown>): Promise<void> {
+async function setOnService(method: string, params: { service: string } & Record<string, unknown>): Promise<void> {
   const d = await daemon();
+  const seen = statusSeen.get(params.service) ?? 0;
   try {
     const info = await d.call<ServiceInfo>(method, params);
+    if (info.message) toast("error", info.message);
+    // An event that came meanwhile is newer than this reply.
+    if ((statusSeen.get(params.service) ?? 0) !== seen) return;
     const i = app.services.findIndex((s) => s.name === info.name);
     if (i >= 0) app.services[i] = info;
-    if (info.message) toast("error", info.message);
   } catch (e) {
     toast("error", errorText(e));
   }

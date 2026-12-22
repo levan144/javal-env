@@ -1250,14 +1250,6 @@ async fn run_service_action(
                     .start(spec)
                     .await
                     .map_err(|e| rpc_err(services::map_supervise(e)))?;
-                if let Some(version) = version_dir.as_deref().and_then(dir_name) {
-                    let (paths, owned) = (state.paths.clone(), name.to_owned());
-                    if let Err(e) =
-                        blocking(move || service_version::note_used(&paths, &owned, &version)).await
-                    {
-                        problems.push(e.message);
-                    }
-                }
                 // Routes and certificates now, so the proxy does not answer
                 // "no such site" while the server comes up.
                 if behind_proxy {
@@ -1288,7 +1280,13 @@ async fn run_service_action(
             // Report back once it accepts connections (databases take a
             // moment), so a script can use it right after `jve start`.
             wait_listening(state, &targets, Duration::from_secs(15)).await;
+            let version = version_dir.as_deref().and_then(dir_name);
             problems.extend(wait_healthy(state, name, version_dir).await);
+            if let Some(version) = version
+                && matches!(state.supervisor.status(name).await, Status::Running { .. })
+            {
+                problems.extend(note_data_version(state, name, version).await);
+            }
             let mut info = services::get(&state.paths, &state.supervisor, name)
                 .await
                 .map_err(rpc_err)?;
@@ -1772,15 +1770,37 @@ fn dir_name(dir: &std::path::Path) -> Option<String> {
     dir.file_name().map(|n| n.to_string_lossy().into_owned())
 }
 
+/// A server came up on its data: finish a move to a newer release, and note
+/// the version. Returns what went wrong.
+async fn note_data_version(state: &State, name: &str, version: String) -> Option<String> {
+    let (paths, owned, now) = (state.paths.clone(), name.to_owned(), version.clone());
+    let moved = blocking(move || service_version::moved_up_from(&paths, &owned, &now)).await;
+    let upgraded = match moved {
+        Ok(Some(from)) => {
+            info!(service = %name, %from, to = %version, "database moved to a newer release");
+            dbadmin::upgrade_system_tables(&state.paths, &state.supervisor, name)
+                .await
+                .map_err(rpc_err)
+        }
+        Ok(None) => Ok(()),
+        Err(e) => Err(e),
+    };
+    let (paths, owned) = (state.paths.clone(), name.to_owned());
+    let noted = blocking(move || service_version::note_used(&paths, &owned, &version)).await;
+    upgraded.and(noted).err().map(|e| e.message)
+}
+
 /// `services.set_version`: save the choice, and move a running service to it.
+/// An error after that says that the choice is saved.
 async fn set_service_version(
     state: &State,
     p: ServiceVersionParams,
 ) -> Result<javal_env_core::rpc::ServiceInfo, RpcError> {
     let guard = state.changes.lock().await;
-    let paths = state.paths.clone();
-    let service = p.service.clone();
+    let (paths, service) = (state.paths.clone(), p.service.clone());
     blocking(move || service_version::set(&paths, &p)).await?;
+    // Clients show the choice, also of a service whose status stays.
+    state.supervisor.notify(&service);
     let running = state
         .supervisor
         .active_spec(&service)
@@ -1789,21 +1809,31 @@ async fn set_service_version(
     let Some(running) = running else {
         return service_info(state, &service).await;
     };
+    let saved = |e: RpcError, what: &str| {
+        RpcError::new(
+            e.code,
+            format!("the choice is saved, but {service} {what}: {}", e.message),
+        )
+    };
     // Checked before the stop: a service that could not start again stays up.
     let (paths, name) = (state.paths.clone(), service.clone());
-    let next = blocking(move || services::check_startable(&paths, &name)).await;
-    let problem = match next {
-        Ok(next) if next == running => return service_info(state, &service).await,
-        Ok(_) => {
-            match service_action_locked(state, &guard, method::SERVICES_RESTART, &service).await {
-                Ok(info) => return Ok(info),
-                Err(e) => format!("{service} did not start again: {}", e.message),
-            }
-        }
-        Err(e) => format!("{service} still runs {running}: {}", e.message),
-    };
-    let mut info = service_info(state, &service).await?;
-    info.message = Some(format!("saved, but {problem}"));
+    let next = blocking(move || services::check_startable(&paths, &name))
+        .await
+        .map_err(|e| saved(e, &format!("still runs {running}")))?;
+    if next == running {
+        return service_info(state, &service).await;
+    }
+    let info = service_action_locked(state, &guard, method::SERVICES_RESTART, &service)
+        .await
+        .map_err(|e| saved(e, "did not start again"))?;
+    if info.status != "running" {
+        let why = RpcError::new(
+            code::INSTALL_FAILED,
+            info.message
+                .unwrap_or_else(|| format!("see its log, {}", info.log)),
+        );
+        return Err(saved(why, &format!("does not stay up on {next}")));
+    }
     Ok(info)
 }
 

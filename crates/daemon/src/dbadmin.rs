@@ -7,7 +7,7 @@
 //! stdin. Names are checked against a strict pattern and passwords are
 //! escaped, so nothing from a request reaches SQL unquoted.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -26,6 +26,8 @@ type Result<T> = std::result::Result<T, InstallError>;
 
 /// Longest one admin script may run.
 const SQL_TIMEOUT: Duration = Duration::from_secs(60);
+/// The system tables are few and small, whatever the databases hold.
+const UPGRADE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Longest name for a database or user (PostgreSQL's limit is 63 bytes).
 const MAX_NAME: usize = 63;
 /// Hosts a MariaDB account gets: every way to reach the server on loopback.
@@ -207,6 +209,49 @@ async fn run_sql(server: &Server, sql: &str) -> Result<String> {
             };
         }
     }
+    run_client(cmd, &server.client, &server.service, sql, SQL_TIMEOUT).await
+}
+
+/// Update the system tables of a MariaDB server that runs a newer release
+/// than its data did before. The user's own tables need nothing.
+pub(crate) async fn upgrade_system_tables(
+    paths: &Paths,
+    sup: &Supervisor,
+    service: &str,
+) -> Result<()> {
+    let server = server(paths, sup, service).await?;
+    let dir = server.client.parent().unwrap_or(Path::new(""));
+    let program = find_executable(dir, "mariadb-upgrade").ok_or_else(|| {
+        InstallError::NotFound(format!(
+            "{} has no mariadb-upgrade, so the system tables keep their old format",
+            dir.display()
+        ))
+    })?;
+    let mut cmd = tokio::process::Command::new(&program);
+    cmd.args([
+        "--no-defaults",
+        "--protocol=TCP",
+        "--host=127.0.0.1",
+        &format!("--port={}", server.port),
+        "--user=root",
+        "--upgrade-system-tables",
+    ]);
+    match dbauth::read(&server.state) {
+        Some(p) => cmd.env("MYSQL_PWD", p),
+        None => cmd.env_remove("MYSQL_PWD"),
+    };
+    run_client(cmd, &program, service, "", UPGRADE_TIMEOUT).await?;
+    Ok(())
+}
+
+/// Run a client program with `input` and return what it printed.
+async fn run_client(
+    mut cmd: tokio::process::Command,
+    program: &Path,
+    service: &str,
+    input: &str,
+    limit: Duration,
+) -> Result<String> {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -216,27 +261,26 @@ async fn run_sql(server: &Server, sql: &str) -> Result<String> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let name = server
-        .client
+    let name = program
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut child = cmd
         .spawn()
-        .map_err(|e| InstallError::Failed(format!("running {}: {e}", server.client.display())))?;
+        .map_err(|e| InstallError::Failed(format!("running {}: {e}", program.display())))?;
     let mut sent = Ok(());
     if let Some(mut stdin) = child.stdin.take() {
         // A client that quits early (refused sign-in) closes its stdin; its
         // exit status and stderr then say why, so a write error waits.
-        sent = stdin.write_all(sql.as_bytes()).await;
+        sent = stdin.write_all(input.as_bytes()).await;
         // Dropping stdin tells the client the script is complete.
     }
-    let out = tokio::time::timeout(SQL_TIMEOUT, child.wait_with_output())
+    let out = tokio::time::timeout(limit, child.wait_with_output())
         .await
         .map_err(|_| {
             InstallError::Failed(format!(
                 "{name} did not finish within {} s",
-                SQL_TIMEOUT.as_secs()
+                limit.as_secs()
             ))
         })?
         .map_err(|e| InstallError::Failed(format!("waiting for {name}: {e}")))?;
@@ -250,7 +294,7 @@ async fn run_sql(server: &Server, sql: &str) -> Result<String> {
             .collect();
         return Err(InstallError::Failed(format!(
             "{} refused the change: {}",
-            server.service,
+            service,
             msg.join(" / ")
         )));
     }
