@@ -1047,6 +1047,12 @@ pub struct SiteRoutesParams {
 pub struct SiteRulesParams {
     pub name: String,
     pub rules: String,
+    /// The server and rules from the `sites.config` that the change started
+    /// from; when either is different by now, the call is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was: Option<String>,
 }
 
 /// Result of `sites.config` and `sites.set_config`.

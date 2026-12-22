@@ -48,9 +48,9 @@ fn fake(args: &[String]) -> ! {
                 let path = l.trim().strip_prefix("include      \"")?;
                 path.strip_suffix("\";")
             }) {
-                let rules = std::fs::read_to_string(rules).expect("included rules");
-                if rules.contains("refuse_me") {
-                    eprintln!("nginx: [emerg] unknown directive \"refuse_me\"");
+                let text = std::fs::read_to_string(rules).expect("included rules");
+                if text.contains("refuse_me") {
+                    eprintln!("nginx: [emerg] unknown directive \"refuse_me\" in {rules}:1");
                     std::process::exit(1);
                 }
             }
@@ -430,6 +430,30 @@ async fn refused_rules_change_nothing() {
         let text = std::fs::read_to_string(&site_conf).expect("site file");
         assert!(!text.contains("shop.nginx.conf"), "{text}");
     }
+
+    // A save that started from something else is refused.
+    assert!(set("gzip on;").await.error.is_none());
+    for (field, value) in [("server", "apache"), ("was", "gzip off;\n")] {
+        let mut p = json!({"name": "shop", "rules": "etag on;"});
+        p[field] = value.into();
+        let e = call(&state, method::SITES_SET_CONFIG, p).await.error;
+        assert_eq!(e.expect(field).code, code::INVALID_PARAMS);
+    }
+    let p = json!({"name": "shop", "rules": "\u{feff}etag on;", "server": "nginx", "was": "gzip on;\n"});
+    let c = config(call(&state, method::SITES_SET_CONFIG, p).await);
+    assert_eq!(c.rules, "etag on;\n");
+
+    // With two broken files, each can still be mended.
+    let add = json!({"name": "blog", "root": www});
+    assert!(call(&state, method::SITES_ADD, add).await.error.is_none());
+    std::fs::write(&file, "refuse_me;").expect("break shop");
+    std::fs::write(file.with_file_name("blog.nginx.conf"), "refuse_me;").expect("break blog");
+    let c = config(set("gzip on;").await);
+    assert!(c.warnings[0].contains("not in use yet"), "{c:?}");
+    assert_eq!(c.rules, "gzip on;\n");
+    let p = json!({"name": "blog", "rules": ""});
+    let c = config(call(&state, method::SITES_SET_CONFIG, p).await);
+    assert!(c.warnings.is_empty(), "{c:?}");
 
     // Rules go with their site; app and unknown sites have none.
     assert!(set("gzip on;").await.error.is_none());

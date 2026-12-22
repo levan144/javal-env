@@ -14,10 +14,12 @@ use javal_env_core::config::Config;
 use javal_env_core::framework;
 use javal_env_core::paths::Paths;
 use javal_env_core::resolve::find_executable;
-use javal_env_core::rpc::{SiteAddParams, SiteConfig, SiteDetected, SiteInfo, SiteUpdateParams};
+use javal_env_core::rpc::{
+    SiteAddParams, SiteConfig, SiteDetected, SiteInfo, SiteRulesParams, SiteUpdateParams,
+};
 use javal_env_core::site::{
-    self, Layout, Listen, Site, SiteError, TlsFiles, apache_balancer, apache_vhost, nginx_server,
-    nginx_upstream, pool_name, pool_port, slashes,
+    self, Layout, Listen, Rules, Site, SiteError, TlsFiles, apache_balancer, apache_vhost,
+    nginx_server, nginx_upstream, pool_name, pool_port, slashes,
 };
 use javal_env_core::version::{Version, VersionRequest, best_match, installed_versions};
 
@@ -514,13 +516,14 @@ fn read_if_there(path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
+fn as_text(bytes: Option<Vec<u8>>) -> String {
+    String::from_utf8_lossy(&bytes.unwrap_or_default()).into_owned()
+}
+
 /// The web server config of one of the user's sites.
 pub fn config(paths: &Paths, name: &str) -> Result<SiteConfig> {
     let (site, path) = site_rules(paths, name)?;
-    let text = |path: &Path| -> Result<String> {
-        let bytes = read_if_there(path)?.unwrap_or_default();
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
-    };
+    let text = |path: &Path| read_if_there(path).map(as_text);
     let whole = crate::services::state_dir(paths, site.server())
         .join("sites")
         .join(format!("{SITE_FILE_PREFIX}{name}.conf"));
@@ -550,13 +553,30 @@ impl OldRules {
 }
 
 /// Replace the user's own rules of a site; blank text removes them.
-pub fn write_rules(paths: &Paths, name: &str, rules: &str) -> Result<OldRules> {
+pub fn write_rules(paths: &Paths, p: &SiteRulesParams) -> Result<OldRules> {
+    let name = &p.name;
     let (site, path) = site_rules(paths, name)?;
+    let server = site.server();
+    if let Some(s) = p.server.as_deref().filter(|s| *s != server) {
+        return Err(InstallError::Invalid(format!(
+            "`{name}` runs on {server} now, and these rules are for {s}"
+        )));
+    }
     let old = OldRules {
-        server: site.server().to_owned(),
+        server: server.to_owned(),
         bytes: read_if_there(&path)?,
         path,
     };
+    if p.was
+        .as_ref()
+        .is_some_and(|w| *w != as_text(old.bytes.clone()))
+    {
+        return Err(InstallError::Invalid(format!(
+            "the rules of `{name}` were changed elsewhere since you opened them"
+        )));
+    }
+    // Windows PowerShell starts UTF-8 files with a mark that no server reads.
+    let rules = p.rules.trim_start_matches('\u{feff}');
     let new = (!rules.trim().is_empty()).then(|| {
         let mut s = rules.trim_end().to_owned();
         s.push('\n');
@@ -731,8 +751,11 @@ pub fn render_sites(
             Layout::Proxied => Listen::Proxied(cert.as_ref()),
         };
         let rules = site::rules_file(&site::sites_dir(paths), &s.name, server);
-        let rules = rules.is_file().then(|| slashes(&rules.to_string_lossy()));
-        let rules = rules.as_deref();
+        let rules = read_if_there(&rules)?.map(|text| Rules {
+            path: slashes(&rules.to_string_lossy()),
+            text: as_text(Some(text)),
+        });
+        let rules = rules.as_ref();
         let mut text = match server {
             "apache" => apache_vhost(s, pool, listen, rules),
             _ => nginx_server(s, pool, &fastcgi_params, listen, rules),

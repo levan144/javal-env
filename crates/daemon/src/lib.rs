@@ -1487,71 +1487,78 @@ async fn reload_server(state: &State, spec: &ServiceSpec) -> Result<(), installe
     services::reload(spec, &state.paths, pid).await
 }
 
-/// Replace the user's own rules of a site. The web server reads them before
-/// they count: a running one while it reloads, a stopped one in a test run.
+/// Replace the user's own rules of a site, if the web server accepts them.
 /// When it refuses them, the old rules are back and nothing has changed.
 async fn set_site_config(state: &State, p: SiteRulesParams) -> Result<SiteConfig, RpcError> {
     let _guard = state.changes.lock().await;
-    let paths = state.paths.clone();
-    let name = p.name.clone();
-    let old = blocking(move || sites::write_rules(&paths, &name, &p.rules)).await?;
-    match use_rules(state, &old.server).await {
-        Ok(warnings) => {
-            let paths = state.paths.clone();
-            let mut config = blocking(move || sites::config(&paths, &p.name)).await?;
-            config.warnings = warnings;
-            Ok(config)
-        }
+    let write = async |p: &SiteRulesParams| {
+        let (paths, p) = (state.paths.clone(), p.clone());
+        blocking(move || sites::write_rules(&paths, &p)).await
+    };
+    let old = write(&p).await?;
+    let server = old.server.clone();
+    let own_file = format!("/{}.{server}.conf", p.name);
+    let warnings = match use_rules(state, &server).await {
+        Ok(warnings) => warnings,
         Err(e) => {
-            let server = old.server.clone();
             blocking(move || old.put_back()).await?;
-            // The files on disk name the old rules again; a running server
-            // never stopped using them.
-            match state.supervisor.active_spec(&server).await {
-                Some(spec) => rewrite_sites(state, &spec).await.map(drop),
-                None => {
-                    let paths = state.paths.clone();
-                    blocking(move || services::prepare(&paths, &server).map(drop)).await
-                }
+            // Were the files fine before? This also writes them back.
+            let fine_before = use_rules(state, &server).await.is_ok();
+            if fine_before || e.message.replace('\\', "/").contains(&own_file) {
+                return Err(RpcError::new(
+                    e.code,
+                    format!("nothing was changed: {}", e.message),
+                ));
             }
-            .unwrap_or_else(|e| warn!("site files not written back: {}", e.message));
-            Err(RpcError::new(
-                e.code,
-                format!("nothing was changed: {}", e.message),
-            ))
+            // Another site's rules are broken too. Refusing would leave no
+            // way to mend one after the other.
+            let anyway = SiteRulesParams {
+                was: None,
+                ..p.clone()
+            };
+            write(&anyway).await?;
+            vec![format!("saved, but not in use yet: {}", e.message)]
         }
-    }
+    };
+    let paths = state.paths.clone();
+    let mut config = blocking(move || sites::config(&paths, &p.name)).await?;
+    config.warnings = warnings;
+    Ok(config)
 }
 
-/// Bring `server` in line with changed rules, or test them when it does not
-/// run. Returns problems that do not come from the rules.
+/// Write the site files of `server`, let it test them,
+/// and reload it if it runs. Returns problems that do not come from rules.
 async fn use_rules(state: &State, server: &str) -> Result<Vec<String>, RpcError> {
-    if matches!(
+    let running = matches!(
         state.supervisor.status(server).await,
         Status::Running { .. }
-    ) && let Some(spec) = state.supervisor.active_spec(server).await
-    {
-        let warnings = rewrite_sites(state, &spec).await?;
-        reload_server(state, &spec).await.map_err(rpc_err)?;
-        return Ok(warnings);
-    }
-    let paths = state.paths.clone();
-    let owned = server.to_owned();
-    let ready = blocking(move || {
-        services::check_startable(&paths, &owned)?;
-        services::prepare_with_notes(&paths, &owned)
-    })
-    .await;
-    match ready {
-        Ok((spec, notes)) => {
-            services::check_config(&spec, &state.paths)
-                .await
-                .map_err(rpc_err)?;
-            Ok(notes)
+    );
+    let (spec, warnings) = match state.supervisor.active_spec(server).await {
+        Some(spec) if running => {
+            let warnings = rewrite_sites(state, &spec).await?;
+            (spec, warnings)
         }
-        // Not installed or turned off: nothing can read the rules yet.
-        Err(e) => Ok(vec![format!("saved, but not checked: {}", e.message)]),
+        _ => {
+            let paths = state.paths.clone();
+            let owned = server.to_owned();
+            let ready = blocking(move || {
+                services::check_startable(&paths, &owned)?;
+                services::prepare_with_notes(&paths, &owned)
+            });
+            match ready.await {
+                Ok(ready) => ready,
+                // Not installed or turned off: nothing can read them yet.
+                Err(e) => return Ok(vec![format!("saved, but not checked: {}", e.message)]),
+            }
+        }
+    };
+    services::check_config(&spec, &state.paths)
+        .await
+        .map_err(rpc_err)?;
+    if running {
+        reload_server(state, &spec).await.map_err(rpc_err)?;
     }
+    Ok(warnings)
 }
 
 /// After a site change: if a web server runs, rewrite its site files,

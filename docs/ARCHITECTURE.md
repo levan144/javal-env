@@ -652,15 +652,16 @@ for `.php` files, so PHP source is never served as a download.
 
 **The user's own rules** for a site are a plain file next to the site's,
 `<config>/sites/<name>.nginx.conf` or `<name>.apache.conf`, one per server so switching back
-finds them again. The written site file includes it: before our own rules for Nginx, where the
-first regex location wins, and after them for Apache, where the last setting wins.
-`sites.config` returns the rules and the whole written file. `sites.set_config` saves new rules
-only if the server accepts them: a running server reads them while it reloads, a stopped one in a
-test run (`nginx -t`, `httpd -t`) of the config it would start with. Refused rules are put back
-and the answer carries the server's message with file and line. Without an installed server they
-are saved with a warning. Removing a site removes its rules. Clients: `jve site config`, MCP
-`site_config` and `set_site_config` (needs `full`, since Apache rules can start programs), the
-config tab of the app's Sites page.
+finds them again. The written site file includes it: before our own rules for Nginx, where
+the first regex location wins, and after them for Apache, where the last setting wins. Nginx
+rules with a `location /` replace ours. `sites.config` returns the rules and the whole
+written file. `sites.set_config` saves new rules only if a test run (`nginx -t`, `httpd -t`)
+accepts the config with them, then reloads a running server. Refused rules are put back and
+the answer carries the server's message with file and line. They are saved with a warning
+when no server is installed, or when another site's broken rules are what it refuses.
+`server` and `was` guard against overwriting a change made meanwhile. Removing a site removes
+its rules. Clients: `jve site config`, MCP `site_config` and `set_site_config` (needs `full`,
+since Apache rules can start programs), the config tab of the app's Sites page.
 
 A PHP pool serves one minor version (`php-8.3`) with its newest installed patch. Windows has
 no PHP-FPM and php-cgi cannot fork workers there, so a pool is N plain `php-cgi -b`

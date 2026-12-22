@@ -33,24 +33,28 @@
       .then((d) => d.call<SiteConfig>("sites.config", { name }))
       .then((c) => {
         failed = "";
+        const draft = drafts.get(key);
+        text = draft?.text ?? c.rules;
+        if (draft && draft.was !== c.rules) refused = ELSEWHERE;
         config = c;
-        text = drafts.get(key) ?? c.rules;
       })
       .catch((e) => (failed = errorText(e)));
   });
 
   $effect(() => {
     if (!config) return;
-    if (changed) drafts.set(key, text);
+    if (changed) drafts.set(key, { text, was: config.rules });
     else drafts.delete(key);
   });
 
   async function save() {
-    if (busy || !changed) return;
+    if (busy || !config || !changed) return;
     busy = true;
     const sent = text;
+    const was = config.rules;
+    const d = await daemon();
     try {
-      const c = await (await daemon()).call<SiteConfig>("sites.set_config", { name, rules: sent });
+      const c = await d.call<SiteConfig>("sites.set_config", { name, rules: sent, server, was });
       refused = "";
       config = c;
       // Keep what was typed meanwhile.
@@ -60,11 +64,18 @@
       await refreshSites().catch(() => {});
     } catch (e) {
       refused = errorText(e);
+      // Changed in another program: the next save starts from what is there.
+      const now = await d.call<SiteConfig>("sites.config", { name }).catch(() => null);
+      if (now?.server === server && now.rules !== was) {
+        refused = ELSEWHERE;
+        config = now;
+      }
     } finally {
       busy = false;
     }
   }
 
+  const ELSEWHERE = "These rules were changed elsewhere since you started editing. Undo shows what is saved now, saving replaces it.";
   const colour = { comment: "text-muted", string: "text-ok", name: "text-nap" };
 </script>
 

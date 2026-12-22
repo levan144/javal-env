@@ -1125,7 +1125,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let s: SiteConfig = c
                 .call_as(
                     method::SITES_SET_CONFIG,
-                    serde_json::to_value(SiteRulesParams { name, rules })?,
+                    serde_json::to_value(SiteRulesParams {
+                        name,
+                        rules,
+                        server: None,
+                        was: None,
+                    })?,
                 )
                 .await?;
             if cli.json {

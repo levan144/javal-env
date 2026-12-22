@@ -450,6 +450,9 @@ export function mockTransport(): Transport {
     "sites.config": (p) => siteConfig(p.name),
     "sites.set_config": (p) => {
       const c = siteConfig(p.name);
+      if (p.was !== undefined && p.was !== c.rules) {
+        throw new DaemonError({ code: -32602, message: `the rules of \`${p.name}\` were changed elsewhere since you opened them` });
+      }
       const bad = c.server === "nginx" ? p.rules.split("\n").findIndex((l: string) => /^[^#]*[^;{}\s]\s*$/.test(l)) : -1;
       if (bad >= 0) {
         const message = `nothing was changed: nginx refused the new config: nginx: [emerg] invalid number of arguments in ${c.path}:${bad + 1}`;

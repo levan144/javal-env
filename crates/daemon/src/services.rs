@@ -1341,9 +1341,8 @@ pub async fn reload(spec: &ServiceSpec, paths: &Paths, pid: Option<u32>) -> Resu
     }
 }
 
-/// How Nginx tests its config. Not `check_args` in the manifest: its reload
-/// command reads the config anyway, and `-t` also binds the ports for a
-/// moment, which a running server should be spared.
+/// How Nginx tests its config. Not `check_args` in the manifest, which run
+/// before every reload: this also binds the ports for a moment.
 const NGINX_CHECK: &[&str] = &[
     "-p",
     "{state}/",
@@ -1354,26 +1353,51 @@ const NGINX_CHECK: &[&str] = &[
     "-t",
 ];
 
-/// Test the config that [`prepare`] just wrote for a web server that is not
-/// running.
+/// Test the config files of a web server, running or not, as far as a start
+/// would get with them.
 pub async fn check_config(spec: &ServiceSpec, paths: &Paths) -> Result<()> {
     let catalog = catalog(paths)?;
     let (_, t) = lookup(&catalog, &spec.name)?;
-    let nginx: Vec<String>;
-    let args = if spec.name == "nginx" {
-        nginx = NGINX_CHECK.iter().map(|a| (*a).to_owned()).collect();
-        &nginx
-    } else if let Some(args) = &t.check_args {
-        args
-    } else {
-        return Ok(());
-    };
-    match run_tool(spec, paths, t.launcher, args, "config check").await {
-        // The config is fine and only a port could not be bound; the start
-        // reports that better.
-        Err(e) if e.to_string().contains("syntax is ok") => Ok(()),
-        r => r,
+    if spec.name == "nginx" {
+        let args: Vec<String> = NGINX_CHECK.iter().map(|a| (*a).to_owned()).collect();
+        let Err(e) = run_tool(spec, paths, t.launcher, &args, "config check").await else {
+            return Ok(());
+        };
+        let message = e.to_string();
+        if only_ports_busy(&message, &spec.ports) {
+            return Ok(());
+        }
+        // Around the error Nginx says that the syntax is ok and the test failed.
+        const REFUSED: &str = "nginx refused the new config: ";
+        let errors: Vec<_> = message
+            .lines()
+            .filter(|l| l.contains("[emerg]"))
+            .map(|l| l.trim_start_matches(REFUSED))
+            .collect();
+        return Err(if errors.is_empty() {
+            e
+        } else {
+            InstallError::Failed(format!("{REFUSED}{}", errors.join("\n")))
+        });
     }
+    match &t.check_args {
+        Some(args) => run_tool(spec, paths, t.launcher, args, "config check").await,
+        None => Ok(()),
+    }
+}
+
+/// Whether `nginx -t` failed only because `ports` are taken, by the running
+/// Nginx itself for example. It opens log files first, so those were fine.
+fn only_ports_busy(message: &str, ports: &[u16]) -> bool {
+    let mut busy = false;
+    for line in message.lines().filter(|l| l.contains("[emerg]")) {
+        let ours = |p: &u16| line.contains(&format!("bind() to 127.0.0.1:{p} failed"));
+        if !ports.iter().any(ours) && !line.contains("still could not bind()") {
+            return false;
+        }
+        busy = true;
+    }
+    busy
 }
 
 /// Run the service's binary with manifest `args` and wait (15 s at most);
@@ -1465,6 +1489,19 @@ pub fn of_module(paths: &Paths, id: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_busy_port_is_no_config_problem() {
+        let ok = "nginx refused the new config: nginx: the configuration file x syntax is ok\n";
+        let bind = "nginx: [emerg] bind() to 127.0.0.1:18080 failed (98: Address in use)\n";
+        let still = "nginx: [emerg] still could not bind()\n";
+        let ports = [18080, 18443];
+        assert!(only_ports_busy(&format!("{ok}{bind}{still}"), &ports));
+        assert!(!only_ports_busy(&format!("{ok}{bind}"), &[80]));
+        let open = "nginx: [emerg] open() \"/no/a.log\" failed (2: No such file)\n";
+        assert!(!only_ports_busy(&format!("{ok}{open}"), &ports));
+        assert!(!only_ports_busy("nginx config check timed out", &ports));
+    }
 
     #[cfg(unix)]
     #[test]

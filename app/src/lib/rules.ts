@@ -55,6 +55,6 @@ export function tokens(text: string): Token[] {
   return out;
 }
 
-/** Edits that are not saved yet, by site and server, so that looking at
- *  another page does not lose them. */
-export const drafts = new Map<string, string>();
+/** Edits that are not saved yet and the rules they started from, by site and
+ *  server, so that looking at another page does not lose them. */
+export const drafts = new Map<string, { text: string; was: string }>();
