@@ -114,6 +114,25 @@ async fn disabling_a_module_stops_its_services() {
 }
 
 #[tokio::test]
+async fn a_start_between_two_tries_starts_afresh() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let state = State::new("test".into(), Paths::under(tmp.path()), None);
+    // Without the variable the fake ends at once, like a server that crashes.
+    let mut spec = fake_spec(tmp.path(), "nginx", None);
+    spec.env.clear();
+    state.supervisor().start(spec).await.expect("start fake");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while nginx_status(&call(&state, method::SERVICES_LIST, Value::Null).await) != "restarting" {
+        assert!(std::time::Instant::now() < deadline, "it never crashed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Nginx itself is not installed: only a new start can say so.
+    let r = call(&state, method::SERVICES_START, json!({"service": "nginx"})).await;
+    assert_eq!(err_code(&r), code::NOT_FOUND, "{r:?}");
+}
+
+#[tokio::test]
 async fn version_in_use_cannot_be_removed() {
     let tmp = tempfile::tempdir().expect("tmp");
     let paths = Paths::under(tmp.path());

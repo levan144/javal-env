@@ -1165,12 +1165,26 @@ async fn set_module_settings(
     Ok(out)
 }
 
+/// Start, stop or restart a service because someone asked for it.
 async fn service_action(
     state: &State,
     action: &str,
     name: &str,
 ) -> Result<javal_env_core::rpc::ServiceInfo, RpcError> {
     let guard = state.changes.lock().await;
+    // Between two tries after a crash, a start runs now and with the settings
+    // of now. Looked up under the lock: the try may have worked meanwhile.
+    // Wake-ups on demand do not come here, or their retries would keep a
+    // broken service from ever counting as failed.
+    let retrying = action == method::SERVICES_START
+        && service_info(state, name)
+            .await
+            .is_ok_and(|i| i.status == "restarting");
+    let action = if retrying {
+        method::SERVICES_RESTART
+    } else {
+        action
+    };
     service_action_locked(state, &guard, action, name).await
 }
 

@@ -534,7 +534,9 @@ SIGTERM. The manifest gives MariaDB 60 s (`stop_timeout_secs`, default 10 s) bef
 tree is ended. `stop_event` must contain `{pid}` and only letters, digits and `_`, so a
 manifest cannot signal another program's events. `services.start` answers once the
 service's ports accept connections (at most 15 s, sooner if it crashes), so a script can
-connect right after `jve start mariadb`. It survives a daemon crash and, with
+connect right after `jve start mariadb`; when the service is down again by then, `jve start`
+and `jve restart` name its log and exit with 1. A start asked for between two tries after a
+crash runs at once, with the settings of that moment. It survives a daemon crash and, with
 `keep_databases_running`, a clean exit (see [Databases and daemon exit](#databases-and-daemon-exit)).
 
 ## Apache
