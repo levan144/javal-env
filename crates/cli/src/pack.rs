@@ -57,6 +57,7 @@ pub fn pack(dir: &Path, out: Option<&Path>, url: Option<&str>) -> anyhow::Result
         permissions: plugin::permissions(&m),
         artifact: Artifact {
             url,
+            mirrors: Vec::new(),
             sha256: hex::encode(Sha256::digest(&bytes)),
             size: bytes.len() as u64,
             format: ArchiveFormat::Zip,

@@ -1,13 +1,13 @@
 # End-to-end check with the real programs on a Windows machine: installs
 # Nginx, Apache, PHP, MariaDB, Node.js and Composer from their own download
 # sites through a version list signed on the spot, then serves PHP pages that
-# talk to the database, over HTTP and HTTPS, changes the user's own rules, and
-# installs packages with npm and Composer.
+# talk to the database, over HTTP and HTTPS, changes the user's own rules,
+# installs packages with npm and Composer, and starts the other services.
 #
-# The list is scripts/windows-servers.json, in the format of the official
-# one. Archives are kept in -Archives, so that CI asks the download sites only
-# when the list changes. Nginx still comes from its site every time, to test
-# a real download.
+# The list is registry/index.json, the source of the official one. One version
+# of each program is tried here before it is published. Archives are kept in
+# -Archives, so that CI asks the download sites only when the list changes.
+# Nginx still comes from its site every time, to test a real download.
 #
 # Usage: scripts/windows-servers.ps1 [-Bin target\release] [-Archives folder]
 
@@ -74,19 +74,33 @@ function Process-Id($service) {
     return ($list.services | Where-Object name -eq $service).pid
 }
 
+function Expect-Nothing-Left {
+    $left = Get-Process | Where-Object { $_.Path -like "$root\*" }
+    if ($left) { throw "still running: $($left.Name -join ', ')" }
+}
+
 $env:JAVAL_ENV_HOME = $root
 $env:JAVAL_ENV_REGISTRY = "file:///" + ("$root\registry\" -replace '\\', '/' -replace ' ', '%20')
 
+# The versions to try; the newest of what is not named here.
+$lines = @{ php = "8.4."; mariadb = "11.8."; node = "24." }
+
 try {
     Step "Get the archives"
-    $index = Get-Content (Join-Path $PSScriptRoot "windows-servers.json") -Raw | ConvertFrom-Json
+    $index = Get-Content (Join-Path $PSScriptRoot "..\registry\index.json") -Raw | ConvertFrom-Json
     $wrong = @()
     foreach ($tool in $index.tools.PSObject.Properties) {
-        $entry = @($tool.Value.versions[0].platforms.PSObject.Properties)[0].Value
+        $line = $lines[$tool.Name]
+        $version = @($tool.Value.versions | Where-Object { "$($_.version)." -like "$line*" })[0]
+        if (-not $version) { throw "registry/index.json has no $($tool.Name) $line" }
+        $entry = @($version.platforms.PSObject.Properties)[0].Value
         $name = Split-Path $entry.url -Leaf
         $file = Join-Path $Archives $name
         if (-not (Test-Path $file)) {
-            curl.exe --silent --show-error --fail --location --retry 3 --output "$file.part" $entry.url
+            foreach ($url in @($entry.url) + @($entry.mirrors | Where-Object { $_ })) {
+                curl.exe --silent --show-error --fail --location --retry 5 --retry-all-errors --output "$file.part" $url
+                if ($LASTEXITCODE -eq 0) { break }
+            }
             if ($LASTEXITCODE -ne 0) { throw "downloading $($entry.url): curl exited $LASTEXITCODE" }
             Move-Item "$file.part" $file
         }
@@ -101,11 +115,11 @@ try {
             $entry.url = $name
         }
     }
-    if ($wrong) { throw "size or sha256 differ from windows-servers.json: $($wrong -join ', ')" }
+    if ($wrong) { throw "size or sha256 differ from registry/index.json: $($wrong -join ', ')" }
 
     Step "Sign the version list"
     $plugins = @{}
-    foreach ($name in "node", "composer") {
+    foreach ($name in "node", "composer", "mailpit", "garnet", "elasticsearch") {
         $zip = "$name-plugin.zip"
         $folder = Join-Path $PSScriptRoot "..\plugins\$name"
         $entry = Jve plugin pack $folder --out "$root\registry\$zip" --url $zip | ConvertFrom-Json
@@ -118,7 +132,9 @@ try {
 
     Step "Install"
     Jve enable apache | Out-Null
-    foreach ($tool in "nginx", "php", "mariadb", "apache") { Jve install $tool | Out-Null }
+    foreach ($tool in "nginx", "apache") { Jve install $tool | Out-Null }
+    Jve install php 8.4 | Out-Null
+    Jve install mariadb 11.8 | Out-Null
 
     Step "Two sites with PHP, one per web server"
     # Pages say which server and PHP they ran on, and ask the database.
@@ -167,8 +183,9 @@ echo 'php=', PHP_VERSION, ' memory=', ini_get('memory_limit'), ' soap=', (int) e
     Step "Node.js and Composer from plugins"
     foreach ($tool in "node", "composer") {
         Jve plugin install "ge.javal.env.$tool" | Out-Null
-        Jve install $tool | Out-Null
     }
+    Jve install node 24 | Out-Null
+    Jve install composer | Out-Null
     $path = $env:Path
     $env:Path = "$root\data\shims;$path"
     New-Item -ItemType Directory "$root\my app" | Out-Null
@@ -239,12 +256,58 @@ echo 'php=', PHP_VERSION, ' memory=', ini_get('memory_limit'), ' soap=', (int) e
         if ((Process-Id $server) -ne $before) { throw "$server restarted" }
     }
 
+    Step "Xdebug, a separate download"
+    Jve php 8.4 --on xdebug | Out-Null
+    $cli = & "$root\data\shims\php.exe" -r "echo 'xdebug=', phpversion('xdebug');"
+    Expect "$cli" "xdebug=3."
+    Expect (Get-Page "http://shop.test" "shop.test") "php=8.4"
+
+    Step "phpMyAdmin"
+    Jve enable phpmyadmin | Out-Null
+    Jve install phpmyadmin | Out-Null
+    Expect-Soon "phpmyadmin.test" "pma_username"
+
+    Step "Services from plugins"
+    foreach ($tool in "mailpit", "garnet", "elasticsearch") {
+        Jve plugin install "ge.javal.env.$tool" | Out-Null
+        Jve install $tool | Out-Null
+        Expect (Jve start $tool) "running"
+    }
+    Expect (Invoke-RestMethod "http://127.0.0.1:8025/api/v1/info" | ConvertTo-Json) "Version"
+    Expect (Invoke-RestMethod "http://127.0.0.1:9200" | ConvertTo-Json) "cluster_name"
+    $client = [System.Net.Sockets.TcpClient]::new("127.0.0.1", 6379)
+    $stream = $client.GetStream()
+    $stream.ReadTimeout = 10000
+    $ping = [Text.Encoding]::ASCII.GetBytes("*1`r`n`$4`r`nPING`r`n")
+    $stream.Write($ping, 0, $ping.Length)
+    $answer = [byte[]]::new(64)
+    Expect ([Text.Encoding]::ASCII.GetString($answer, 0, $stream.Read($answer, 0, 64))) "+PONG"
+    $client.Close()
+
     Step "Stop everything"
+    foreach ($s in "elasticsearch", "garnet", "mailpit") { Jve stop $s | Out-Null }
     foreach ($s in "apache", "nginx", "mariadb") { Jve stop $s | Out-Null }
     Jve daemon stop | Out-Null
     Start-Sleep 2
-    $left = Get-Process | Where-Object { $_.Path -like "$root\*" }
-    if ($left) { throw "still running: $($left.Name -join ', ')" }
+    Expect-Nothing-Left
+
+    Step "PostgreSQL"
+    # It refuses an elevated administrator, which this machine's user is. So
+    # the daemon runs as most people run it, without those rights.
+    runas /trustlevel:0x20000 "$((Resolve-Path $Bin).Path)\javal-envd.exe"
+    foreach ($try in 1..40) {
+        if ((Try-Jve daemon status).Code -eq 0) { break }
+        Start-Sleep -Milliseconds 500
+    }
+    Jve enable postgresql | Out-Null
+    Jve install postgresql | Out-Null
+    Jve start postgresql | Out-Null
+    Jve db postgresql create shop | Out-Null
+    Expect (Jve db postgresql list) "shop"
+    Jve stop postgresql | Out-Null
+    Jve daemon stop | Out-Null
+    Start-Sleep 2
+    Expect-Nothing-Left
     Write-Host "`nAll checks passed" -ForegroundColor Green
 } catch {
     Write-Host "FAIL: $_" -ForegroundColor Red

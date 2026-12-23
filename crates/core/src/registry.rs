@@ -132,6 +132,10 @@ pub struct VersionEntry {
 pub struct Artifact {
     /// `https://` URL, or a path relative to the registry base URL.
     pub url: String,
+    /// Other places with the same bytes, tried in order when `url` does not
+    /// have them (any more).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mirrors: Vec<String>,
     /// Lowercase hex SHA-256 of the archive.
     pub sha256: String,
     /// Archive size in bytes.
@@ -324,16 +328,18 @@ fn check_artifact(what: &str, a: &Artifact) -> Result<(), RegistryError> {
     if a.size == 0 || a.size > MAX_ARCHIVE_BYTES {
         return bad(format!("{what}: size {} out of range", a.size));
     }
-    let relative = !a.url.contains("://");
-    let unsafe_relative = a.url.contains(['\\', '%', '?', '#', ':'])
-        || a.url
-            .split('/')
-            .any(|p| p.is_empty() || p == ".." || p == ".");
-    if relative && unsafe_relative {
-        return bad(format!("{what}: relative url must stay under the registry"));
-    }
-    if !relative && !a.url.starts_with("https://") {
-        return bad(format!("{what}: url must use https"));
+    for url in std::iter::once(&a.url).chain(&a.mirrors) {
+        let relative = !url.contains("://");
+        let unsafe_relative = url.contains(['\\', '%', '?', '#', ':'])
+            || url
+                .split('/')
+                .any(|p| p.is_empty() || p == ".." || p == ".");
+        if relative && unsafe_relative {
+            return bad(format!("{what}: relative url must stay under the registry"));
+        }
+        if !relative && !url.starts_with("https://") {
+            return bad(format!("{what}: url must use https"));
+        }
     }
     if a.format == ArchiveFormat::File && a.file_name().is_none() {
         return bad(format!("{what}: url must end in the name of the file"));

@@ -45,11 +45,7 @@ default = ""
 [[services]]
 name = "garnet"
 binary = "GarnetServer"
-args = [
-    "--config-import-path", "{state}/garnet.conf",
-    "--checkpointdir", "{state}/checkpoints",
-    "--logdir", "{state}/data",
-]
+args = ["--config-import-path", "{state}/garnet.conf", "--checkpointdir", "{state}/checkpoints"]
 ports = ["{settings.port}"]
 
 [[services.files]]
