@@ -28,10 +28,11 @@ Website: [env.javal.ge](https://env.javal.ge)
 
 ## Install
 
-Not released yet. The installer for Windows 10 and 11 needs no administrator rights. It puts
-`jve`, `php` and the other commands on your `PATH`, does not start with Windows unless you
-turn that on in Settings, and its uninstaller keeps your databases and settings unless you
-tick the box to delete them.
+Test versions are on the [Releases page](https://github.com/levan144/javal-env/releases).
+They are not signed yet, so Windows warns when you start the installer. It runs on Windows 10
+and 11 and needs no administrator rights. It puts `jve`, `php` and the other commands on your
+`PATH`, does not start with Windows unless you turn that on in Settings, and its uninstaller
+keeps your databases and settings unless you tick the box to delete them.
 
 To build from source you need Rust 1.95 or newer, and Node 22+ with
 pnpm for the desktop app's page:
