@@ -101,8 +101,8 @@
           "platforms": {
             "any": {
               "url": "https://downloads.wordpress.org/release/wordpress-7.2.zip",
-              "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-              "size": 1,
+              "sha256": "1c2cc8b25bf47aedc0bf5efcdd3188280cadab326ef40f2f90f84940517889a7",
+              "size": 44133768,
               "format": "zip"
             }
           }
