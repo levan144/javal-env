@@ -1183,7 +1183,8 @@ in) and hooks. The hooks only call `javal-env.exe`, where the logic has tests:
   and deletes data and settings, without following links into the user's projects.
 - `scripts/windows-installer.ps1` installs, updates over a running app and MCP server, and
   uninstalls with and without the data on every pull request; the installer is kept as an artifact of the
-  run. A tag `v<version>` also makes a draft release with it.
+  run. A new version in `Cargo.toml` on `main` also makes a
+  draft release with it; publishing that makes the tag.
 
 ## MCP server
 
