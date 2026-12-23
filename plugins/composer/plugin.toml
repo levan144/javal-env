@@ -1,0 +1,17 @@
+api = 1
+id = "ge.javal.env.composer"
+name = "Composer"
+version = "0.1.0"
+tool = "composer"
+category = "tool"
+author = "Javal Env"
+license = "Apache-2.0"
+homepage = "https://getcomposer.org/"
+binaries = ["composer"]
+
+[description]
+en = "Installs the PHP packages of a project, with the PHP version that project uses."
+
+[scripts.composer]
+run = "php"
+files = ["composer.phar"]

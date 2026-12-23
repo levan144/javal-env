@@ -21,7 +21,7 @@ Website: [env.javal.ge](https://env.javal.ge)
 - **Secure by default:** services bind to `127.0.0.1`, the local API is reachable only by
   your user, downloads are checksum- and signature-verified.
 - **AI-ready:** a built-in MCP server with per-tool permissions and an audit log.
-- **Plugins:** add services such as Mailpit, a Redis-compatible cache or
+- **Plugins:** add Node.js, Composer, Mailpit, a Redis-compatible cache or
   Elasticsearch from signed registries; write your own with
   [docs/PLUGINS.md](docs/PLUGINS.md), with sandboxed WebAssembly code where config
   templates are not enough.

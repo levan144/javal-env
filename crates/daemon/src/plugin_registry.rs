@@ -335,6 +335,11 @@ fn download(paths: &Paths, source: &Source, id: &str, entry: &PluginVersion) -> 
             entry.artifact.root.as_deref(),
             &[id, &entry.version],
         )?,
+        ArchiveFormat::File | ArchiveFormat::Unknown => {
+            return Err(InstallError::Failed(format!(
+                "the package of {id} must be a zip"
+            )));
+        }
     }
     let meta = InstallMeta {
         source: source.meta_source(),

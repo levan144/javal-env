@@ -317,6 +317,15 @@ pub fn install(paths: &Paths, tool: &str, request: Option<&str>) -> Result<Insta
             tmp_root.display()
         )))?;
 
+    let unknown_format = || {
+        InstallError::Failed(format!(
+            "{tool} {version} is packed in a way this version of Javal Env does not know; \
+             update Javal Env"
+        ))
+    };
+    if artifact.format == ArchiveFormat::Unknown {
+        return Err(unknown_format());
+    }
     let archive = staging.path().join("archive");
     download_verified(&url, artifact, &archive)?;
     let unpacked = staging.path().join("unpacked");
@@ -327,6 +336,22 @@ pub fn install(paths: &Paths, tool: &str, request: Option<&str>) -> Result<Insta
             artifact.root.as_deref(),
             &[tool, &version],
         )?,
+        ArchiveFormat::File => {
+            let name = artifact.file_name().ok_or_else(|| {
+                InstallError::Failed(format!("{url} does not end in a file name"))
+            })?;
+            let file = unpacked.join(name);
+            fs::create_dir(&unpacked)
+                .and_then(|()| fs::rename(&archive, &file))
+                .map_err(io_err(format!("writing {}", file.display())))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o755))
+                    .map_err(io_err(format!("changing {}", file.display())))?;
+            }
+        }
+        ArchiveFormat::Unknown => return Err(unknown_format()),
     }
     let record = InstallRecord {
         tool: tool.to_owned(),

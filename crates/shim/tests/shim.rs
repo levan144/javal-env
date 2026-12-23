@@ -97,7 +97,7 @@ fn shim_map_names_the_tool() {
     let shim = shim_as(home, "mytool-cli");
     fs::write(
         home.join("data/shims/shims.json"),
-        r#"{"mytool-cli":"mytool"}"#,
+        r#"{"mytool-cli":{"tool":"mytool"}}"#,
     )
     .expect("map");
     let out = run(home, &shim);
@@ -108,6 +108,33 @@ fn shim_map_names_the_tool() {
     let out = run(home, &missing);
     assert_eq!(out.status.code(), Some(127), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stderr).contains("nothing-here"));
+}
+
+/// `npm` is a script: the shim starts `node` with it as the first argument.
+#[test]
+fn a_script_runs_through_its_program() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let home = tmp.path();
+    let version = home.join("data/versions/node/24.0.0");
+    fake_binary(&version.join(format!("node{EXE}")));
+    let shim = shim_as(home, "npm");
+    // cmd.exe stands in for node on Windows and reads `/c` anywhere.
+    fs::write(version.join("npm-cli.js"), "").expect("script");
+    fs::write(
+        home.join("data/shims/shims.json"),
+        r#"{"node":{"tool":"node"},"npm":{"tool":"node","script":{"run":"node","files":["npm-cli.js"]}}}"#,
+    )
+    .expect("map");
+    let out = run(home, &shim);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    #[cfg(unix)]
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        format!(
+            "ran node {} /c exit 3",
+            version.join("npm-cli.js").display()
+        )
+    );
 }
 
 /// `php` on the command line gets the settings of its sites, unless the

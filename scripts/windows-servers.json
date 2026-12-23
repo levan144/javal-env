@@ -63,6 +63,36 @@
           }
         }
       ]
+    },
+    "node": {
+      "versions": [
+        {
+          "version": "24.24.0",
+          "platforms": {
+            "windows-x86_64": {
+              "url": "https://nodejs.org/dist/v24.24.0/node-v24.24.0-win-x64.zip",
+              "sha256": "97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc",
+              "size": 37858374,
+              "format": "zip"
+            }
+          }
+        }
+      ]
+    },
+    "composer": {
+      "versions": [
+        {
+          "version": "2.11.4",
+          "platforms": {
+            "any": {
+              "url": "https://github.com/composer/composer/releases/download/2.11.4/composer.phar",
+              "sha256": "564e8ef1c09f08d3e3244b652e61379ee5153a8ea014debce0490ac9f81ec8de",
+              "size": 3846884,
+              "format": "file"
+            }
+          }
+        }
+      ]
     }
   }
 }

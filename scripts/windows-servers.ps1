@@ -1,7 +1,8 @@
-# End-to-end check with the real servers on a Windows machine: installs
-# Nginx, Apache, PHP and MariaDB from their own download sites through a
-# version list signed on the spot, then serves PHP pages that talk to the
-# database, over HTTP and HTTPS, and changes the user's own rules.
+# End-to-end check with the real programs on a Windows machine: installs
+# Nginx, Apache, PHP, MariaDB, Node.js and Composer from their own download
+# sites through a version list signed on the spot, then serves PHP pages that
+# talk to the database, over HTTP and HTTPS, changes the user's own rules, and
+# installs packages with npm and Composer.
 #
 # The list is scripts/windows-servers.json, in the format of the official
 # one. Archives are kept in -Archives, so that CI asks the download sites only
@@ -72,7 +73,7 @@ try {
     $index = Get-Content (Join-Path $PSScriptRoot "windows-servers.json") -Raw | ConvertFrom-Json
     $wrong = @()
     foreach ($tool in $index.tools.PSObject.Properties) {
-        $entry = $tool.Value.versions[0].platforms."windows-x86_64"
+        $entry = @($tool.Value.versions[0].platforms.PSObject.Properties)[0].Value
         $name = Split-Path $entry.url -Leaf
         $file = Join-Path $Archives $name
         if (-not (Test-Path $file)) {
@@ -94,6 +95,14 @@ try {
     if ($wrong) { throw "size or sha256 differ from windows-servers.json: $($wrong -join ', ')" }
 
     Step "Sign the version list"
+    $plugins = @{}
+    foreach ($name in "node", "composer") {
+        $zip = "$name-plugin.zip"
+        $folder = Join-Path $PSScriptRoot "..\plugins\$name"
+        $entry = Jve plugin pack $folder --out "$root\registry\$zip" --url $zip | ConvertFrom-Json
+        $plugins["ge.javal.env.$name"] = @{ versions = @($entry) }
+    }
+    $index | Add-Member plugins $plugins
     $index | ConvertTo-Json -Depth 10 | Set-Content "$root\registry\index.json"
     $env:JAVAL_ENV_TRUSTED_KEYS = (Jve registry keygen --out "$root\tmp\key.hex").Trim()
     Jve registry sign "$root\registry\index.json" --key "$root\tmp\key.hex" | Out-Null
@@ -145,6 +154,36 @@ echo 'php=', PHP_VERSION, ' memory=', ini_get('memory_limit'), ' soap=', (int) e
     }
     $cli = & "$root\data\shims\php.exe" -r "echo ini_get('memory_limit'), (int) extension_loaded('mbstring');"
     Expect "$cli" "640M1"
+
+    Step "Node.js and Composer from plugins"
+    foreach ($tool in "node", "composer") {
+        Jve plugin install "ge.javal.env.$tool" | Out-Null
+        Jve install $tool | Out-Null
+    }
+    $path = $env:Path
+    $env:Path = "$root\data\shims;$path"
+    New-Item -ItemType Directory "$root\my app" | Out-Null
+    Push-Location "$root\my app"
+    try {
+        foreach ($command in "node", "npm", "npx", "composer") {
+            if ((Get-Command $command).Source -notlike "$root\*") { throw "$command is another program" }
+        }
+        Expect "$(node -v)" "v24."
+        # A .cmd file would take & and % apart.
+        Set-Content package.json '{ "name": "app", "scripts": { "which": "node -p process.execPath" } }'
+        npm pkg set "description=a & b %OS%"
+        Expect (Get-Content package.json -Raw) "a & b %OS%"
+        Expect "$(npm run which)" "$root\data\versions\node"
+        npm install is-odd --no-audit --no-fund | Out-Null
+        if (-not (Test-Path "node_modules\is-odd")) { throw "npm installed nothing" }
+        # Asks packagist.org, so PHP needs openssl and zip.
+        composer require psr/log --no-interaction --no-progress
+        if ($LASTEXITCODE -ne 0) { throw "composer exited $LASTEXITCODE" }
+        if (-not (Test-Path "vendor\psr\log")) { throw "composer installed nothing" }
+    } finally {
+        Pop-Location
+        $env:Path = $path
+    }
 
     Step "Database import and export"
     $sql = "CREATE TABLE t (id INT PRIMARY KEY, name TEXT);`nINSERT INTO t VALUES (1, 'one'), (2, 'two');`n"
