@@ -271,7 +271,7 @@ echo 'php=', PHP_VERSION, ' memory=', ini_get('memory_limit'), ' soap=', (int) e
     foreach ($tool in "mailpit", "garnet", "elasticsearch") {
         Jve plugin install "ge.javal.env.$tool" | Out-Null
         Jve install $tool | Out-Null
-        Jve start $tool | Out-Null
+        Expect (Jve start $tool) "running"
     }
     Expect (Invoke-RestMethod "http://127.0.0.1:8025/api/v1/info" | ConvertTo-Json) "Version"
     Expect (Invoke-RestMethod "http://127.0.0.1:9200" | ConvertTo-Json) "cluster_name"
