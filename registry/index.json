@@ -343,6 +343,96 @@
           }
         }
       ]
+    },
+    "elasticsearch": {
+      "versions": [
+        {
+          "version": "9.6.0",
+          "platforms": {
+            "windows-x86_64": {
+              "url": "https://artifacts.elastic.co/downloads/elasticsearch/elasticsearch-9.6.0-windows-x86_64.zip",
+              "sha256": "ba62b40d468a1b51d62e75fef0d7c22a67aa9da5f709b5159bc492a7c2e4d6ab",
+              "size": 656913738,
+              "format": "zip"
+            }
+          }
+        }
+      ]
+    },
+    "php-8.2-xdebug": {
+      "versions": [
+        {
+          "version": "3.5.3",
+          "platforms": {
+            "windows-x86_64": {
+              "url": "https://downloads.php.net/~windows/pecl/releases/xdebug/3.5.3/php_xdebug-3.5.3-8.2-nts-vs16-x64.zip",
+              "sha256": "78b18873c20e6ac38bbda1b17e272db4ba0c47b1eb99a0179440bd0ea82d8f18",
+              "size": 624513,
+              "format": "zip"
+            }
+          }
+        }
+      ]
+    },
+    "php-8.3-xdebug": {
+      "versions": [
+        {
+          "version": "3.5.3",
+          "platforms": {
+            "windows-x86_64": {
+              "url": "https://downloads.php.net/~windows/pecl/releases/xdebug/3.5.3/php_xdebug-3.5.3-8.3-nts-vs16-x64.zip",
+              "sha256": "9883a4361e2f7208ea15b6dbc66f346f2bb5b9a168384f37c5433833c7420ccd",
+              "size": 621944,
+              "format": "zip"
+            }
+          }
+        }
+      ]
+    },
+    "php-8.4-xdebug": {
+      "versions": [
+        {
+          "version": "3.5.3",
+          "platforms": {
+            "windows-x86_64": {
+              "url": "https://downloads.php.net/~windows/pecl/releases/xdebug/3.5.3/php_xdebug-3.5.3-8.4-nts-vs17-x64.zip",
+              "sha256": "0d8bfc5524343f89caf66f400e63e8bd83fc84dec885b053ec8aabe8945418f4",
+              "size": 847584,
+              "format": "zip"
+            }
+          }
+        }
+      ]
+    },
+    "php-8.5-xdebug": {
+      "versions": [
+        {
+          "version": "3.5.3",
+          "platforms": {
+            "windows-x86_64": {
+              "url": "https://downloads.php.net/~windows/pecl/releases/xdebug/3.5.3/php_xdebug-3.5.3-8.5-nts-vs17-x64.zip",
+              "sha256": "1085ff005c513757f428d3ab792a2d5ce007e382ffef9ef422de347d3bed830d",
+              "size": 841946,
+              "format": "zip"
+            }
+          }
+        }
+      ]
+    },
+    "php-8.6-xdebug": {
+      "versions": [
+        {
+          "version": "3.5.3",
+          "platforms": {
+            "windows-x86_64": {
+              "url": "https://downloads.php.net/~windows/pecl/releases/xdebug/3.5.3/php_xdebug-3.5.3-8.6-nts-vs18-x64.zip",
+              "sha256": "d1c1cd9e627ea9308e95dac926605c176d8f2601a96f738f93ffb424dd132a8f",
+              "size": 872669,
+              "format": "zip"
+            }
+          }
+        }
+      ]
     }
   }
 }
