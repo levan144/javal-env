@@ -103,7 +103,7 @@ async fn install_list_remove_and_guards() {
                     { "version": "8.3.14", "platforms": { &platform: { "url": "php/php-8.3.14.zip", "sha256": sha_a, "size": size_a } } },
                     { "version": "8.3.9", "platforms": { &platform: { "url": "php/php-8.3.9.zip", "sha256": sha_b, "size": size_b } } },
                     { "version": "8.2.0", "platforms": { &platform: { "url": "bad.zip", "sha256": "0".repeat(64), "size": size_bad } } },
-                    { "version": "8.1.0", "platforms": { "any": { "url": "php/tool.phar", "sha256": sha_file, "size": 5, "format": "file" } } },
+                    { "version": "8.1.0", "platforms": { "any": { "url": "gone/tool.phar", "mirrors": ["bad.zip", "php/tool.phar"], "sha256": sha_file, "size": 5, "format": "file" } } },
                     { "version": "8.0.0", "platforms": { "any": { "url": "x.tar.xz", "sha256": sha_file, "size": 5, "format": "tar.xz" } } }
                 ]},
                 "mysql": { "versions": [

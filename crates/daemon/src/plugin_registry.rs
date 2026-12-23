@@ -316,8 +316,7 @@ pub fn fetch(
 }
 
 fn download(paths: &Paths, source: &Source, id: &str, entry: &PluginVersion) -> Result<Package> {
-    let url = installer::artifact_url(&source.base, &entry.artifact);
-    info!(plugin = %id, version = %entry.version, %url, "downloading plugin");
+    info!(plugin = %id, version = %entry.version, url = entry.artifact.url, "downloading plugin");
     let tmp_root = paths.data_dir().join("tmp");
     fs::create_dir_all(&tmp_root)
         .map_err(|e| InstallError::Failed(format!("creating {}: {e}", tmp_root.display())))?;
@@ -326,7 +325,7 @@ fn download(paths: &Paths, source: &Source, id: &str, entry: &PluginVersion) -> 
         .tempdir_in(&tmp_root)
         .map_err(|e| InstallError::Failed(format!("creating a staging folder: {e}")))?;
     let archive = staging.path().join("package");
-    installer::download_verified(&url, &entry.artifact, &archive)?;
+    installer::download(&source.base, &entry.artifact, &archive)?;
     let dir = staging.path().join("unpacked");
     match entry.artifact.format {
         ArchiveFormat::Zip => installer::extract_zip(

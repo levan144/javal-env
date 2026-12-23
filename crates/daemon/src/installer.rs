@@ -305,8 +305,7 @@ pub fn install(paths: &Paths, tool: &str, request: Option<&str>) -> Result<Insta
         });
     }
 
-    let url = artifact_url(&base, artifact);
-    info!(%tool, %version, %url, "installing");
+    info!(%tool, %version, url = artifact.url, "installing");
     let tmp_root = paths.data_dir().join("tmp");
     fs::create_dir_all(&tmp_root).map_err(io_err(format!("creating {}", tmp_root.display())))?;
     let staging = tempfile::Builder::new()
@@ -319,7 +318,7 @@ pub fn install(paths: &Paths, tool: &str, request: Option<&str>) -> Result<Insta
 
     let unpacked = staging.path().join("unpacked");
     let archive = staging.path().join("archive");
-    fetch(&url, artifact, &archive, &unpacked, &[tool, &version])?;
+    let url = fetch(&base, artifact, &archive, &unpacked, &[tool, &version])?;
     let record = InstallRecord {
         tool: tool.to_owned(),
         version: version.clone(),
@@ -347,22 +346,24 @@ pub fn install(paths: &Paths, tool: &str, request: Option<&str>) -> Result<Insta
 }
 
 /// Download `artifact` to the file `archive`, check it and unpack it into the
-/// folder `dest`, which may exist if it is empty.
+/// folder `dest`, which may exist if it is empty. Returns where it came from.
 fn fetch(
-    url: &str,
+    base: &str,
     artifact: &Artifact,
     archive: &Path,
     dest: &Path,
     wrapper_hints: &[&str],
-) -> Result<()> {
+) -> Result<String> {
     if artifact.format == ArchiveFormat::Unknown {
         return Err(InstallError::Failed(format!(
-            "{url} is packed in a way this version of Javal Env does not know; update Javal Env"
+            "{} is packed in a way this version of Javal Env does not know; update Javal Env",
+            artifact.url
         )));
     }
-    download_verified(url, artifact, archive)?;
+    let url = download(base, artifact, archive)?;
     if artifact.format != ArchiveFormat::File {
-        return extract_zip(archive, dest, artifact.root.as_deref(), wrapper_hints);
+        extract_zip(archive, dest, artifact.root.as_deref(), wrapper_hints)?;
+        return Ok(url);
     }
     let name = artifact
         .file_name()
@@ -377,7 +378,7 @@ fn fetch(
         fs::set_permissions(&file, fs::Permissions::from_mode(0o755))
             .map_err(io_err(format!("changing {}", file.display())))?;
     }
-    Ok(())
+    Ok(url)
 }
 
 /// Unpack the newest `tool` of the official registry into the empty folder
@@ -387,8 +388,7 @@ pub fn unpack_newest(paths: &Paths, tool: &str, dest: &Path) -> Result<()> {
     let (entry, artifact) = index
         .find(tool, &VersionRequest::Latest, &current_platform())
         .ok_or_else(|| InstallError::NotFound(format!("no {tool} in the registry")))?;
-    let url = artifact_url(&base, artifact);
-    info!(%tool, version = %entry.version, %url, "downloading for a new project");
+    info!(%tool, version = %entry.version, url = artifact.url, "downloading for a new project");
     let tmp_root = paths.data_dir().join("tmp");
     fs::create_dir_all(&tmp_root).map_err(io_err(format!("creating {}", tmp_root.display())))?;
     let staging = tempfile::Builder::new()
@@ -399,7 +399,7 @@ pub fn unpack_newest(paths: &Paths, tool: &str, dest: &Path) -> Result<()> {
             tmp_root.display()
         )))?;
     let archive = staging.path().join("archive");
-    fetch(&url, artifact, &archive, dest, &[tool, &entry.version])
+    fetch(&base, artifact, &archive, dest, &[tool, &entry.version]).map(|_| ())
 }
 
 /// Delete an installed version.
@@ -466,12 +466,26 @@ pub fn sweep_tmp(paths: &Paths) {
     }
 }
 
-pub fn artifact_url(base: &str, artifact: &Artifact) -> String {
-    if artifact.url.contains("://") {
-        artifact.url.clone()
-    } else {
-        format!("{base}{}", artifact.url)
+/// Download `artifact` of the registry at `base` into `dest` from the first
+/// place that has the bytes the index lists. Returns that place; the error
+/// is the one of `url` itself.
+pub fn download(base: &str, artifact: &Artifact, dest: &Path) -> Result<String> {
+    let mut first = None;
+    for url in std::iter::once(&artifact.url).chain(&artifact.mirrors) {
+        let url = if url.contains("://") {
+            url.clone()
+        } else {
+            format!("{base}{url}")
+        };
+        match download_verified(&url, artifact, dest) {
+            Ok(()) => return Ok(url),
+            Err(e) => {
+                warn!(%url, error = %e, "download failed");
+                first.get_or_insert(e);
+            }
+        }
     }
+    Err(first.unwrap_or_else(|| InstallError::Failed(format!("{} has no address", artifact.url))))
 }
 
 /// `file://` URLs map to local paths (mirrors and tests); everything else goes
@@ -586,7 +600,7 @@ pub fn fetch_bytes(url: &str, limit: u64) -> Result<Vec<u8>> {
 }
 
 /// Stream `url` into `dest`, checking size and SHA-256 against the index.
-pub fn download_verified(url: &str, artifact: &Artifact, dest: &Path) -> Result<()> {
+fn download_verified(url: &str, artifact: &Artifact, dest: &Path) -> Result<()> {
     let mut reader = open_url(url, artifact.size + 1)?;
     let mut file = File::create(dest).map_err(io_err(format!("creating {}", dest.display())))?;
     let mut hasher = Sha256::new();
