@@ -340,11 +340,17 @@ mod tests {
     fn env_keys_are_merged_split_and_deduplicated() {
         let mut c = Config::default();
         c.registry.trusted_keys = vec!["bb".into(), " aa ".into()];
+        // The official keys are always among them.
+        let with_official = |own: &[&'static str]| {
+            let mut keys = [OFFICIAL_KEYS, own].concat();
+            keys.sort_unstable();
+            keys
+        };
         assert_eq!(
             c.trusted_keys_with(Some(" cc, ,aa".into())),
-            vec!["aa", "bb", "cc"]
+            with_official(&["aa", "bb", "cc"])
         );
-        assert_eq!(c.trusted_keys_with(None), vec!["aa", "bb"]);
+        assert_eq!(c.trusted_keys_with(None), with_official(&["aa", "bb"]));
     }
 
     #[test]

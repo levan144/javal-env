@@ -24,10 +24,12 @@ use crate::version::{Version, VersionRequest};
 /// Where the official registry will be served from.
 pub const DEFAULT_REGISTRY_URL: &str = "https://env.javal.ge/registry/v1/";
 
-/// Public keys (hex) of the official registry. Empty until the signing key
-/// is created; until then only keys from `config.toml` or
-/// `JAVAL_ENV_TRUSTED_KEYS` are trusted.
-pub const OFFICIAL_KEYS: &[&str] = &[];
+/// Public keys (hex) of the official registry: the one that signs the
+/// published list, and a spare whose secret half stays offline.
+pub const OFFICIAL_KEYS: &[&str] = &[
+    "f6bc6865d0518ce4e8ce2932dc862220164ff8851cb9b60a240075707deae1c8",
+    "b5a82b8b05a02ed8608c0768840807fa2141f80b446a5150080cd3785a7e59d0",
+];
 
 /// File names under the registry base URL.
 pub const INDEX_FILE: &str = "index.json";
@@ -699,6 +701,17 @@ mod tests {
             verify_index(&idx, &sig, &[], 1_000, 0),
             Err(RegistryError::NoTrustedKeys)
         ));
+    }
+
+    #[test]
+    fn official_keys_are_two_usable_keys() {
+        // One bad key would make every list fail, see `verify_index`.
+        let keys: Vec<_> = OFFICIAL_KEYS
+            .iter()
+            .map(|k| parse_public_key(k).expect("official key"))
+            .collect();
+        assert_eq!(keys.len(), 2);
+        assert_ne!(keys[0], keys[1]);
     }
 
     #[test]
