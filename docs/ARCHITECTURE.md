@@ -1171,17 +1171,21 @@ in) and hooks. The hooks only call `javal-env.exe`, where the logic has tests:
   `javal-env.exe`, and `jve path add` runs. That puts the shims folder and the program
   folder in front of the user's own `PATH`; the machine's `PATH` still comes before both,
   which `jve doctor` reports when it matters.
+- **Update by hand:** an installer of a newer version updates after one click. The
+  template's question whether to uninstall first, with "yes" as its suggestion, is
+  passed; it still comes for the same and for an older version.
 - **Start with Windows** is off. `settings.set {start_with_windows}` writes or deletes the
   entry in the user's `Run` key, which is the setting itself, and respects what the user
   switched off in Task Manager. The entry starts the app with `--tray`: no window.
 - **Uninstall** runs `jve cleanup`: stops every service, removes the hosts helper (asks for
   administrator rights; it stays while another user of the computer has names in the hosts
   file: RPC `hosts.leave`) and the folders from `PATH`. When a part fails, the user can try
-  again, and no data is deleted. An installer that uninstalls the old version first can
+  again, and no data is deleted. An installer that uninstalls the other version first can
   leave all of this alone; the user is asked. With "Delete the application data"
   ticked, and confirmed, `jve cleanup --data` also removes the local CA from the trust store
   and deletes data and settings, without following links into the user's projects.
-- `scripts/windows-installer.ps1` installs, updates over a running app and MCP server, and
+- `scripts/windows-installer.ps1` installs, updates over a running app and MCP server (silently, by
+  clicking and from inside the app), and
   uninstalls with and without the data on every pull request; the installer is kept as an artifact of the
   run. A new version in `Cargo.toml` on `main` also makes a
   draft release with it; publishing that makes the tag.
