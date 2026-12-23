@@ -73,7 +73,9 @@ try {
     $info.UseShellExecute = $false
     $mcp = [Diagnostics.Process]::Start($info)
     Start-Sleep 5
-    Check "the app is in the tray" (-not $tray.HasExited -and $tray.MainWindowHandle -eq 0)
+    Check "the app runs" (-not $tray.HasExited)
+    # Its page would run in a web view of its own.
+    Check "it opened no window" (-not (Get-CimInstance Win32_Process -Filter "ParentProcessId=$($tray.Id)"))
     Check "the MCP server runs" (-not $mcp.HasExited)
     Install
     Check "the MCP server still runs" (-not $mcp.HasExited)
