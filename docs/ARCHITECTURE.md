@@ -119,7 +119,7 @@ A registry is two static files under a base URL (default
 The daemon accepts an index only if a trusted key signed it, it has not expired and its
 `serial` is not below the highest one it accepted before (stored in
 `<data>/registry/state.json`), which blocks rollback to an old index. Trusted keys are the
-built-in official keys (none until the official key exists), `trusted_keys` in
+built-in official keys, `trusted_keys` in
 `config.toml` and `JAVAL_ENV_TRUSTED_KEYS`. Both environment variables are read by the daemon, so they
 take effect when it starts (`jve daemon stop` first if it is already running).
 
@@ -141,9 +141,8 @@ behind `env.javal.ge`, an address that can move elsewhere. Only the signing job 
 key. It waits for the owner's approval (environment `version-list`), signs with `openssl`
 (`scripts/sign-registry.sh`), runs nothing that was built, and refuses a list whose programs
 or plugin packages differ from the reviewed files (`scripts/check-registry.py`). The last job installs from the signed list with the built-in
-keys, so a list that no app accepts never goes out; until `OFFICIAL_KEYS` is filled it stops
-there. Two keys belong in it before the first release: the one that signs, and a spare that
-stays offline. If the first one leaks, the next list is signed with the spare, which released
+keys, so a list that no app accepts never goes out. `OFFICIAL_KEYS` holds two keys: the one
+that signs, and a spare that stays offline. If the first one leaks, the next list is signed with the spare, which released
 apps then already trust.
 
 Publishing: `jve registry keygen --out key.hex` prints the public key;
