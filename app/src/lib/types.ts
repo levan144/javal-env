@@ -389,6 +389,13 @@ export interface PluginInfo {
   warnings?: string[];
 }
 
+/** The newest Javal Env (`app.newest`). */
+export interface NewestResult {
+  current: string;
+  newer: boolean;
+  release?: { version: string; url: string };
+}
+
 /** A plugin a registry offers (`plugins.available`). */
 export interface AvailablePlugin {
   id: string;

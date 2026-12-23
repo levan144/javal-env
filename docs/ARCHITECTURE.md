@@ -108,6 +108,11 @@ A registry is two static files under a base URL (default
   `root` names the archive folder to unpack when other files sit beside it (Apache Lounge).
   The platform `any` is for archives that fit every platform (phpMyAdmin); an entry for
   this platform wins over it. Artifact URLs are `https://` or relative to the base URL.
+- `app` in it, `{ version, url }`, names the newest release of Javal Env and the page to get it
+  from. `app.newest` (`jve update`, MCP `check_for_update`, a card on the Overview page)
+  compares it with the running version and installs nothing. The page makes the daemon read the
+  list at most once a day and shows no error; the other two read it now. After a release is published, `registry/index.json` gets the new
+  `app` and the list goes out again.
 - `index.json.sig`: `{ "signatures": [{ "key_id", "signature" }] }`, Ed25519 over the
   exact bytes of `index.json`. `key_id` is the first 8 bytes of SHA-256 of the public key.
 

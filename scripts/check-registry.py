@@ -26,6 +26,7 @@ def same(what, found, expected):
 
 reviewed = json.loads((root / "registry/index.json").read_text())
 same("the programs", index["tools"], reviewed["tools"])
+same("the app release", index.get("app"), reviewed.get("app"))
 same("the fields", set(index), {*reviewed, "plugins"})
 same("the schema", index["schema"], reviewed["schema"])
 

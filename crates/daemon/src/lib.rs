@@ -18,6 +18,7 @@ pub mod installer;
 mod listeners;
 pub mod metrics;
 pub mod modules;
+mod newest;
 pub mod ondemand;
 mod php;
 pub mod phpmyadmin;
@@ -43,8 +44,8 @@ use javal_env_core::paths::Paths;
 use javal_env_core::rpc::{
     DbCreateParams, DbExportParams, DbImportParams, DbPasswordParams, Event, Id, InstallParams,
     InstalledResult, LogsParams, LogsResult, METRICS_INTERVAL_MS, MetricsHistoryParams,
-    MetricsHistoryResult, ModuleParams, ModuleSettingsPatch, ModulesResult, Notification,
-    OnDemandParams, PhpInfo, PhpResult, PhpSetParams, PingResult, PluginIdParams,
+    MetricsHistoryResult, ModuleParams, ModuleSettingsPatch, ModulesResult, NewestParams,
+    Notification, OnDemandParams, PhpInfo, PhpResult, PhpSetParams, PingResult, PluginIdParams,
     PluginInstallLocalParams, PluginInstallParams, PluginRemoveParams, PluginSourceAddParams,
     PluginSourceRemoveParams, PluginSourcesResult, PluginsResult, ProxyStatus, RemoveParams,
     Request, Response, RpcError, RunActionParams, ServiceParams, ServiceVersionParams,
@@ -424,6 +425,15 @@ async fn handle(req: Request, state: &State) -> Response {
                 blocking(move || installer::installed(&paths, p.tool.as_deref()))
                     .await
                     .and_then(|versions| to_value(InstalledResult { versions }))
+            }
+            Err(e) => Err(e),
+        },
+        method::APP_NEWEST => match params::<NewestParams>(req.params) {
+            Ok(p) => {
+                let paths = state.paths.clone();
+                blocking(move || newest::get(&paths, p.refresh))
+                    .await
+                    .and_then(to_value)
             }
             Err(e) => Err(e),
         },

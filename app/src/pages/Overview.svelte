@@ -13,7 +13,7 @@
   import { href, NEW } from "../lib/route";
   import { KIND_LABEL, kindColor, kindOf, ownSites, portsInUse, shownServices, siteState, stateText } from "../lib/services";
   import { app, errorText, serviceAction, toast } from "../lib/state.svelte";
-  import type { HostsStatus, ModuleInfo, ProxyStatus, TlsStatus } from "../lib/types";
+  import type { HostsStatus, ModuleInfo, NewestResult, ProxyStatus, TlsStatus } from "../lib/types";
   import { usage, type Metric } from "../lib/usage";
 
   const SITES = 5;
@@ -25,6 +25,7 @@
   let modules = $state<ModuleInfo[]>([]);
   let fixing = $state<string | null>(null);
   let now = $state(Date.now());
+  let newest = $state<NewestResult | null>(null);
 
   const services = $derived(shownServices(app));
   const totals = $derived(summary(app));
@@ -76,6 +77,11 @@
     return () => clearTimeout(again);
   });
 
+  const askNewest = () => void read<NewestResult>("app.newest").then((r) => (newest = r ?? newest));
+  $effect(() => {
+    if (app.connected) askNewest();
+  });
+
   async function fix(id: string, f: Fix) {
     fixing = id;
     try {
@@ -94,6 +100,9 @@
     }
   }
 </script>
+
+<!-- The page may stay open for weeks; the daemon looks once a day at most. -->
+<svelte:window onfocus={askNewest} />
 
 <div class="page @container">
   <header class="mb-5">
@@ -226,6 +235,20 @@
           </div>
         </section>
       {/each}
+
+      <!-- With another version of the service running, the update is half done. -->
+      {#if newest?.newer && newest.release && !app.otherVersion}
+        <section class="card flex items-center gap-4 px-5 py-4" aria-labelledby="o-newer">
+          <div class="min-w-0 flex-1">
+            <h2 id="o-newer" class="text-base font-medium">Javal Env {newest.release.version} is out</h2>
+            <p class="text-[13px] text-muted">You have {newest.current}.</p>
+          </div>
+          <a class="btn border-line bg-panel text-soft hover:text-fg" href={newest.release.url} target="_blank" rel="noreferrer">
+            <ExternalLink class="size-4" strokeWidth={1.75} />
+            Get it
+          </a>
+        </section>
+      {/if}
 
       <section class="card" aria-labelledby="o-sites">
         <header class="flex items-center justify-between px-5 pt-4 pb-3">
