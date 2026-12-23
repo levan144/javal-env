@@ -28,7 +28,12 @@ Website: [env.javal.ge](https://env.javal.ge)
 
 ## Install
 
-Not released yet. To build from source you need Rust 1.95 or newer, and Node 22+ with
+Not released yet. The installer for Windows 10 and 11 needs no administrator rights. It puts
+`jve`, `php` and the other commands on your `PATH`, does not start with Windows unless you
+turn that on in Settings, and its uninstaller keeps your databases and settings unless you
+tick the box to delete them.
+
+To build from source you need Rust 1.95 or newer, and Node 22+ with
 pnpm for the desktop app's page:
 
 ```sh
@@ -56,6 +61,8 @@ jve paths             # where data, config, versions and logs live
 jve which php         # which PHP the current folder resolves to
 jve doctor            # what does not work yet, and how to fix it
 jve daemon stop       # waits until the databases have stopped
+jve path add          # puts php and the others on your PATH (the installer does it)
+jve settings --start-with-windows on
 ```
 
 ### Modules

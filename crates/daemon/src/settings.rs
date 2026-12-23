@@ -7,8 +7,9 @@ use std::path::Path;
 use javal_env_core::config::Config;
 use javal_env_core::paths::Paths;
 use javal_env_core::rpc::{Settings, SettingsPatch};
-use tracing::info;
+use tracing::{info, warn};
 
+use crate::autostart;
 use crate::installer::InstallError;
 
 type Result<T> = std::result::Result<T, InstallError>;
@@ -23,12 +24,23 @@ pub fn get(paths: &Paths) -> Result<Settings> {
     Ok(Settings {
         keep_databases_running: c.keep_databases_running(),
         front_proxy: c.front_proxy(),
+        // Not worth losing the other settings for.
+        start_with_windows: autostart::get().unwrap_or_else(|e| {
+            warn!(error = %e, "reading the start with Windows");
+            None
+        }),
         warnings: Vec::new(),
     })
 }
 
 /// Apply `patch`, save it and return the new settings.
 pub fn set(paths: &Paths, patch: &SettingsPatch) -> Result<Settings> {
+    // First, because it can be refused: then nothing else has changed.
+    if let Some(on) = patch.start_with_windows {
+        autostart::set(on)
+            .map_err(|e| InstallError::Invalid(format!("changing the start with Windows: {e}")))?;
+        info!(on, "start with Windows");
+    }
     if let Some(keep) = patch.keep_databases_running {
         write_value(
             &paths.config_file(),

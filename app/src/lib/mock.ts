@@ -352,7 +352,7 @@ export function mockTransport(): Transport {
     permitted: [".test", ".localhost"],
   };
   let helper = false;
-  const settings = { keep_databases_running: false, front_proxy: true };
+  const settings = { keep_databases_running: false, front_proxy: true, start_with_windows: false };
   const hostsStatus = (): HostsStatus => {
     const wanted = sites.map((x) => x.domain);
     return { supported: true, helper, wanted, mapped: helper ? wanted : [] };
@@ -616,6 +616,7 @@ export function mockTransport(): Transport {
     "settings.set": (p) => {
       if (typeof p.keep_databases_running === "boolean") settings.keep_databases_running = p.keep_databases_running;
       if (typeof p.front_proxy === "boolean") settings.front_proxy = p.front_proxy;
+      if (typeof p.start_with_windows === "boolean") settings.start_with_windows = p.start_with_windows;
       return structuredClone(settings);
     },
     "proxy.status": () => ({

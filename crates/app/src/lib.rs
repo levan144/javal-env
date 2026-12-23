@@ -643,6 +643,12 @@ fn target() -> Result<Target, String> {
     ))
 }
 
+/// Whether the app was started for its tray icon only, as it is when the
+/// user signs in to Windows (the daemon writes that entry).
+fn in_tray(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--tray")
+}
+
 /// Start the app. Blocks until the last window closes.
 pub fn run() {
     let target = match target() {
@@ -658,8 +664,10 @@ pub fn run() {
     let tray_flag = has_tray.clone();
     let result = tauri::Builder::default()
         // First: a second launch shows this instance's window and exits.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            window::show(app)
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if !in_tray(&args) {
+                window::show(app)
+            }
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -695,8 +703,12 @@ pub fn run() {
         ])
         .setup(move |app| {
             has_tray.store(create_tray(app), Ordering::Relaxed);
-            app.state::<MetricsFeed>().start(app.handle());
             let handle = app.handle().clone();
+            // Without a tray nothing could open the window later.
+            let args: Vec<String> = std::env::args().collect();
+            if !(in_tray(&args) && has_tray.load(Ordering::Relaxed)) {
+                window::first(&handle)?;
+            }
             tauri::async_runtime::spawn(pump_events(handle, conn, bridge));
             Ok(())
         })

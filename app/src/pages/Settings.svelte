@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Database, Globe, Info, Lock, Network, Palette, ShieldCheck, TriangleAlert } from "@lucide/svelte";
+  import { Database, Globe, Info, Lock, Network, Palette, Power, ShieldCheck, TriangleAlert } from "@lucide/svelte";
   import Secret from "../lib/components/Secret.svelte";
   import Switch from "../lib/components/Switch.svelte";
   import { confirmed, daemon } from "../lib/daemon";
@@ -56,12 +56,12 @@
     }
   }
 
-  async function setKeepDatabases(on: boolean) {
+  async function set(patch: Partial<Settings>, done: string) {
     busy = "settings.set";
     try {
       const d = await daemon();
-      settings = await d.call<Settings>("settings.set", { keep_databases_running: on });
-      toast("ok", on ? "Databases keep running after exit" : "Exiting stops every service");
+      settings = await d.call<Settings>("settings.set", patch);
+      toast("ok", done);
     } catch (e) {
       toast("error", `Saving the setting: ${errorText(e)}`);
     } finally {
@@ -221,6 +221,24 @@
     {/if}
   </section>
 
+  {#if settings?.start_with_windows !== undefined}
+    <section class="card px-4 py-3" aria-labelledby="s-start">
+      <h2 id="s-start" class="flex items-center gap-2 text-base font-medium"><Power class="size-4 text-muted" /> On sign-in</h2>
+      <div class="mt-3 flex items-center justify-between gap-4 text-sm">
+        <span>
+          Start with Windows
+          <span class="block text-[13px] text-muted">Javal Env starts in the tray when you sign in, without its window.</span>
+        </span>
+        <Switch
+          checked={settings.start_with_windows}
+          disabled={busy !== null}
+          label="Start with Windows"
+          onchange={(on) => void set({ start_with_windows: on }, on ? "Starts when you sign in" : "No longer starts by itself")}
+        />
+      </div>
+    </section>
+  {/if}
+
   <section class="card px-4 py-3" aria-labelledby="s-services">
     <h2 id="s-services" class="flex items-center gap-2 text-base font-medium"><Database class="size-4 text-muted" /> On exit</h2>
     {#if errors.settings}<p class="selectable mt-2 text-[13px] text-err">{errors.settings}</p>{/if}
@@ -237,7 +255,11 @@
           checked={settings.keep_databases_running}
           disabled={busy !== null}
           label="Keep databases running after exit"
-          onchange={(on) => void setKeepDatabases(on)}
+          onchange={(on) =>
+            void set(
+              { keep_databases_running: on },
+              on ? "Databases keep running after exit" : "Exiting stops every service",
+            )}
         />
       </div>
     {/if}

@@ -2543,6 +2543,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "windows-sys 0.61.2",
+ "winreg",
  "zip",
 ]
 
@@ -2600,6 +2601,7 @@ dependencies = [
  "tracing-subscriber",
  "ureq",
  "windows-sys 0.61.2",
+ "winreg",
  "zip",
 ]
 

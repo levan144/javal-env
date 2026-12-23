@@ -390,11 +390,10 @@ pub fn untrust(paths: &Paths) -> Result<TlsStatus> {
     let record = load_ca(paths)?
         .ok_or_else(|| InstallError::NotFound("there is no local CA yet".into()))?
         .record;
-    trust::remove(&record.serial)?;
-    // Older CAs this one replaced, if they are still trusted.
-    for old in &record.previous_serials {
-        if trust::is_trusted(old) == Some(true) {
-            trust::remove(old)?;
+    // Also older CAs this one replaced; any of them may be the trusted one.
+    for serial in std::iter::once(&record.serial).chain(&record.previous_serials) {
+        if trust::is_trusted(serial) != Some(false) {
+            trust::remove(serial)?;
         }
     }
     Ok(status(paths))

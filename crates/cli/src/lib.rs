@@ -2,9 +2,11 @@
 
 #![deny(unsafe_code)]
 
+mod cleanup;
 mod doctor;
 mod pack;
 mod scaffold;
+mod user_path;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -199,6 +201,24 @@ enum Cmd {
         /// (`off`). Running web servers restart.
         #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
         front_proxy: Option<bool>,
+        /// Start the app in the tray when you sign in to Windows (`off` by
+        /// default).
+        #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
+        start_with_windows: Option<bool>,
+    },
+    /// Put `jve`, `php` and the other commands on your PATH, or take them
+    /// off it (Windows). The installer does this.
+    Path {
+        #[command(subcommand)]
+        action: PathCmd,
+    },
+    /// Undo what the installer and the app changed on this computer. The
+    /// uninstaller runs it.
+    #[command(hide = true)]
+    Cleanup {
+        /// Also delete the settings, programs and databases.
+        #[arg(long)]
+        data: bool,
     },
     /// Front proxy on ports 80/443: whether it runs and where each site
     /// name goes.
@@ -555,6 +575,14 @@ enum RegistryCmd {
         #[arg(long)]
         key: PathBuf,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum PathCmd {
+    /// Put the commands in front of the other programs on your PATH.
+    Add,
+    /// Take the commands off your PATH.
+    Remove,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1481,13 +1509,15 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Settings {
             keep_databases_running,
             front_proxy,
+            start_with_windows,
         } => {
             let mut c = client(&endpoint).await?;
-            let st: Settings = if keep_databases_running.is_some() || front_proxy.is_some() {
-                let patch = SettingsPatch {
-                    keep_databases_running,
-                    front_proxy,
-                };
+            let patch = SettingsPatch {
+                keep_databases_running,
+                front_proxy,
+                start_with_windows,
+            };
+            let st: Settings = if patch != SettingsPatch::default() {
                 c.call_as(method::SETTINGS_SET, serde_json::to_value(patch)?)
                     .await?
             } else {
@@ -1502,12 +1532,29 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     on_off(st.keep_databases_running)
                 );
                 println!("front-proxy             {}", on_off(st.front_proxy));
+                if let Some(on) = st.start_with_windows {
+                    println!("start-with-windows      {}", on_off(on));
+                }
                 for w in &st.warnings {
                     eprintln!("warning: {w}");
                 }
             }
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Path { action } => {
+            let add = matches!(action, PathCmd::Add);
+            println!(
+                "{}",
+                match (user_path::change(&paths, add)?, add) {
+                    (true, true) => "added to your PATH; open a new terminal to use the commands",
+                    (true, false) => "removed from your PATH",
+                    (false, true) => "already on your PATH",
+                    (false, false) => "not on your PATH",
+                }
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Cleanup { data } => cleanup::run(&paths, &endpoint, data).await,
         Cmd::Proxy => {
             let mut c = client(&endpoint).await?;
             let st: ProxyStatus = c.call_as(method::PROXY_STATUS, Value::Null).await?;
@@ -2893,7 +2940,8 @@ mod tests {
             c.command,
             Cmd::Settings {
                 keep_databases_running: None,
-                front_proxy: None
+                front_proxy: None,
+                start_with_windows: None
             }
         ));
         let c = Cli::try_parse_from(["jve", "settings", "--front-proxy", "off"]).expect("proxy");
@@ -2916,7 +2964,8 @@ mod tests {
             c.command,
             Cmd::Settings {
                 keep_databases_running: Some(true),
-                front_proxy: None
+                front_proxy: None,
+                start_with_windows: None
             }
         ));
         assert!(

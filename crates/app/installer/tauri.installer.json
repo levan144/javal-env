@@ -1,0 +1,17 @@
+{
+  "bundle": {
+    "resources": {
+      "../../target/release/javal-envd.exe": "javal-envd.exe",
+      "../../target/release/javal-env.exe": "javal-env.exe",
+      "../../target/release/javal-env-shim.exe": "javal-env-shim.exe",
+      "../../target/release/javal-env-helper.exe": "javal-env-helper.exe",
+      "../../LICENSE": "LICENSE"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "installerHooks": "installer/hooks.nsh"
+      }
+    }
+  }
+}

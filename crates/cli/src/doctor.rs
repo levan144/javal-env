@@ -19,6 +19,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use crate::user_path;
+
 /// One thing that was looked at.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Check {
@@ -124,7 +126,7 @@ fn commands(shims: &Path, folders: &[PathBuf]) -> Check {
     let Some(at) = folders.iter().position(|f| same(f, shims)) else {
         return bad(
             "`php` and the other commands do not work in this terminal yet",
-            format!("add {} to PATH and open a new terminal", shims.display()),
+            user_path::advice(shims),
         );
     };
     let names = read_shim_map(&shims.join(SHIM_MAP_FILE));

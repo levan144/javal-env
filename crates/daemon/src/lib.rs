@@ -5,6 +5,7 @@
 #![deny(unsafe_code)]
 
 pub mod actions;
+mod autostart;
 mod backend_tls;
 pub mod conns;
 pub mod dbadmin;
@@ -676,6 +677,22 @@ async fn handle(req: Request, state: &State) -> Response {
         method::HOSTS_SYNC => {
             let _guard = state.changes.lock().await;
             to_value(hosts::sync(&state.paths, &state.helper()).await)
+        }
+        method::HOSTS_LEAVE => {
+            let last = {
+                let _guard = state.changes.lock().await;
+                hosts::leave(&state.paths, &state.helper()).await
+            };
+            let paths = state.paths.clone();
+            let removed = if last {
+                blocking(move || hosts::run_installer(&paths, false)).await
+            } else {
+                Ok(())
+            };
+            match removed {
+                Ok(()) => to_value(hosts::current(&state.paths, &state.helper()).await),
+                Err(e) => Err(e),
+            }
         }
         method::HELPER_INSTALL | method::HELPER_UNINSTALL => {
             let install = req.method == method::HELPER_INSTALL;

@@ -7,6 +7,9 @@
 //! changes, never on a timer, and always under the daemon's change lock so
 //! an older list never overwrites a newer one.
 
+use std::path::PathBuf;
+
+use javal_env_core::hosts::count_blocks;
 use javal_env_core::paths::Paths;
 use javal_env_core::rpc::HostsStatus;
 
@@ -199,6 +202,29 @@ pub async fn sync(paths: &Paths, helper: &Helper) -> HostsStatus {
         None => Err(not_installed()),
     };
     status(wanted, result)
+}
+
+/// Drop this user's names. Returns whether the helper is installed and
+/// nobody else needs it. Call with the change lock held.
+pub async fn leave(paths: &Paths, helper: &Helper) -> bool {
+    let cleared = match &helper.0 {
+        Some(pipe) => bounded(platform::set(pipe, Vec::new())).await.is_ok(),
+        None => false,
+    };
+    if !platform::SUPPORTED || !(cleared || in_folder("ProgramFiles", HELPER_EXE).exists()) {
+        return false;
+    }
+    let hosts = std::fs::read_to_string(in_folder("SystemRoot", HOSTS)).unwrap_or_default();
+    // When the helper did not answer, this user's block is still there.
+    let ours = !cleared && wanted(paths).map_or(true, |w| !w.is_empty());
+    count_blocks(&hosts) <= usize::from(ours)
+}
+
+const HELPER_EXE: &str = r"Javal\Env\helper\javal-env-helper.exe";
+const HOSTS: &str = r"System32\drivers\etc\hosts";
+
+fn in_folder(variable: &str, file: &str) -> PathBuf {
+    PathBuf::from(std::env::var_os(variable).unwrap_or_default()).join(file)
 }
 
 /// What the helper has mapped for this user right now.

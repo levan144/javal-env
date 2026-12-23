@@ -38,6 +38,7 @@ hex = "0.4"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 time = "0.3"
 windows-service = "0.8"
+winreg = "0.56"
 getrandom = "0.3"
 ring = { version = "0.17", default-features = false }
 bytes = "1"

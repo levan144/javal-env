@@ -13,6 +13,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "Javal Env",
         "width": 1200,
         "height": 780,
@@ -33,6 +34,7 @@
   },
   "bundle": {
     "active": true,
+    "publisher": "Javal",
     "targets": ["nsis"],
     "category": "DeveloperTool",
     "shortDescription": "Local dev environment",
