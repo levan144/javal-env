@@ -2,9 +2,11 @@
 //! site. What went wrong takes the new folder with it.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use javal_env_core::framework;
@@ -12,7 +14,7 @@ use javal_env_core::paths::Paths;
 use javal_env_core::resolve::{find_executable, resolve_command};
 use javal_env_core::rpc::{
     DbCreateParams, RpcError, SiteAddParams, SiteCreateParams, SiteInfo, SiteTemplateInfo,
-    SiteTemplatesResult, code, method,
+    SiteTemplatesResult, method,
 };
 use javal_env_core::site_template::{self, SiteTemplate};
 use tracing::{info, warn};
@@ -62,6 +64,17 @@ fn new_sites_folder() -> Option<PathBuf> {
         .map(|h| h.join("Sites"))
 }
 
+/// A folder that no version file of a user reaches, to look up a command
+/// whose PHP is chosen here: a `.php-version` in the home folder must not
+/// make Composer "missing".
+fn nowhere(paths: &Paths) -> &Path {
+    paths
+        .data_dir()
+        .ancestors()
+        .last()
+        .unwrap_or(paths.data_dir())
+}
+
 /// Tools the template needs that are not installed or are off.
 fn missing(paths: &Paths, t: &SiteTemplate) -> Result<Vec<String>> {
     let mut out = Vec::new();
@@ -76,7 +89,7 @@ fn missing(paths: &Paths, t: &SiteTemplate) -> Result<Vec<String>> {
         && !out.contains(command)
         // Without the PHP that runs it, Composer is not to be found either.
         && !out.iter().any(|m| m == "php")
-        && resolve_command(paths, paths.data_dir(), command).is_err()
+        && resolve_command(paths, nowhere(paths), command).is_err()
     {
         out.push(command.clone());
     }
@@ -95,17 +108,39 @@ fn how_to_get(paths: &Paths, tool: &str) -> String {
     }
 }
 
+/// Only one site is created at a time. A folder stays empty for as long as
+/// the download runs, so a second creation could fill it too, and delete the
+/// work of the first when it fails. A file lock, because a daemon that is
+/// stopping may still be unpacking when the next one runs.
+fn lock(paths: &Paths) -> Result<File> {
+    let dir = paths.data_dir();
+    let file = dir.join("create-site.lock");
+    let failed = |e: io::Error| InstallError::Failed(format!("locking {}: {e}", file.display()));
+    fs::create_dir_all(dir).map_err(failed)?;
+    let lock = File::create(&file).map_err(failed)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(fs::TryLockError::WouldBlock) => Err(InstallError::Invalid(
+            "another site is being created right now; wait for it to finish".into(),
+        )),
+        Err(fs::TryLockError::Error(e)) => Err(failed(e)),
+    }
+}
+
 /// The new project's folder, removed again unless [`Self::keep`] is called:
-/// also when the client goes away.
+/// also when the client goes away. Work on another thread holds its own `Arc`,
+/// so nothing is written after the folder is gone.
 struct NewFolder {
     path: PathBuf,
     /// It was there before, empty.
     existed: bool,
-    keep: bool,
+    keep: AtomicBool,
+    /// Given back after the folder is removed.
+    _lock: File,
 }
 
 impl NewFolder {
-    fn make(path: PathBuf) -> Result<Self> {
+    fn make(path: PathBuf, lock: File) -> Result<Self> {
         let failed = |e: io::Error| {
             InstallError::Failed(format!("creating the folder {}: {e}", path.display()))
         };
@@ -135,14 +170,19 @@ impl NewFolder {
         Ok(Self {
             path,
             existed,
-            keep: false,
+            keep: AtomicBool::new(false),
+            _lock: lock,
         })
+    }
+
+    fn keep(&self) {
+        self.keep.store(true, Ordering::Relaxed);
     }
 }
 
 impl Drop for NewFolder {
     fn drop(&mut self) {
-        if self.keep {
+        if *self.keep.get_mut() {
             return;
         }
         // Windows frees the files of a program that was just ended a moment
@@ -181,7 +221,7 @@ fn remove(folder: &Path, only_contents: bool) -> io::Result<()> {
 /// What [`prepare`] checked.
 struct Job {
     template: SiteTemplate,
-    folder: NewFolder,
+    folder: Arc<NewFolder>,
     site: SiteAddParams,
     php: Pool,
 }
@@ -224,7 +264,7 @@ fn prepare(paths: &Paths, p: SiteCreateParams) -> Result<Job> {
             .map(|pool| pool.name.trim_start_matches(sites::POOL_PREFIX).to_owned())
             .ok_or_else(|| InstallError::NotFound("no PHP version is installed".into()))?,
     };
-    let folder = NewFolder::make(folder)?;
+    let folder = Arc::new(NewFolder::make(folder, lock(paths)?)?);
     let site = SiteAddParams {
         name,
         root: folder.path.display().to_string(),
@@ -250,7 +290,7 @@ pub(crate) async fn create(
     let job = blocking(move || prepare(&paths, p)).await?;
     let done = fill(state, &job).await;
     let Job {
-        mut folder,
+        folder,
         mut site,
         template,
         ..
@@ -264,7 +304,7 @@ pub(crate) async fn create(
         .await?;
         return Err(e);
     }
-    folder.keep = true;
+    folder.keep();
     info!(site = %site.name, template = %template.id, folder = %folder.path.display(), "created");
     let project = framework::detect(&folder.path);
     site.root = project.root.display().to_string();
@@ -290,13 +330,13 @@ async fn fill(state: &State, job: &Job) -> std::result::Result<(), RpcError> {
         Some(service) => Some(free_database(state, service, &job.site.name).await?),
         None => None,
     };
-    let (paths, folder) = (state.paths.clone(), job.folder.path.clone());
+    let (paths, folder) = (state.paths.clone(), job.folder.clone());
     let (unpack, files) = (t.unpack.clone(), t.files.clone());
     blocking(move || {
         if let Some(tool) = unpack {
-            installer::unpack_newest(&paths, &tool, &folder)?;
+            installer::unpack_newest(&paths, &tool, &folder.path)?;
         }
-        write_files(&folder, &files)
+        write_files(&folder.path, &files)
     })
     .await?;
     if !t.run.is_empty() {
@@ -305,7 +345,7 @@ async fn fill(state: &State, job: &Job) -> std::result::Result<(), RpcError> {
     if let Some((params, port)) = database {
         if let Some(config) = &t.config {
             let port = port.to_string();
-            let (config, folder) = (config.clone(), job.folder.path.clone());
+            let (config, folder) = (config.clone(), job.folder.clone());
             let (db, password) = (params.database.clone(), params.password.clone());
             blocking(move || {
                 let values = [
@@ -315,12 +355,14 @@ async fn fill(state: &State, job: &Job) -> std::result::Result<(), RpcError> {
                     ("host", "127.0.0.1"),
                     ("port", port.as_str()),
                 ];
-                write_config(&folder, &config, &values)
+                write_config(&folder.path, &config, &values)
             })
             .await?;
         }
         // Last, because nothing after it can fail and leave it behind.
-        let _guard = state.changes.lock().await;
+        let guard = state.changes.lock().await;
+        // It may have gone back to sleep during the download.
+        crate::wake_database(state, &guard, &params.service).await?;
         dbadmin::create(&state.paths, &state.supervisor, params)
             .await
             .map_err(rpc_err)?;
@@ -338,6 +380,7 @@ async fn free_database(
     if name.starts_with(|c: char| c.is_ascii_digit()) {
         name.insert_str(0, "site_");
     }
+    name.truncate(dbadmin::MAX_NAME);
     {
         let guard = state.changes.lock().await;
         let status = crate::service_info(state, service).await?.status;
@@ -348,12 +391,9 @@ async fn free_database(
     let server = dbadmin::server(&state.paths, &state.supervisor, service)
         .await
         .map_err(rpc_err)?;
-    if dbadmin::exists(&server, &name).await.map_err(rpc_err)? {
-        return Err(RpcError::new(
-            code::INVALID_PARAMS,
-            format!("{service} already has a database `{name}`; choose another site name"),
-        ));
-    }
+    dbadmin::check_free(&server, &name)
+        .await
+        .map_err(|e| RpcError::new(e.code(), format!("choose another site name: {e}")))?;
     let params = DbCreateParams {
         service: service.to_owned(),
         user: Some(name.clone()),
@@ -397,7 +437,9 @@ fn write_config(
     let text = config
         .fill(&sample, values, || random.pop().unwrap_or_default())
         .map_err(InstallError::Failed)?;
-    write_files(folder, &BTreeMap::from([(config.to.clone(), text)]))
+    // It holds a password: on Unix for this user only, on Windows for whom
+    // the folder is open to.
+    crate::tls::write_atomic(&folder.join(&config.to), text.as_bytes(), true)
 }
 
 /// Run the template's command in the new folder, with the site's PHP.
@@ -405,9 +447,7 @@ async fn run(paths: &Paths, job: &Job) -> Result<()> {
     let Some((name, args)) = job.template.run.split_first() else {
         return Ok(());
     };
-    // Not in the project's folder: a version file above it may ask for
-    // another PHP than the site's.
-    let command = resolve_command(paths, paths.data_dir(), name)
+    let command = resolve_command(paths, nowhere(paths), name)
         .map_err(|e| InstallError::NotFound(e.to_string()))?;
     let script = command.runner.is_some();
     let runner = command.runner.unwrap_or_else(|| command.target.clone());
@@ -455,8 +495,9 @@ mod tests {
     #[test]
     fn an_unfinished_folder_goes_away() {
         let tmp = tempfile::tempdir().expect("tmp");
+        let paths = Paths::under(tmp.path().join("home"));
         let new = tmp.path().join("a/new");
-        let folder = NewFolder::make(new.clone()).expect("made");
+        let folder = NewFolder::make(new.clone(), lock(&paths).expect("lock")).expect("made");
         write_files(
             &new,
             &BTreeMap::from([("public/index.php".into(), "x".into())]),
@@ -468,16 +509,22 @@ mod tests {
         // One that was there, empty, stays.
         let old = tmp.path().join("old");
         fs::create_dir(&old).expect("mkdir");
-        let folder = NewFolder::make(old.clone()).expect("empty is fine");
+        let folder =
+            NewFolder::make(old.clone(), lock(&paths).expect("lock")).expect("empty is fine");
+        assert!(lock(&paths).is_err(), "one at a time");
         fs::write(old.join("x"), "x").expect("write");
-        assert!(NewFolder::make(old.clone()).is_err(), "not empty now");
         drop(folder);
         assert_eq!(fs::read_dir(&old).expect("still there").count(), 0);
 
-        let mut folder = NewFolder::make(new.clone()).expect("made again");
-        folder.keep = true;
+        // The user's files are safe.
+        fs::write(old.join("x"), "x").expect("write");
+        assert!(NewFolder::make(old.clone(), lock(&paths).expect("lock")).is_err());
+        assert!(old.join("x").exists());
+
+        let folder = NewFolder::make(new.clone(), lock(&paths).expect("lock")).expect("made again");
+        folder.keep();
         drop(folder);
         assert!(new.exists());
-        assert!(NewFolder::make("relative".into()).is_err());
+        assert!(NewFolder::make("relative".into(), lock(&paths).expect("lock")).is_err());
     }
 }
