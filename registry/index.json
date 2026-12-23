@@ -6,6 +6,17 @@
     "nginx": {
       "versions": [
         {
+          "version": "1.31.11",
+          "platforms": {
+            "windows-x86_64": {
+              "url": "https://nginx.org/download/nginx-1.31.11.zip",
+              "sha256": "1913c83d49159b2624106da6337095d34d835056ce585b91dd3aa76178f16538",
+              "size": 2798452,
+              "format": "zip"
+            }
+          }
+        },
+        {
           "version": "1.30.9",
           "platforms": {
             "windows-x86_64": {
@@ -21,13 +32,72 @@
     "php": {
       "versions": [
         {
-          "version": "8.4.15",
+          "version": "8.6.1",
           "platforms": {
             "windows-x86_64": {
-              "url": "https://windows.php.net/downloads/releases/archives/php-8.4.15-nts-Win32-vs17-x64.zip",
-              "sha256": "b0bc767f7b29d56c19c417b9d5cd8ae498996f8a588d499ae4943601e2e8a7df",
-              "size": 33505709,
-              "format": "zip"
+              "url": "https://windows.php.net/downloads/releases/php-8.6.1-nts-Win32-vs18-x64.zip",
+              "sha256": "48dc7691fd204713785e348f1556abf799524ef53694d5b237de388342dbe397",
+              "size": 39560102,
+              "format": "zip",
+              "mirrors": [
+                "https://windows.php.net/downloads/releases/archives/php-8.6.1-nts-Win32-vs18-x64.zip"
+              ]
+            }
+          }
+        },
+        {
+          "version": "8.5.14",
+          "platforms": {
+            "windows-x86_64": {
+              "url": "https://windows.php.net/downloads/releases/php-8.5.14-nts-Win32-vs17-x64.zip",
+              "sha256": "4cebe0d74f4945e2713062466d5d7cd32c50868ea38bc5606fe95360d582d8ae",
+              "size": 36383135,
+              "format": "zip",
+              "mirrors": [
+                "https://windows.php.net/downloads/releases/archives/php-8.5.14-nts-Win32-vs17-x64.zip"
+              ]
+            }
+          }
+        },
+        {
+          "version": "8.4.29",
+          "platforms": {
+            "windows-x86_64": {
+              "url": "https://windows.php.net/downloads/releases/php-8.4.29-nts-Win32-vs17-x64.zip",
+              "sha256": "ed349675f2a8d34dd19867285465ee594e24157c4969c1fe7538366892f0eaa6",
+              "size": 35367230,
+              "format": "zip",
+              "mirrors": [
+                "https://windows.php.net/downloads/releases/archives/php-8.4.29-nts-Win32-vs17-x64.zip"
+              ]
+            }
+          }
+        },
+        {
+          "version": "8.3.38",
+          "platforms": {
+            "windows-x86_64": {
+              "url": "https://windows.php.net/downloads/releases/php-8.3.38-nts-Win32-vs16-x64.zip",
+              "sha256": "609140c75d5a7af995ab350be3f5a0013940b9c36bfb5d7396ce11c94a50ca03",
+              "size": 34232877,
+              "format": "zip",
+              "mirrors": [
+                "https://windows.php.net/downloads/releases/archives/php-8.3.38-nts-Win32-vs16-x64.zip"
+              ]
+            }
+          }
+        },
+        {
+          "version": "8.2.37",
+          "platforms": {
+            "windows-x86_64": {
+              "url": "https://windows.php.net/downloads/releases/php-8.2.37-nts-Win32-vs16-x64.zip",
+              "sha256": "bd1a97d7330c7d4561a20cd632b8b52241570d63e191015451549062f724d4e7",
+              "size": 33835100,
+              "format": "zip",
+              "mirrors": [
+                "https://windows.php.net/downloads/releases/archives/php-8.2.37-nts-Win32-vs16-x64.zip"
+              ]
             }
           }
         }
@@ -36,12 +106,45 @@
     "mariadb": {
       "versions": [
         {
+          "version": "12.3.4",
+          "platforms": {
+            "windows-x86_64": {
+              "url": "https://archive.mariadb.org/mariadb-12.3.4/winx64-packages/mariadb-12.3.4-winx64.zip",
+              "sha256": "178020ae8ff7d0caf77b5a3ad7e33e574e13001352d31b02503f97224e4b1f77",
+              "size": 106623921,
+              "format": "zip"
+            }
+          }
+        },
+        {
           "version": "11.8.10",
           "platforms": {
             "windows-x86_64": {
               "url": "https://archive.mariadb.org/mariadb-11.8.10/winx64-packages/mariadb-11.8.10-winx64.zip",
               "sha256": "05d04b46763ea3dc9111bfc82dc061e0a158c682a73d31ba34b13f2653c88d17",
               "size": 99027722,
+              "format": "zip"
+            }
+          }
+        },
+        {
+          "version": "11.4.14",
+          "platforms": {
+            "windows-x86_64": {
+              "url": "https://archive.mariadb.org/mariadb-11.4.14/winx64-packages/mariadb-11.4.14-winx64.zip",
+              "sha256": "9d9b410eb7b65f6616f29d933d76ee90cf7af4ba179a2d437e0f09f5bf6650df",
+              "size": 97165882,
+              "format": "zip"
+            }
+          }
+        },
+        {
+          "version": "10.11.20",
+          "platforms": {
+            "windows-x86_64": {
+              "url": "https://archive.mariadb.org/mariadb-10.11.20/winx64-packages/mariadb-10.11.20-winx64.zip",
+              "sha256": "aad30008fd9ce30c12366edc6414920d8596e69d7db94de50c63642a6e2982c3",
+              "size": 94138206,
               "format": "zip"
             }
           }
@@ -67,12 +170,34 @@
     "node": {
       "versions": [
         {
+          "version": "26.15.1",
+          "platforms": {
+            "windows-x86_64": {
+              "url": "https://nodejs.org/dist/v26.15.1/node-v26.15.1-win-x64.zip",
+              "sha256": "d2547f11d5f9b9d227c73ae32ce7c47ea9acfdf1fe77421268909c5e0c37de1e",
+              "size": 41382715,
+              "format": "zip"
+            }
+          }
+        },
+        {
           "version": "24.24.0",
           "platforms": {
             "windows-x86_64": {
               "url": "https://nodejs.org/dist/v24.24.0/node-v24.24.0-win-x64.zip",
               "sha256": "97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc",
               "size": 37858374,
+              "format": "zip"
+            }
+          }
+        },
+        {
+          "version": "22.24.0",
+          "platforms": {
+            "windows-x86_64": {
+              "url": "https://nodejs.org/dist/v22.24.0/node-v22.24.0-win-x64.zip",
+              "sha256": "4263b6f719b291ceec663d4416100e745429f3981e76eb97d362409e635e3366",
+              "size": 35732120,
               "format": "zip"
             }
           }
@@ -104,6 +229,116 @@
               "sha256": "1c2cc8b25bf47aedc0bf5efcdd3188280cadab326ef40f2f90f84940517889a7",
               "size": 44133768,
               "format": "zip"
+            }
+          }
+        }
+      ]
+    },
+    "postgresql": {
+      "versions": [
+        {
+          "version": "19.0",
+          "platforms": {
+            "windows-x86_64": {
+              "url": "https://get.enterprisedb.com/postgresql/postgresql-19.0-3-windows-x64-binaries.zip",
+              "sha256": "07acccb9605c7a2debb32b3e4067334a8b5d34247f1e0028da29c20cb3c0fa42",
+              "size": 68530453,
+              "format": "zip",
+              "root": "pgsql"
+            }
+          }
+        },
+        {
+          "version": "18.7",
+          "platforms": {
+            "windows-x86_64": {
+              "url": "https://get.enterprisedb.com/postgresql/postgresql-18.7-3-windows-x64-binaries.zip",
+              "sha256": "94467cc84fef454fd38706fe22596065bf3deab6e45e3514e8aeae5111db6523",
+              "size": 389502595,
+              "format": "zip",
+              "root": "pgsql"
+            }
+          }
+        },
+        {
+          "version": "17.12",
+          "platforms": {
+            "windows-x86_64": {
+              "url": "https://get.enterprisedb.com/postgresql/postgresql-17.12-3-windows-x64-binaries.zip",
+              "sha256": "6ae2465747d38647b156ad2465b16a3e463e88e4b22bd8e154333144c7b04ef4",
+              "size": 386250119,
+              "format": "zip",
+              "root": "pgsql"
+            }
+          }
+        },
+        {
+          "version": "16.16",
+          "platforms": {
+            "windows-x86_64": {
+              "url": "https://get.enterprisedb.com/postgresql/postgresql-16.16-3-windows-x64-binaries.zip",
+              "sha256": "aef2668e9caf7cb7106335b57b098cb400afe9796912a28f9404de0f5d075ac1",
+              "size": 378063326,
+              "format": "zip",
+              "root": "pgsql"
+            }
+          }
+        },
+        {
+          "version": "15.20",
+          "platforms": {
+            "windows-x86_64": {
+              "url": "https://get.enterprisedb.com/postgresql/postgresql-15.20-3-windows-x64-binaries.zip",
+              "sha256": "04c3757b432f655ca6d05c0c14bedaeb323b6fccfedc41c0f4ae7ad4e61e5c05",
+              "size": 376079557,
+              "format": "zip",
+              "root": "pgsql"
+            }
+          }
+        }
+      ]
+    },
+    "phpmyadmin": {
+      "versions": [
+        {
+          "version": "5.2.3",
+          "platforms": {
+            "any": {
+              "url": "https://files.phpmyadmin.net/phpMyAdmin/5.2.3/phpMyAdmin-5.2.3-all-languages.zip",
+              "sha256": "2d2e13c735366d318425c78e4ee2cc8fc648d77faba3ddea2cd516e43885733f",
+              "size": 16431330,
+              "format": "zip"
+            }
+          }
+        }
+      ]
+    },
+    "mailpit": {
+      "versions": [
+        {
+          "version": "1.35.1",
+          "platforms": {
+            "windows-x86_64": {
+              "url": "https://github.com/axllent/mailpit/releases/download/v1.35.1/mailpit-windows-amd64.zip",
+              "sha256": "9d2c3cff5066130b4ec441a6d4e8bc53bc291ad9eaaab640ae120f912d708d27",
+              "size": 11399149,
+              "format": "zip"
+            }
+          }
+        }
+      ]
+    },
+    "garnet": {
+      "versions": [
+        {
+          "version": "2.2.15",
+          "platforms": {
+            "windows-x86_64": {
+              "url": "https://github.com/microsoft/garnet/releases/download/v2.2.15/win-x64-based-readytorun.zip",
+              "sha256": "4edb21afc42d036b2e7feca27e982377988097428e32d0cdf300c07ca822d42a",
+              "size": 29514222,
+              "format": "zip",
+              "root": "net10.0"
             }
           }
         }

@@ -936,7 +936,7 @@ daemon writes `services/php-8.4/php.ini` from it at every start, install, remova
 
 - **An extension** comes with PHP (its `ext` folder) or is a tool of its own in the registry,
   named `php-<minor>-<extension>` (`php-8.4-xdebug`), whose archive holds the library file at
-  its root, also with the version in its name (`php_xdebug-3.5.0-8.4-nts-vs17-x86_64.dll`). So a new one needs a registry entry and no code. Turning it on installs it.
+  its root. So a new one needs a registry entry and no code. Turning it on installs it.
 - **`php.set`** (`PhpSetParams`; returns `PhpInfo`) first runs `php-cgi -m` with the new
   extensions; one that PHP does not list is refused with its message and nothing is saved.
   Then it saves, writes the file and restarts the version's running workers. `php.list`

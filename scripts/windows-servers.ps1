@@ -1,8 +1,8 @@
 # End-to-end check with the real programs on a Windows machine: installs
 # Nginx, Apache, PHP, MariaDB, Node.js and Composer from their own download
 # sites through a version list signed on the spot, then serves PHP pages that
-# talk to the database, over HTTP and HTTPS, changes the user's own rules, and
-# installs packages with npm and Composer.
+# talk to the database, over HTTP and HTTPS, changes the user's own rules,
+# installs packages with npm and Composer, and starts the other services.
 #
 # The list is registry/index.json, the source of the official one. One version
 # of each program is tried here before it is published. Archives are kept in
@@ -74,6 +74,11 @@ function Process-Id($service) {
     return ($list.services | Where-Object name -eq $service).pid
 }
 
+function Expect-Nothing-Left {
+    $left = Get-Process | Where-Object { $_.Path -like "$root\*" }
+    if ($left) { throw "still running: $($left.Name -join ', ')" }
+}
+
 $env:JAVAL_ENV_HOME = $root
 $env:JAVAL_ENV_REGISTRY = "file:///" + ("$root\registry\" -replace '\\', '/' -replace ' ', '%20')
 
@@ -114,7 +119,7 @@ try {
 
     Step "Sign the version list"
     $plugins = @{}
-    foreach ($name in "node", "composer") {
+    foreach ($name in "node", "composer", "mailpit", "garnet", "elasticsearch") {
         $zip = "$name-plugin.zip"
         $folder = Join-Path $PSScriptRoot "..\plugins\$name"
         $entry = Jve plugin pack $folder --out "$root\registry\$zip" --url $zip | ConvertFrom-Json
@@ -251,12 +256,58 @@ echo 'php=', PHP_VERSION, ' memory=', ini_get('memory_limit'), ' soap=', (int) e
         if ((Process-Id $server) -ne $before) { throw "$server restarted" }
     }
 
+    Step "Xdebug, a separate download"
+    Jve php 8.4 --on xdebug | Out-Null
+    $cli = & "$root\data\shims\php.exe" -r "echo 'xdebug=', phpversion('xdebug');"
+    Expect "$cli" "xdebug=3."
+    Expect (Get-Page "http://shop.test" "shop.test") "php=8.4"
+
+    Step "phpMyAdmin"
+    Jve enable phpmyadmin | Out-Null
+    Jve install phpmyadmin | Out-Null
+    Expect-Soon "phpmyadmin.test" "pma_username"
+
+    Step "Services from plugins"
+    foreach ($tool in "mailpit", "garnet", "elasticsearch") {
+        Jve plugin install "ge.javal.env.$tool" | Out-Null
+        Jve install $tool | Out-Null
+        Jve start $tool | Out-Null
+    }
+    Expect (Invoke-RestMethod "http://127.0.0.1:8025/api/v1/info" | ConvertTo-Json) "Version"
+    Expect (Invoke-RestMethod "http://127.0.0.1:9200" | ConvertTo-Json) "cluster_name"
+    $client = [System.Net.Sockets.TcpClient]::new("127.0.0.1", 6379)
+    $stream = $client.GetStream()
+    $stream.ReadTimeout = 10000
+    $ping = [Text.Encoding]::ASCII.GetBytes("*1`r`n`$4`r`nPING`r`n")
+    $stream.Write($ping, 0, $ping.Length)
+    $answer = [byte[]]::new(64)
+    Expect ([Text.Encoding]::ASCII.GetString($answer, 0, $stream.Read($answer, 0, 64))) "+PONG"
+    $client.Close()
+
     Step "Stop everything"
+    foreach ($s in "elasticsearch", "garnet", "mailpit") { Jve stop $s | Out-Null }
     foreach ($s in "apache", "nginx", "mariadb") { Jve stop $s | Out-Null }
     Jve daemon stop | Out-Null
     Start-Sleep 2
-    $left = Get-Process | Where-Object { $_.Path -like "$root\*" }
-    if ($left) { throw "still running: $($left.Name -join ', ')" }
+    Expect-Nothing-Left
+
+    Step "PostgreSQL"
+    # It refuses an elevated administrator, which this machine's user is. So
+    # the daemon runs as most people run it, without those rights.
+    runas /trustlevel:0x20000 "$((Resolve-Path $Bin).Path)\javal-envd.exe"
+    foreach ($try in 1..40) {
+        if ((Try-Jve daemon status).Code -eq 0) { break }
+        Start-Sleep -Milliseconds 500
+    }
+    Jve enable postgresql | Out-Null
+    Jve install postgresql | Out-Null
+    Jve start postgresql | Out-Null
+    Jve db postgresql create shop | Out-Null
+    Expect (Jve db postgresql list) "shop"
+    Jve stop postgresql | Out-Null
+    Jve daemon stop | Out-Null
+    Start-Sleep 2
+    Expect-Nothing-Left
     Write-Host "`nAll checks passed" -ForegroundColor Green
 } catch {
     Write-Host "FAIL: $_" -ForegroundColor Red

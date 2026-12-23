@@ -101,11 +101,14 @@ def php():
 
 
 def xdebug(line):
-    page = text("https://xdebug.org/files/")
-    names = re.findall(rf"php_xdebug-(\d+\.\d+\.\d+)-{re.escape(line)}-nts-v[cs]\d+-x86_64\.zip", page)
-    version = newest(names)
-    file = re.search(rf"php_xdebug-{re.escape(version)}-{re.escape(line)}-nts-v[cs]\d+-x86_64\.zip", page)[0]
-    yield version, line, f"https://xdebug.org/files/{file}", {}
+    # The builds that the PHP project makes for Windows.
+    version = text("https://pecl.php.net/rest/r/xdebug/stable.txt").strip()
+    page = text(f"https://pecl.php.net/package/xdebug/{version}/windows")
+    file = rf"php_xdebug-{re.escape(version)}-{re.escape(line)}-nts-v[cs]\d+-x64\.zip"
+    url = re.search(rf'href="(https://downloads\.php\.net/[^"]*/{file})"', page)
+    if not url:
+        raise ValueError(f"no build of {version} for PHP {line}")
+    yield version, line, url[1], {}
 
 
 def mariadb():
@@ -192,9 +195,9 @@ def garnet():
 
 
 def elasticsearch():
-    page = data("https://artifacts-api.elastic.co/v1/versions")
-    versions = [v for v in page["versions"] if re.fullmatch(r"\d+\.\d+\.\d+", v)]
-    version = newest(versions)
+    # The newest one: patches of older lines come out later.
+    releases = data("https://api.github.com/repos/elastic/elasticsearch/releases?per_page=100")
+    version = newest(r["tag_name"][1:] for r in releases if re.fullmatch(r"v\d+\.\d+\.\d+", r["tag_name"]))
     url = f"https://artifacts.elastic.co/downloads/elasticsearch/elasticsearch-{version}-windows-x86_64.zip"
     yield version, "all", url, {}
 

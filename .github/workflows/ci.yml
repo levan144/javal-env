@@ -114,9 +114,9 @@ jobs:
         timeout-minutes: 10
         shell: pwsh
         run: ./scripts/windows-e2e.ps1 -Bin target/release
-      - name: Real Nginx, Apache, PHP and MariaDB (Windows)
+      - name: Real servers and tools (Windows)
         if: runner.os == 'Windows'
-        timeout-minutes: 10
+        timeout-minutes: 15
         shell: pwsh
         run: |
           # The runner's own IIS holds port 80.
