@@ -85,6 +85,15 @@ fn extension_of(file: &str) -> Option<&str> {
     (is_extension_name(name) && !NOT_FOR_USERS.contains(&name)).then_some(name)
 }
 
+/// Extensions published on their own have the build in the file name:
+/// `php_xdebug-3.5.0-8.4-nts-vs17-x86_64.dll` is `php_xdebug.dll`.
+fn without_version(file: &str) -> String {
+    match (file.split_once('-'), file.rsplit_once('.')) {
+        (Some((name, _)), Some((_, kind))) => format!("{name}.{kind}"),
+        _ => file.to_owned(),
+    }
+}
+
 fn is_extension_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 32
@@ -116,7 +125,7 @@ fn installed_extensions(paths: &Paths, pool: &Pool) -> BTreeMap<String, String> 
         let dir = versions.join(&tool).join(newest.to_string());
         if let Some(file) = file_names(&dir)
             .into_iter()
-            .find(|f| extension_of(f) == Some(name))
+            .find(|f| extension_of(&without_version(f)) == Some(name))
         {
             found.insert(
                 name.to_owned(),
@@ -475,7 +484,9 @@ mod tests {
         for version in ["3.9.0", "3.10.1"] {
             let dir = paths.versions_dir().join("php-8.4-xdebug").join(version);
             fs::create_dir_all(&dir).expect("xdebug");
-            fs::write(dir.join(library("xdebug")), "").expect("xdebug");
+            // Named like the files the project publishes.
+            let file = library(&format!("xdebug-{version}-8.4-nts-vs17-x86_64"));
+            fs::write(dir.join(file), "").expect("xdebug");
         }
         let pool = sites::pool_by_name(&paths, "php-8.4").expect("pool");
         (tmp, paths, pool)

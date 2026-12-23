@@ -1,12 +1,16 @@
 """Bring registry/index.json up to date with the releases of each program.
 
     python scripts/update-registry.py [program ...]
+    python scripts/update-registry.py --check
 
 Asks the projects' own sites for the newest release of each supported line,
 downloads what the list does not have yet, and writes its size and SHA-256.
 A hash the project publishes must match. Entries of lines that ended stay
 until someone removes them. The change is then reviewed like any other, and
 the Windows job runs the programs.
+
+`--check` changes nothing: it downloads every file of the list and compares,
+from a mirror when the main address fails, as the app does.
 """
 
 import hashlib
@@ -16,9 +20,11 @@ import os
 import pathlib
 import re
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 
 INDEX = pathlib.Path(__file__).resolve().parent.parent / "registry/index.json"
 WINDOWS = "windows-x86_64"
@@ -38,7 +44,7 @@ def text(url):
 
 
 def data(url):
-    return json.loads(text(url))
+    return json.loads(get(url).read())
 
 
 def number(version):
@@ -116,6 +122,7 @@ def mariadb():
 
 
 def postgresql():
+    missing = []
     for major in data("https://www.postgresql.org/versions.json"):
         if not major["supported"] or not major["major"].isdigit() or int(major["major"]) < 14:
             continue
@@ -126,10 +133,16 @@ def postgresql():
             url = f"{base}-{build}-windows-x64-binaries.zip"
             try:
                 get(url, "HEAD")
-            except urllib.error.HTTPError:
+            except urllib.error.HTTPError as e:
+                if e.code not in (403, 404):  # What file stores answer for "no such file".
+                    raise
                 continue
             yield version, major["major"], url, {"root": "pgsql"}
             break
+        else:
+            missing.append(version)
+    if missing:
+        raise ValueError(f"no archive for Windows: {', '.join(missing)}")
 
 
 def phpmyadmin():
@@ -174,7 +187,8 @@ def mailpit():
 
 def garnet():
     version, url, sha = github("microsoft/garnet", r"win-x64-based-readytorun\.zip")
-    yield version, "all", url, {"sha256": sha}
+    # In a folder named after the .NET release it is built for.
+    yield version, "all", url, {"sha256": sha, "root_of": "GarnetServer.exe"}
 
 
 def elasticsearch():
@@ -191,33 +205,72 @@ PROGRAMS = {
 }
 
 
-def measure(url, published):
+def download(url, file):
+    """Writes what `url` gives to `file`; returns its sha256 and size."""
     digest, size = hashlib.sha256(), 0
     with get(url) as r:
         while block := r.read(1 << 20):
             digest.update(block)
             size += len(block)
-    if published and digest.hexdigest() != published.lower():
-        raise ValueError(f"{url}: its project publishes another sha256")
+            file.write(block)
+        # A connection that closes early looks like the end of the file.
+        expected = r.headers.get("Content-Length")
+    if expected and size != int(expected):
+        raise ValueError(f"{url}: got {size} of {expected} bytes")
     return digest.hexdigest(), size
 
 
+def folder_of(program, archive):
+    with zipfile.ZipFile(archive) as z:
+        found = [n.rpartition("/")[0] for n in z.namelist() if n.rpartition("/")[2] == program]
+    if not found:
+        raise ValueError(f"the archive has no {program}")
+    return newest(found)
+
+
+def entry(url, extra):
+    published, root_of = extra.pop("sha256", None), extra.pop("root_of", None)
+    with tempfile.TemporaryFile() as file:
+        sha, size = download(url, file)
+        if published and sha != published.lower():
+            raise ValueError(f"{url}: its project publishes another sha256")
+        if root_of and (root := folder_of(root_of, file)):
+            extra["root"] = root
+    return {"url": url, "sha256": sha, "size": size, "format": "zip"} | extra
+
+
 def update(tools, tool, releases):
-    versions = tools.get(tool, {"versions": []})["versions"]
     for version, line, url, extra in releases:
-        if any(v["version"] == version for v in versions):
-            continue
-        sha, size = measure(url, extra.pop("sha256", None))
+        versions = tools.get(tool, {"versions": []})["versions"]
         platform = extra.pop("platform", WINDOWS)
-        file = {"url": url, "sha256": sha, "size": size, "format": "zip"} | extra
+        # A release that was packaged again has the same number and another address.
+        if any(v["version"] == version and v["platforms"][platform]["url"] == url for v in versions):
+            continue
+        new = {"version": version, "platforms": {platform: entry(url, extra)}}
         old = [v for v in versions if same_line(tool, line, v["version"], version)]
-        for v in old:
-            versions.remove(v)
-        versions.append({"version": version, "platforms": {platform: file}})
-        print(f"{tool} {version} ({size >> 20} MB)" + "".join(f", instead of {v['version']}" for v in old))
-    versions.sort(key=lambda v: number(v["version"]), reverse=True)
-    if versions:
-        tools[tool] = {"versions": versions}
+        kept = [v for v in versions if v not in old]
+        # Saved one by one: when the next release fails, this one stays.
+        tools[tool] = {"versions": sorted([*kept, new], key=lambda v: number(v["version"]), reverse=True)}
+        size = new["platforms"][platform]["size"] >> 20
+        print(f"{tool} {version} ({size} MB)" + "".join(f", instead of {v['version']}" for v in old))
+
+
+def works(url, file):
+    try:
+        with open(os.devnull, "wb") as nowhere:
+            same = download(url, nowhere) == (file["sha256"], file["size"])
+        result = "ok" if same else "WRONG size or sha256"
+    except Exception as e:
+        result = f"FAILED {type(e).__name__}: {e}"
+    print(f"{url}: {result}", flush=True)
+    return result == "ok"
+
+
+def check(tools):
+    files = [f for t in tools.values() for v in t["versions"] for f in v["platforms"].values()]
+    # A list, so that one bad file does not hide the next.
+    good = [any(works(url, f) for url in [f["url"], *f.get("mirrors", [])]) for f in files]
+    return 0 if all(good) else 1
 
 
 def same_line(tool, line, old, new):
@@ -231,6 +284,8 @@ def same_line(tool, line, old, new):
 def main():
     index = json.loads(INDEX.read_text())
     tools = index["tools"]
+    if sys.argv[1:] == ["--check"]:
+        return check(tools)
     failed = []
     wanted = sys.argv[1:] or [*PROGRAMS, "xdebug"]
 

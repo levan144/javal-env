@@ -24,20 +24,48 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install stable --profile minimal --no-self-update
+      - run: python3 scripts/update-registry.py --check
       - run: cargo build --locked --release -p javal-env-cli -p javal-env-daemon -p javal-env-shim
       - run: python3 scripts/build-registry.py target/release/jve dist
-      - run: tar -czf list.tar.gz dist -C target/release jve javal-envd javal-env-shim
+      - run: tar -czf programs.tar.gz -C target/release jve javal-envd javal-env-shim
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: list
-          path: list.tar.gz
+          path: dist
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: programs
+          path: programs.tar.gz
           retention-days: 7
 
-  publish:
-    name: Sign and publish
+  # The only job that can read the key. It runs nothing that was built.
+  sign:
+    name: Sign
     needs: build
     runs-on: ubuntu-latest
     environment: version-list
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: list
+          path: dist
+      - run: python3 scripts/check-registry.py dist
+      - run: scripts/sign-registry.sh dist/index.json
+        env:
+          KEY: ${{ secrets.VERSION_LIST_KEY }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signature
+          path: dist/index.json.sig
+          retention-days: 7
+
+  publish:
+    name: Try and publish
+    needs: sign
+    runs-on: ubuntu-latest
+    environment: github-pages
     permissions:
       pages: write
       id-token: write
@@ -45,15 +73,15 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: list
-      - run: tar -xzf list.tar.gz
-      - name: Sign
-        env:
-          KEY: ${{ secrets.VERSION_LIST_KEY }}
-        run: |
-          umask 077
-          printf '%s' "$KEY" > "$RUNNER_TEMP/key.hex"
-          ./jve registry sign dist/index.json --key "$RUNNER_TEMP/key.hex"
-          rm "$RUNNER_TEMP/key.hex"
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signature
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: programs
+      - run: tar -xzf programs.tar.gz
       - name: Install from it, with the keys built into the app
         env:
           JAVAL_ENV_HOME: ${{ runner.temp }}/home

@@ -4,10 +4,10 @@
 # talk to the database, over HTTP and HTTPS, changes the user's own rules, and
 # installs packages with npm and Composer.
 #
-# The list is registry/index.json, the source of the official one, so every
-# program in it is tried here before it is published. Archives are kept in -Archives, so that CI asks the download sites only
-# when the list changes. Nginx still comes from its site every time, to test
-# a real download.
+# The list is registry/index.json, the source of the official one. One version
+# of each program is tried here before it is published. Archives are kept in
+# -Archives, so that CI asks the download sites only when the list changes.
+# Nginx still comes from its site every time, to test a real download.
 #
 # Usage: scripts/windows-servers.ps1 [-Bin target\release] [-Archives folder]
 
@@ -77,16 +77,25 @@ function Process-Id($service) {
 $env:JAVAL_ENV_HOME = $root
 $env:JAVAL_ENV_REGISTRY = "file:///" + ("$root\registry\" -replace '\\', '/' -replace ' ', '%20')
 
+# The versions to try; the newest of what is not named here.
+$lines = @{ php = "8.4."; mariadb = "11.8."; node = "24." }
+
 try {
     Step "Get the archives"
     $index = Get-Content (Join-Path $PSScriptRoot "..\registry\index.json") -Raw | ConvertFrom-Json
     $wrong = @()
     foreach ($tool in $index.tools.PSObject.Properties) {
-        $entry = @($tool.Value.versions[0].platforms.PSObject.Properties)[0].Value
+        $line = $lines[$tool.Name]
+        $version = @($tool.Value.versions | Where-Object { "$($_.version)." -like "$line*" })[0]
+        if (-not $version) { throw "registry/index.json has no $($tool.Name) $line" }
+        $entry = @($version.platforms.PSObject.Properties)[0].Value
         $name = Split-Path $entry.url -Leaf
         $file = Join-Path $Archives $name
         if (-not (Test-Path $file)) {
-            curl.exe --silent --show-error --fail --location --retry 3 --output "$file.part" $entry.url
+            foreach ($url in @($entry.url) + @($entry.mirrors | Where-Object { $_ })) {
+                curl.exe --silent --show-error --fail --location --retry 3 --output "$file.part" $url
+                if ($LASTEXITCODE -eq 0) { break }
+            }
             if ($LASTEXITCODE -ne 0) { throw "downloading $($entry.url): curl exited $LASTEXITCODE" }
             Move-Item "$file.part" $file
         }
@@ -118,7 +127,9 @@ try {
 
     Step "Install"
     Jve enable apache | Out-Null
-    foreach ($tool in "nginx", "php", "mariadb", "apache") { Jve install $tool | Out-Null }
+    foreach ($tool in "nginx", "apache") { Jve install $tool | Out-Null }
+    Jve install php 8.4 | Out-Null
+    Jve install mariadb 11.8 | Out-Null
 
     Step "Two sites with PHP, one per web server"
     # Pages say which server and PHP they ran on, and ask the database.
@@ -167,8 +178,9 @@ echo 'php=', PHP_VERSION, ' memory=', ini_get('memory_limit'), ' soap=', (int) e
     Step "Node.js and Composer from plugins"
     foreach ($tool in "node", "composer") {
         Jve plugin install "ge.javal.env.$tool" | Out-Null
-        Jve install $tool | Out-Null
     }
+    Jve install node 24 | Out-Null
+    Jve install composer | Out-Null
     $path = $env:Path
     $env:Path = "$root\data\shims;$path"
     New-Item -ItemType Directory "$root\my app" | Out-Null

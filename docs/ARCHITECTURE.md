@@ -128,14 +128,18 @@ after 60 s without data. Leftover staging folders are swept when the daemon star
 Windows) with the system root store.
 
 The official list: `registry/index.json` holds the programs, with their own download sites
-as `url`. The Windows release job installs and runs every one of them. The workflow
-"Version list" (started by hand) adds the packages of `plugins/`, stamps `serial` (the time)
-and `expires` (a year), signs the list and publishes it on GitHub Pages behind
-`env.javal.ge`, an address that can move elsewhere. Building and signing are separate jobs:
-only the second can read the key, and it waits for the owner's approval (environment
-`version-list`). Before publishing it installs from the signed list with the built-in
-keys, so a list that no app accepts never goes out. A second official key stays offline; if the first
-one leaks, the next list is signed with the spare, which released apps already trust.
+as `url`. `scripts/update-registry.py` finds new releases for it. The Windows release job
+installs and runs one version of each program. The workflow "Version list" (started by hand)
+downloads every file of the list and compares it, adds the packages of `plugins/`, stamps
+`serial` (the time) and `expires` (a year), signs the list and publishes it on GitHub Pages
+behind `env.javal.ge`, an address that can move elsewhere. Only the signing job can read the
+key. It waits for the owner's approval (environment `version-list`), signs with `openssl`
+(`scripts/sign-registry.sh`), runs nothing that was built, and refuses a list whose programs
+or plugin packages differ from the reviewed files (`scripts/check-registry.py`). The last job installs from the signed list with the built-in
+keys, so a list that no app accepts never goes out; until `OFFICIAL_KEYS` is filled it stops
+there. Two keys belong in it before the first release: the one that signs, and a spare that
+stays offline. If the first one leaks, the next list is signed with the spare, which released
+apps then already trust.
 
 Publishing: `jve registry keygen --out key.hex` prints the public key;
 `jve registry sign index.json --key key.hex` writes or extends `index.json.sig`.
@@ -932,7 +936,7 @@ daemon writes `services/php-8.4/php.ini` from it at every start, install, remova
 
 - **An extension** comes with PHP (its `ext` folder) or is a tool of its own in the registry,
   named `php-<minor>-<extension>` (`php-8.4-xdebug`), whose archive holds the library file at
-  its root. So a new one needs a registry entry and no code. Turning it on installs it.
+  its root, also with the version in its name (`php_xdebug-3.5.0-8.4-nts-vs17-x86_64.dll`). So a new one needs a registry entry and no code. Turning it on installs it.
 - **`php.set`** (`PhpSetParams`; returns `PhpInfo`) first runs `php-cgi -m` with the new
   extensions; one that PHP does not list is refused with its message and nothing is saved.
   Then it saves, writes the file and restarts the version's running workers. `php.list`
