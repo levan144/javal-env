@@ -86,8 +86,8 @@
           "platforms": {
             "any": {
               "url": "https://github.com/composer/composer/releases/download/2.11.4/composer.phar",
-              "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-              "size": 1,
+              "sha256": "564e8ef1c09f08d3e3244b652e61379ee5153a8ea014debce0490ac9f81ec8de",
+              "size": 3846884,
               "format": "file"
             }
           }
