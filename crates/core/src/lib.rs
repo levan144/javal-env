@@ -9,6 +9,7 @@
 #![deny(unsafe_code)]
 
 pub mod config;
+pub mod format;
 pub mod framework;
 pub mod hosts;
 pub mod module;

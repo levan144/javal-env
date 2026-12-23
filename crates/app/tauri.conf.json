@@ -2,7 +2,6 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Javal Env",
   "mainBinaryName": "javal-env-app",
-  "version": "0.0.1",
   "identifier": "ge.javal.env.app",
   "build": {
     "frontendDist": "../../app/dist",

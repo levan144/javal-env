@@ -5,6 +5,7 @@
 use anyhow::Context;
 use clap::Parser;
 use javal_env_core::ipc::{Endpoint, Listener};
+use javal_env_core::launch;
 use javal_env_core::paths::Paths;
 use javal_env_daemon::{State, serve};
 use tracing_subscriber::EnvFilter;
@@ -48,6 +49,11 @@ async fn run(args: Args) -> anyhow::Result<()> {
         .unwrap_or_else(|| Endpoint::for_paths(&paths));
 
     let listener = Listener::bind(&endpoint).await?;
+    // Clients can connect from here on and get their answers once the last
+    // daemon is gone. Held until this one has stopped its services.
+    let _data = launch::hold_data(&paths)
+        .await
+        .with_context(|| format!("locking {}", paths.daemon_lock().display()))?;
     // Only the instance that owns the endpoint may clean up.
     javal_env_daemon::installer::sweep_tmp(&paths);
     let shim_exe = std::env::current_exe()

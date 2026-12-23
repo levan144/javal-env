@@ -1,6 +1,9 @@
 //! End-to-end test over the real IPC transport.
 
+use std::time::{Duration, Instant};
+
 use javal_env_core::ipc::{Endpoint, IpcError, Listener, connect};
+use javal_env_core::launch;
 use javal_env_core::paths::Paths;
 use javal_env_core::rpc::{PingResult, StatusResult, code, method};
 use javal_env_daemon::{State, serve};
@@ -32,6 +35,43 @@ fn test_endpoint(dir: &std::path::Path) -> Endpoint {
                 .unwrap_or_default()
         ))
     }
+}
+
+/// A daemon that starts while the last one stops its services waits for it.
+#[tokio::test]
+async fn a_new_daemon_waits_for_the_last_one() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(tmp.path());
+    std::fs::create_dir_all(paths.data_dir()).expect("data folder");
+    // Nothing to wait for before the first daemon.
+    launch::wait_stopped(&paths).await.expect("no lock yet");
+    let last = launch::hold_data(&paths).await.expect("lock");
+
+    let endpoint = test_endpoint(tmp.path());
+    let mut daemon = std::process::Command::new(env!("CARGO_BIN_EXE_javal-envd"))
+        .args(["--endpoint", endpoint.as_str()])
+        .env("JAVAL_ENV_HOME", tmp.path())
+        .spawn()
+        .expect("start the daemon");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut client = loop {
+        match connect(&endpoint).await {
+            Ok(c) => break c,
+            Err(e) => assert!(Instant::now() < deadline, "{e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let mut ping = Box::pin(client.call(method::PING, Value::Null));
+    let early = tokio::time::timeout(Duration::from_millis(300), &mut ping).await;
+    assert!(early.is_err(), "answered next to the last daemon");
+    drop(last);
+    ping.await.expect("answers once it is alone");
+    client
+        .call(method::SHUTDOWN, Value::Null)
+        .await
+        .expect("shutdown");
+    launch::wait_stopped(&paths).await.expect("stopped");
+    assert!(daemon.wait().expect("exit").success());
 }
 
 #[tokio::test]

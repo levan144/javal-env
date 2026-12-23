@@ -480,6 +480,10 @@ starts it. So a daemon crash never kills a database mid-write.
   daemon.
 - If the run record cannot be written, the database is not started (it could not be
   taken over later).
+- **One daemon per data folder:** the daemon holds a lock on `<data>/daemon.lock` until it
+  has stopped its services. The next one accepts connections at once but answers when it
+  has the lock, so a restart never takes over a database that is shutting down.
+  `jve daemon stop` waits for the same lock (up to 90 s).
 
 A version that a running service uses cannot be removed (`versions.remove` answers `-32602`), and
 `services.list` reports the version that is running. Nginx is the first service: the daemon
@@ -1058,10 +1062,12 @@ TypeScript). The app is one more daemon client: it holds no state of its own.
   | command | `follow_log {service, lines}` -> id / `unfollow_log {service, id}` | One subscription task per followed log; a late unfollow of an old id leaves a newer follow running. |
   | command | `connection_state` | Current connection, for a page that loaded after the first event. |
   | command | `start_daemon` | Starts the daemon again after it was stopped. |
+  | command | `restart_daemon` | Stops a daemon of another version and starts this app's. |
+  | command | `take_notice` | A message from before the page was loaded (see Tray). |
   | command | `open_url {url}` | Opens a local site (`.test`, `.localhost`, loopback) in the default browser; links with `target=_blank` go through it. |
   | event | `daemon://event` | Every pushed `services` and `metrics` event, as the daemon sent it. |
   | event | `daemon://log` / `daemon://log-error` | Log lines of followed services; the reason when the daemon refuses a log (the task then stops instead of retrying). |
-  | event | `daemon://connection` | `{connected, error?}` on every change. |
+  | event | `daemon://connection` | `{connected, error?, other_version?}` on every change; `other_version` when the daemon is not the version of the app (left running over an update), which the page offers to restart. |
 
 - **Reconnect:** a background task keeps one subscription to `services` (and, while the
   window is shown, a second one to `metrics` where the platform has readings). When the pipe closes it reports disconnected and
@@ -1105,14 +1111,18 @@ TypeScript). The app is one more daemon client: it holds no state of its own.
   `services.list` after a reconnect or `lagged`), so it costs nothing while nothing
   changes. Events that arrive while a `services.list` reload is in flight are queued
   and applied on top of it, and replies to older loads are dropped, so the menu never
-  shows a status older than the last event. On Windows and macOS closing the window
-  hides it in the tray; on Linux it quits, because some desktops show no tray. Quitting
+  shows a status older than the last event. On Windows and macOS the app
+  goes on in the tray when the window is closed; on Linux it quits, because some desktops show no tray. Quitting
   asks the daemon to shut down (`daemon.shutdown`, sent by the app itself; the page may
   not call it), which stops its services as the "On exit" setting says. A second launch shows the running instance's
   window (single instance). A failed tray action brings the window up with the reason
   (`app://notice` `{kind, text}`).
+- **Closed window:** it is destroyed, because its web view uses far more memory than the
+  rest of the app, and opening makes a new one in the same size. While a call of the page
+  is under way it is only hidden, so the page can report the result. Unsaved site rules
+  are kept in the page's local storage.
 - **Idle cost:** CPU and memory samples come over their own connection only while the
-  window is shown; hiding it in the tray ends the subscription, so the daemon stops
+  window is shown; closing it ends the subscription, so the daemon stops
   sampling.
 - **Theme:** dark (default), light or system, kept in the page's local storage (a window
   preference, not daemon state) and applied as `data-theme` on `<html>`, which picks the
@@ -1182,6 +1192,12 @@ origin check (and an audit log).
 
 - **Naming:** every identifier is scoped to `javal-env` (Javal is a parent brand).
 - **Config:** TOML files are the source of truth; any database is rebuildable state.
+- **File formats:** `config.toml`, site files and `javal-env.toml` may start with
+  `version = 1`, the same as leaving it out. A format that this release cannot read gets
+  the next number, so older releases refuse the file and say why.
+- **`jve doctor` has no method of its own:** it reads what every client can read
+  (services, sites, hosts, HTTPS, the daemon's version) and adds what only a terminal can
+  tell: whether the commands come first on `PATH`. The app shows the same on its overview.
 - **Exit stops everything by default:** quitting stops all services. Databases survive a
   daemon crash, and a clean exit too with `keep_databases_running`; the next daemon takes
   them over by PID and process start time.

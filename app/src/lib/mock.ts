@@ -746,6 +746,7 @@ export function mockTransport(): Transport {
     },
     async openSite() {},
     async startDaemon() {},
+    async restartDaemon() {},
     async onNotice() {
       return () => {};
     },

@@ -1,11 +1,13 @@
 //! Finding and starting the daemon, for clients (CLI, desktop app).
 
 use std::ffi::OsStr;
+use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::ipc::{Client, Endpoint, IpcError, connect};
+use crate::paths::Paths;
 
 /// A connection to the daemon on this platform.
 #[cfg(unix)]
@@ -104,6 +106,52 @@ pub async fn connect_or_start(endpoint: &Endpoint, exe: &Path) -> Result<DaemonC
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             Err(e) => return Err(e),
+        }
+    }
+}
+
+/// How long a daemon may take to stop: its databases write everything to
+/// disk first (up to a minute).
+const STOP_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Take the data folder for a daemon. One that is still stopping its
+/// services goes first, so a database is never started next to its old self.
+pub async fn hold_data(paths: &Paths) -> io::Result<File> {
+    let file = File::create(paths.daemon_lock())?;
+    until_free(paths, || file.try_lock()).await?;
+    Ok(file)
+}
+
+/// Wait until a daemon that was asked to shut down has stopped its services.
+pub async fn wait_stopped(paths: &Paths) -> io::Result<()> {
+    match File::open(paths.daemon_lock()) {
+        Ok(file) => until_free(paths, || file.try_lock_shared()).await,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+async fn until_free(
+    paths: &Paths,
+    try_lock: impl Fn() -> Result<(), TryLockError>,
+) -> io::Result<()> {
+    let deadline = Instant::now() + STOP_TIMEOUT;
+    loop {
+        match try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "a Javal Env daemon still uses {}",
+                        paths.data_dir().display()
+                    ),
+                ));
+            }
+            Err(TryLockError::Error(e)) => return Err(e),
         }
     }
 }

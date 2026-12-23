@@ -7,6 +7,13 @@ import type { DaemonEvent, DesktopTool, RpcFailure } from "./types";
 export interface Connection {
   connected: boolean;
   error?: string | null;
+  /** Version of the daemon, when it is not this app's. */
+  other_version?: string;
+}
+
+export interface Notice {
+  kind: "ok" | "error";
+  text: string;
 }
 
 export interface LogBatch {
@@ -43,8 +50,10 @@ export interface Transport {
   openSite(name: string, tool: string): Promise<void>;
   /** Start the daemon after it was stopped. */
   startDaemon(): Promise<void>;
+  /** Replace a daemon of another version with this app's. */
+  restartDaemon(): Promise<void>;
   /** Messages from the app itself, such as a failed tray action. */
-  onNotice(handler: (n: { kind: "ok" | "error"; text: string }) => void): Promise<() => void>;
+  onNotice(handler: (n: Notice) => void): Promise<() => void>;
 }
 
 export class DaemonError extends Error {
@@ -102,13 +111,20 @@ async function tauriTransport(): Promise<Transport> {
         void invoke("unfollow_log", { service, id });
       };
     },
-    onNotice: (h) => listen<{ kind: "ok" | "error"; text: string }>("app://notice", (e) => h(e.payload)),
+    async onNotice(h) {
+      const stop = await listen<Notice>("app://notice", (e) => h(e.payload));
+      // One from before this page loaded.
+      const now = await invoke<Notice | null>("take_notice");
+      if (now) h(now);
+      return stop;
+    },
     async openUrl(url) {
       await invoke("open_url", { url });
     },
     desktopTools: () => command<DesktopTool[]>("desktop_tools"),
     openSite: (name, tool) => command<void>("open_site", { name, tool }),
     startDaemon: () => command<void>("start_daemon"),
+    restartDaemon: () => command<void>("restart_daemon"),
     async pickFolder() {
       const { open } = await import("@tauri-apps/plugin-dialog");
       const picked = await open({ directory: true, multiple: false });

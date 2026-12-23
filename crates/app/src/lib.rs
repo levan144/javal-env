@@ -6,12 +6,15 @@
 //! - command `rpc {method, params}` calls the daemon (allowlisted areas).
 //! - command `follow_log {service, lines}` returns a follow id;
 //!   `unfollow_log {service, id}` ends that follow (and no newer one).
-//! - command `start_daemon` starts the daemon after it was stopped.
+//! - command `start_daemon` starts the daemon after it was stopped;
+//!   `restart_daemon` replaces one of another version.
+//! - command `take_notice` returns a message from before the page loaded.
 //! - command `open_url {url}` opens a local site in the default browser.
 //! - commands `desktop_tools` and `open_site {name, tool}` open a site's
 //!   folder in the file manager, a terminal or an editor.
 //! - event `daemon://event`: service status and metrics, as pushed.
-//! - event `daemon://connection`: `{connected, error}` when it changes;
+//! - event `daemon://connection`: `{connected, error, other_version}` when it
+//!   changes;
 //!   command `connection_state` returns the current one (or null before the
 //!   first attempt ends).
 //! - event `daemon://log`: `{service, lines}` for followed logs;
@@ -19,6 +22,7 @@
 
 pub mod bridge;
 pub mod tray;
+mod window;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -28,16 +32,17 @@ use std::sync::{Arc, Mutex as StdMutex};
 use bridge::{Bridge, NOT_CONNECTED, StreamEnd, Target, UiError, backoff, forward};
 use javal_env_core::ipc::Endpoint;
 use javal_env_core::paths::Paths;
-use javal_env_core::rpc::{Event, SitesResult, method, topic};
+use javal_env_core::rpc::{Event, SitesResult, StatusResult, method, topic};
 use javal_env_core::{desktop, launch};
 use serde::Serialize;
 use serde_json::Value;
 use tauri::async_runtime::JoinHandle;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_opener::OpenerExt;
 use tracing::warn;
+use window::Kept;
 
 /// Most log lines sent when a log view opens.
 const LOG_BACKLOG_MAX: usize = 2000;
@@ -47,6 +52,9 @@ struct ConnectionState {
     connected: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// Version of the daemon, when it is not this app's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    other_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -91,14 +99,24 @@ impl Logs {
             task.abort();
         }
     }
+
+    /// End every follow: the page is gone.
+    fn clear(&self) {
+        let mut map = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, (_, task)) in map.drain() {
+            task.abort();
+        }
+    }
 }
 
 #[tauri::command]
 async fn rpc(
     bridge: tauri::State<'_, Arc<Bridge>>,
+    kept: tauri::State<'_, Kept>,
     method: String,
     params: Option<Value>,
 ) -> Result<Value, UiError> {
+    let _call = kept.call();
     bridge.call(&method, params.unwrap_or(Value::Null)).await
 }
 
@@ -169,6 +187,33 @@ fn unfollow_log(logs: tauri::State<'_, Logs>, service: String, id: u64) {
 async fn start_daemon(bridge: tauri::State<'_, Arc<Bridge>>) -> Result<(), UiError> {
     bridge.target().allow_start();
     bridge.call("daemon.ping", Value::Null).await.map(|_| ())
+}
+
+/// Replace a daemon of another version, left running over an update, with
+/// the one that came with this app.
+#[tauri::command]
+async fn restart_daemon(
+    bridge: tauri::State<'_, Arc<Bridge>>,
+    kept: tauri::State<'_, Kept>,
+) -> Result<(), UiError> {
+    let _call = kept.call();
+    let fail = |message: String| UiError {
+        code: NOT_CONNECTED,
+        message,
+    };
+    let paths = Paths::from_env().map_err(|e| fail(e.to_string()))?;
+    bridge.shutdown_daemon().await?;
+    launch::wait_stopped(&paths)
+        .await
+        .map_err(|e| fail(e.to_string()))?;
+    bridge.target().allow_start();
+    bridge.call(method::PING, Value::Null).await.map(|_| ())
+}
+
+/// A message from before this page was loaded.
+#[tauri::command]
+fn take_notice(kept: tauri::State<'_, Kept>) -> Option<window::Notice> {
+    kept.take_notice()
 }
 
 /// Whether `url` is a local site the app may open in the browser.
@@ -297,6 +342,12 @@ async fn pump_events(app: AppHandle, conn: Arc<Connection>, bridge: Arc<Bridge>)
     loop {
         let error = match target.connect().await {
             Ok(mut c) => {
+                let other_version = c
+                    .call_as::<StatusResult>(method::STATUS, Value::Null)
+                    .await
+                    .ok()
+                    .map(|s| s.version)
+                    .filter(|v| v != javal_env_core::VERSION);
                 let end = forward(
                     &mut c,
                     vec![topic::SERVICES.into()],
@@ -309,6 +360,7 @@ async fn pump_events(app: AppHandle, conn: Arc<Connection>, bridge: Arc<Bridge>)
                             ConnectionState {
                                 connected: true,
                                 error: None,
+                                other_version: other_version.clone(),
                             },
                         );
                         load_tray(app.clone(), bridge.clone());
@@ -338,6 +390,7 @@ async fn pump_events(app: AppHandle, conn: Arc<Connection>, bridge: Arc<Bridge>)
             ConnectionState {
                 connected: false,
                 error: Some(error),
+                other_version: None,
             },
         );
         if tray_services.disconnected() {
@@ -406,20 +459,6 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     Ok(menu)
 }
 
-fn show_window(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.unminimize();
-        let _ = w.show();
-        let _ = w.set_focus();
-    }
-    app.state::<MetricsFeed>().start(app);
-}
-
-fn hide_window(window: &tauri::Window) {
-    let _ = window.hide();
-    window.app_handle().state::<MetricsFeed>().stop();
-}
-
 /// CPU and memory samples for the window, on their own connection, only
 /// while the window is shown: a window hidden in the tray costs the daemon
 /// no sampling.
@@ -477,16 +516,10 @@ impl MetricsFeed {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-struct Notice {
-    kind: &'static str,
-    text: String,
-}
-
 fn on_tray_action(app: &AppHandle, action: tray::Action) {
     use tray::Action;
     let (method, params, what) = match action {
-        Action::Open => return show_window(app),
+        Action::Open => return window::show(app),
         Action::Quit => return quit(app),
         Action::StartDaemon => {
             let bridge = app.state::<Arc<Bridge>>().inner().clone();
@@ -514,14 +547,7 @@ fn on_tray_action(app: &AppHandle, action: tray::Action) {
         if let Err(e) = bridge.call(method, params).await {
             // Bring the window up so the reason is seen; the menu follows
             // the status events.
-            show_window(&app);
-            let _ = app.emit(
-                "app://notice",
-                Notice {
-                    kind: "error",
-                    text: format!("{what}: {}", e.message),
-                },
-            );
+            window::show_error(&app, format!("{what}: {}", e.message));
         }
     });
 }
@@ -565,7 +591,7 @@ fn create_tray(app: &tauri::App) -> bool {
                     ..
                 } = ev
                 {
-                    show_window(icon.app_handle());
+                    window::show(icon.app_handle());
                 }
             });
         if let Some(icon) = handle.default_window_icon() {
@@ -611,7 +637,7 @@ pub fn run() {
     let result = tauri::Builder::default()
         // First: a second launch shows this instance's window and exits.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            show_window(app)
+            window::show(app)
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -620,15 +646,16 @@ pub fn run() {
         .manage(conn.clone())
         .manage(Arc::new(tray::Services::default()))
         .manage(MetricsFeed::default())
+        .manage(Kept::default())
         .on_window_event(move |window, event| {
-            // With a tray, closing only hides the window; quit from the tray.
-            // Without one, closing is quitting, so the daemon stops too.
+            // With a tray the app goes on without its window; quit from the
+            // tray. Without one, closing is quitting, so the daemon stops too.
             if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                if tray_flag.load(Ordering::Relaxed) {
-                    hide_window(window);
-                } else {
+                if !tray_flag.load(Ordering::Relaxed) {
+                    api.prevent_close();
                     quit(window.app_handle());
+                } else if !window::closed(window) {
+                    api.prevent_close();
                 }
             }
         })
@@ -638,6 +665,8 @@ pub fn run() {
             unfollow_log,
             connection_state,
             start_daemon,
+            restart_daemon,
+            take_notice,
             open_url,
             desktop_tools,
             open_site
@@ -649,10 +678,21 @@ pub fn run() {
             tauri::async_runtime::spawn(pump_events(handle, conn, bridge));
             Ok(())
         })
-        .run(tauri::generate_context!());
-    if let Err(e) = result {
-        eprintln!("javal-env-app: {e}");
-        std::process::exit(1);
+        .build(tauri::generate_context!());
+    match result {
+        Ok(app) => app.run(|_, event| {
+            // The last window was closed into the tray. Quitting has a code.
+            if let RunEvent::ExitRequested {
+                api, code: None, ..
+            } = event
+            {
+                api.prevent_exit();
+            }
+        }),
+        Err(e) => {
+            eprintln!("javal-env-app: {e}");
+            std::process::exit(1);
+        }
     }
 }
 

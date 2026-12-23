@@ -464,7 +464,7 @@ pub fn load_all(dir: &Path) -> Result<Vec<Site>, SiteError> {
             path: path.display().to_string(),
             source,
         })?;
-        let site: Site = toml::from_str(&text).map_err(|source| SiteError::Parse {
+        let site: Site = crate::format::from_toml(&text).map_err(|source| SiteError::Parse {
             path: path.display().to_string(),
             source: Box::new(source),
         })?;

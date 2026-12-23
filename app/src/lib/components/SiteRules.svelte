@@ -2,7 +2,7 @@
   import { Plus } from "@lucide/svelte";
   import { daemon } from "../daemon";
   import { serviceLabel } from "../format";
-  import { drafts, examples, tokens, withExample } from "../rules";
+  import { draft, examples, setDraft, tokens, withExample } from "../rules";
   import { app, errorText, refreshSites, toast } from "../state.svelte";
   import type { SiteConfig, SiteInfo } from "../types";
   import Segmented from "./Segmented.svelte";
@@ -33,9 +33,9 @@
       .then((d) => d.call<SiteConfig>("sites.config", { name }))
       .then((c) => {
         failed = "";
-        const draft = drafts.get(key);
-        text = draft?.text ?? c.rules;
-        if (draft && draft.was !== c.rules) refused = ELSEWHERE;
+        const kept = draft(key);
+        text = kept?.text ?? c.rules;
+        if (kept && kept.was !== c.rules) refused = ELSEWHERE;
         config = c;
       })
       .catch((e) => (failed = errorText(e)));
@@ -43,8 +43,7 @@
 
   $effect(() => {
     if (!config) return;
-    if (changed) drafts.set(key, { text, was: config.rules });
-    else drafts.delete(key);
+    setDraft(key, changed ? { text, was: config.rules } : undefined);
   });
 
   async function save() {

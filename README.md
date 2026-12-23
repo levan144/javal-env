@@ -54,7 +54,8 @@ jve daemon start      # start the background daemon
 jve daemon status     # pid, version, uptime
 jve paths             # where data, config, versions and logs live
 jve which php         # which PHP the current folder resolves to
-jve daemon stop
+jve doctor            # what does not work yet, and how to fix it
+jve daemon stop       # waits until the databases have stopped
 ```
 
 ### Modules
