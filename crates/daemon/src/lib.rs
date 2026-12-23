@@ -162,9 +162,19 @@ impl State {
 /// How long open connections get to finish their current reply on shutdown.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
-/// Accept connections until shutdown is requested, then close every
-/// connection and release the endpoint.
-pub async fn serve(mut listener: Listener, state: Arc<State>) -> Result<(), IpcError> {
+/// [`serve_with`] nobody waiting yet.
+pub async fn serve(listener: Listener, state: Arc<State>) -> Result<(), IpcError> {
+    serve_with(listener, Vec::new(), state).await
+}
+
+/// Answer the clients in `early`, which connected before the daemon was
+/// ready, and accept connections until shutdown is requested; then close
+/// every connection and release the endpoint.
+pub async fn serve_with(
+    mut listener: Listener,
+    early: Vec<ServerStream>,
+    state: Arc<State>,
+) -> Result<(), IpcError> {
     let mut stop = state.shutdown_signal();
     let mut connections = JoinSet::new();
     // Before any request: a start must see databases already running.
@@ -173,6 +183,9 @@ pub async fn serve(mut listener: Listener, state: Arc<State>) -> Result<(), IpcE
         info!(services = ?adopted, "took over services left running");
     }
     info!(endpoint = %state.endpoint, "daemon listening");
+    for stream in early {
+        connections.spawn(handle_connection(stream, state.clone()));
+    }
     // Line up the hosts file once; later syncs follow site changes.
     let paths = state.paths.clone();
     let startup = state.clone();
@@ -195,8 +208,7 @@ pub async fn serve(mut listener: Listener, state: Arc<State>) -> Result<(), IpcE
             accepted = listener.accept() => {
                 match accepted {
                     Ok(stream) => {
-                        let state = state.clone();
-                        connections.spawn(async move { handle_connection(stream, state).await });
+                        connections.spawn(handle_connection(stream, state.clone()));
                     }
                     Err(e) => warn!(error = %e, "accept failed"),
                 }

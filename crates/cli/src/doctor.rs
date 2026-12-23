@@ -8,11 +8,13 @@ use anyhow::bail;
 use javal_env_core::config::Config;
 use javal_env_core::ipc::{Endpoint, IpcError, connect};
 use javal_env_core::launch::DaemonClient;
-use javal_env_core::module::SHIM_MAP_FILE;
+use javal_env_core::module::{SHIM_MAP_FILE, read_shim_map};
 use javal_env_core::paths::Paths;
 use javal_env_core::rpc::{
-    HostsStatus, ServiceInfo, ServicesResult, SitesResult, StatusResult, TlsStatus, method,
+    HostsStatus, ProxyStatus, ServiceInfo, ServicesResult, SiteInfo, SitesResult, StatusResult,
+    TlsStatus, method,
 };
+use javal_env_core::site::SERVERS;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -43,13 +45,19 @@ fn bad(text: impl Into<String>, fix: impl Into<String>) -> Check {
     }
 }
 
+/// A problem whose text says what to do, or that needs a closer look.
+fn problem(text: impl Into<String>) -> Check {
+    Check {
+        ok: false,
+        text: text.into(),
+        fix: None,
+    }
+}
+
 pub async fn run(paths: &Paths, endpoint: &Endpoint) -> anyhow::Result<Vec<Check>> {
     let mut list = vec![match Config::load(&paths.config_file()) {
         Ok(_) => ok("settings can be read"),
-        Err(e) => bad(
-            e.to_string(),
-            "correct the file, or delete it to start over",
-        ),
+        Err(e) => problem(e.to_string().trim_end()),
     }];
     let path = std::env::var_os("PATH").unwrap_or_default();
     let folders: Vec<PathBuf> = std::env::split_paths(&path).collect();
@@ -65,12 +73,24 @@ pub async fn run(paths: &Paths, endpoint: &Endpoint) -> anyhow::Result<Vec<Check
     let status: StatusResult = c.call_as(method::STATUS, Value::Null).await?;
     list.push(daemon_version(&status, javal_env_core::VERSION));
     // Each part on its own: one that cannot be read is a finding, too.
+    let mut running = Vec::new();
     match ask::<ServicesResult>(&mut c, method::SERVICES_LIST).await? {
-        Ok(r) => list.extend(services(&r.services)),
+        Ok(r) => {
+            list.extend(services(&r.services));
+            running = r.services;
+        }
         Err(check) => list.push(check),
     }
+    let mut served = Vec::new();
     match ask::<SitesResult>(&mut c, method::SITES_LIST).await? {
-        Ok(r) => list.extend(sites(&r)),
+        Ok(r) => {
+            list.extend(sites(&r.sites, &running));
+            served = r.sites;
+        }
+        Err(check) => list.push(check),
+    }
+    match ask::<ProxyStatus>(&mut c, method::PROXY_STATUS).await? {
+        Ok(p) => list.extend(proxy(&p, &served, &running)),
         Err(check) => list.push(check),
     }
     match ask::<HostsStatus>(&mut c, method::HOSTS_STATUS).await? {
@@ -90,11 +110,9 @@ async fn ask<T: DeserializeOwned>(
 ) -> anyhow::Result<Result<T, Check>> {
     match c.call_as(method, Value::Null).await {
         Ok(r) => Ok(Ok(r)),
-        Err(IpcError::Rpc(e)) => Ok(Err(Check {
-            ok: false,
-            text: e.message,
-            fix: None,
-        })),
+        Err(IpcError::Rpc(e)) => Ok(Err(problem(e.message))),
+        // A daemon of another version, which is a finding of its own.
+        Err(IpcError::Json(e)) => Ok(Err(problem(format!("{method}: unexpected reply: {e}")))),
         Err(e) => Err(e.into()),
     }
 }
@@ -109,16 +127,24 @@ fn commands(shims: &Path, folders: &[PathBuf]) -> Check {
             format!("add {} to PATH and open a new terminal", shims.display()),
         );
     };
-    let mut names: Vec<String> = std::fs::read_dir(shims)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_name() != SHIM_MAP_FILE)
-        .filter_map(|e| Some(e.path().file_stem()?.to_str()?.to_owned()))
+    let names = read_shim_map(&shims.join(SHIM_MAP_FILE));
+    let missing: Vec<&str> = names
+        .keys()
+        .map(String::as_str)
+        .filter(|n| program(shims, n).is_none())
         .collect();
-    names.sort();
+    if !missing.is_empty() {
+        return bad(
+            format!(
+                "commands are missing from {}: {}",
+                shims.display(),
+                missing.join(", ")
+            ),
+            "jve daemon stop, then jve daemon start makes them again",
+        );
+    }
     let hidden: Vec<String> = names
-        .iter()
+        .keys()
         .filter_map(|n| folders[..at].iter().find_map(|f| program(f, n)))
         .map(|p| p.display().to_string())
         .collect();
@@ -194,38 +220,74 @@ fn services(list: &[ServiceInfo]) -> Vec<Check> {
     out
 }
 
-fn sites(r: &SitesResult) -> Vec<Check> {
-    let mut out: Vec<Check> = r
-        .sites
+fn sites(sites: &[SiteInfo], services: &[ServiceInfo]) -> Vec<Check> {
+    let mut out: Vec<Check> = sites
         .iter()
         .filter(|s| !s.warnings.is_empty())
-        .map(|s| Check {
-            ok: false,
-            text: format!("{}: {}", s.domain, s.warnings.join("; ")),
-            fix: None,
-        })
+        .map(|s| problem(format!("{}: {}", s.domain, s.warnings.join("; "))))
         .collect();
+    // One that is not installed is among the warnings above.
+    for server in services
+        .iter()
+        .filter(|s| s.module_enabled && s.version.is_some() && s.status == "stopped")
+    {
+        let names: Vec<&str> = sites
+            .iter()
+            .filter(|s| s.proxy.is_none() && s.server == server.name)
+            .map(|s| s.domain.as_str())
+            .collect();
+        if !names.is_empty() {
+            out.push(bad(
+                format!("{} is stopped and serves {}", server.name, names.join(", ")),
+                format!("jve start {}", server.name),
+            ));
+        }
+    }
     if out.is_empty() {
-        out.push(ok(format!("sites are complete ({})", r.sites.len())));
+        out.push(ok(format!("sites are complete ({})", sites.len())));
+    }
+    out
+}
+
+/// Ports 80 and 443, which the front proxy answers for all sites.
+fn proxy(p: &ProxyStatus, sites: &[SiteInfo], services: &[ServiceInfo]) -> Vec<Check> {
+    let mut out: Vec<Check> = p.warnings.iter().map(problem).collect();
+    // A sleeping web server is woken by requests to the proxy.
+    let awaited = |s: &ServiceInfo| {
+        SERVERS.contains(&s.name.as_str()) && matches!(s.status.as_str(), "running" | "sleeping")
+    };
+    let needed = sites
+        .iter()
+        .any(|s| s.proxy.is_some() || !s.routes.is_empty())
+        || services.iter().any(awaited);
+    if p.enabled && !p.running && needed {
+        out.push(bad(
+            "nothing answers for your sites on ports 80 and 443: the front proxy could not start",
+            "close the program that uses port 80, then jve daemon stop and jve daemon start",
+        ));
     }
     out
 }
 
 fn hosts(h: &HostsStatus) -> Option<Check> {
-    if !h.supported || h.wanted.is_empty() {
+    // Browsers find `.localhost` on their own.
+    let mut wanted = h.wanted.iter().filter(|n| n.ends_with(".test")).peekable();
+    if !h.supported || wanted.peek().is_none() {
         return None;
     }
-    let missing: Vec<&str> = h
-        .wanted
-        .iter()
+    let missing: Vec<&str> = wanted
         .filter(|n| !h.mapped.contains(n))
         .map(String::as_str)
         .collect();
     Some(if missing.is_empty() {
         ok("site names open in the browser")
     } else {
+        let mut text = format!("these names do not open yet: {}", missing.join(", "));
+        if h.helper && !h.warnings.is_empty() {
+            text += &format!(" ({})", h.warnings.join("; "));
+        }
         bad(
-            format!("these names do not open yet: {}", missing.join(", ")),
+            text,
             if h.helper {
                 "jve helper sync"
             } else {
@@ -235,16 +297,18 @@ fn hosts(h: &HostsStatus) -> Option<Check> {
     })
 }
 
-fn https(t: &TlsStatus) -> Option<Check> {
-    match t.trusted? {
-        true => Some(ok("browsers trust the local certificate")),
+fn https(t: &TlsStatus) -> Vec<Check> {
+    let mut out: Vec<Check> = t.warnings.iter().map(problem).collect();
+    match t.trusted {
+        Some(true) => out.push(ok("browsers trust the local certificate")),
         // Nothing to trust before the first HTTPS site.
-        false if !t.exists => None,
-        false => Some(bad(
+        Some(false) if t.exists => out.push(bad(
             "browsers warn about HTTPS on your sites",
             "jve tls trust",
         )),
+        _ => {}
     }
+    out
 }
 
 /// The list as text.
@@ -275,7 +339,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tmp");
         let (shims, xampp) = (tmp.path().join("shims"), tmp.path().join("xampp"));
         exe(&shims, "php");
-        std::fs::write(shims.join(SHIM_MAP_FILE), "{}").expect("map");
+        std::fs::write(shims.join(SHIM_MAP_FILE), r#"{"php":{"tool":"php"}}"#).expect("map");
         exe(&xampp, "mysql");
         let c = commands(&shims, std::slice::from_ref(&xampp));
         assert!(!c.ok && c.fix.expect("fix").contains("add "));
@@ -285,6 +349,11 @@ mod tests {
         let c = commands(&shims, &[xampp.clone(), shims.clone()]);
         assert!(!c.ok && c.text.contains("xampp"), "{c:?}");
         assert!(commands(&shims, &[shims.clone(), xampp]).ok);
+        // Taken away, by a virus scanner for example.
+        let map = r#"{"php":{"tool":"php"},"mysql":{"tool":"mariadb"}}"#;
+        std::fs::write(shims.join(SHIM_MAP_FILE), map).expect("map");
+        let c = commands(&shims, std::slice::from_ref(&shims));
+        assert!(!c.ok && c.text.ends_with(": mysql"), "{c:?}");
     }
 
     fn service(status: &str, extra: Value) -> ServiceInfo {
@@ -329,15 +398,47 @@ mod tests {
         assert_eq!(fix(&h).as_deref(), Some("jve helper sync"));
         h.mapped = h.wanted.clone();
         assert_eq!(fix(&h), None);
+        h.wanted = vec!["a.localhost".into()];
+        assert_eq!(hosts(&h), None);
+        h.wanted = vec!["b.test".into()];
         h.supported = false;
         assert_eq!(hosts(&h), None);
 
         let tls = |v: Value| serde_json::from_value::<TlsStatus>(v).expect("tls");
-        assert_eq!(https(&tls(json!({"ca_cert": "", "exists": true}))), None);
+        assert!(https(&tls(json!({"ca_cert": "", "exists": true}))).is_empty());
         let t = tls(json!({"ca_cert": "", "exists": true, "trusted": false}));
-        assert!(!https(&t).expect("check").ok);
+        assert!(!https(&t)[0].ok);
         let t = tls(json!({"ca_cert": "", "exists": false, "trusted": false}));
-        assert_eq!(https(&t), None);
+        assert!(https(&t).is_empty());
+        let t = tls(json!({"ca_cert": "", "exists": true, "warnings": ["broken key"]}));
+        assert_eq!(https(&t)[0].text, "broken key");
+    }
+
+    #[test]
+    fn sites_need_their_server_and_the_proxy() {
+        let site = |v: Value| serde_json::from_value::<SiteInfo>(v).expect("site");
+        let shop = [site(
+            json!({"name": "shop", "domain": "shop.test", "url": ""}),
+        )];
+        let app = [site(
+            json!({"name": "app", "domain": "app.test", "url": "", "proxy": 3000}),
+        )];
+        let stopped = [service("stopped", json!({"version": "1.30.9"}))];
+        let list = sites(&shop, &stopped);
+        assert_eq!(list[0].text, "nginx is stopped and serves shop.test");
+        let on = [service("running", json!({"version": "1.30.9"}))];
+        assert!(sites(&shop, &on)[0].ok && sites(&app, &stopped)[0].ok);
+
+        let mut p: ProxyStatus =
+            serde_json::from_value(json!({"enabled": true, "running": false})).expect("proxy");
+        assert!(proxy(&p, &shop, &stopped).is_empty());
+        assert_eq!(proxy(&p, &shop, &on).len(), 1);
+        assert_eq!(proxy(&p, &app, &stopped).len(), 1);
+        let asleep = [service("sleeping", json!({}))];
+        assert_eq!(proxy(&p, &shop, &asleep).len(), 1);
+        p.running = true;
+        p.warnings.push("port 443 is in use by httpd".into());
+        assert_eq!(proxy(&p, &shop, &on)[0].text, "port 443 is in use by httpd");
     }
 
     #[test]

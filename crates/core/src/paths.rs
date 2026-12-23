@@ -159,6 +159,11 @@ impl Paths {
         self.data.join("daemon.lock")
     }
 
+    /// Process id of the daemon that holds [`Self::daemon_lock`].
+    pub fn daemon_pid(&self) -> PathBuf {
+        self.data.join("daemon.pid")
+    }
+
     /// Main settings file.
     pub fn config_file(&self) -> PathBuf {
         self.config.join("config.toml")

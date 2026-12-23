@@ -630,7 +630,7 @@ pub(crate) fn read_doc(path: &Path) -> Result<toml_edit::DocumentMut> {
 
 pub(crate) fn save_doc(path: &Path, doc: &toml_edit::DocumentMut) -> Result<()> {
     let out = doc.to_string();
-    toml::from_str::<Config>(&out)
+    javal_env_core::format::from_toml::<Config>(&out)
         .map_err(|e| InstallError::Failed(format!("updated config would not load: {e}")))?;
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)

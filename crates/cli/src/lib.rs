@@ -2487,9 +2487,18 @@ async fn daemon(
         },
         DaemonCmd::Stop => match connect(endpoint).await {
             Ok(mut c) => {
+                let s: StatusResult = c.call_as(method::STATUS, Value::Null).await?;
                 c.call(method::SHUTDOWN, Value::Null).await?;
                 drop(c);
-                launch::wait_stopped(paths).await?;
+                let gone = launch::wait_stopped(paths, s.pid);
+                tokio::pin!(gone);
+                match tokio::time::timeout(Duration::from_secs(2), &mut gone).await {
+                    Ok(r) => r?,
+                    Err(_) => {
+                        eprintln!("waiting until the services have stopped...");
+                        gone.await?;
+                    }
+                }
                 println!("daemon stopped");
                 Ok(ExitCode::SUCCESS)
             }

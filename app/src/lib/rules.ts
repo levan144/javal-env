@@ -72,7 +72,7 @@ function savedDrafts(): Record<string, Draft> {
 }
 
 /** The edit of `key` (site and server) that is not saved yet. Kept in the
- *  page's own storage, because closing the window ends the page. */
+ *  page's own storage, because a closed window ends the page after a while. */
 export function draft(key: string): Draft | undefined {
   return savedDrafts()[key];
 }

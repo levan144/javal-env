@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use bridge::{Bridge, NOT_CONNECTED, StreamEnd, Target, UiError, backoff, forward};
 use javal_env_core::ipc::Endpoint;
 use javal_env_core::paths::Paths;
-use javal_env_core::rpc::{Event, SitesResult, StatusResult, method, topic};
+use javal_env_core::rpc::{Event, ServicesResult, SitesResult, StatusResult, method, topic};
 use javal_env_core::{desktop, launch};
 use serde::Serialize;
 use serde_json::Value;
@@ -190,7 +190,7 @@ async fn start_daemon(bridge: tauri::State<'_, Arc<Bridge>>) -> Result<(), UiErr
 }
 
 /// Replace a daemon of another version, left running over an update, with
-/// the one that came with this app.
+/// the one that came with this app, and start what ran again.
 #[tauri::command]
 async fn restart_daemon(
     bridge: tauri::State<'_, Arc<Bridge>>,
@@ -201,19 +201,41 @@ async fn restart_daemon(
         code: NOT_CONNECTED,
         message,
     };
+    let bad_reply = |e: serde_json::Error| fail(format!("unexpected reply: {e}"));
+    if bridge.target().daemon.is_none() {
+        return Err(fail(
+            "javal-envd is not next to the app, so it cannot be started again".into(),
+        ));
+    }
     let paths = Paths::from_env().map_err(|e| fail(e.to_string()))?;
+    let status = bridge.call(method::STATUS, Value::Null).await?;
+    let status: StatusResult = serde_json::from_value(status).map_err(bad_reply)?;
+    let list = bridge.call(method::SERVICES_LIST, Value::Null).await?;
+    let list: ServicesResult = serde_json::from_value(list).map_err(bad_reply)?;
     bridge.shutdown_daemon().await?;
-    launch::wait_stopped(&paths)
+    launch::wait_stopped(&paths, status.pid)
         .await
         .map_err(|e| fail(e.to_string()))?;
     bridge.target().allow_start();
-    bridge.call(method::PING, Value::Null).await.map(|_| ())
+    bridge.call(method::PING, Value::Null).await?;
+    let mut failed = Vec::new();
+    for name in bridge::to_start_again(&list.services) {
+        let params = serde_json::json!({ "service": name });
+        if let Err(e) = bridge.call(method::SERVICES_START, params).await {
+            failed.push(format!("{}: {}", tray::service_label(&name), e.message));
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(fail(failed.join("; ")))
+    }
 }
 
 /// A message from before this page was loaded.
 #[tauri::command]
 fn take_notice(kept: tauri::State<'_, Kept>) -> Option<window::Notice> {
-    kept.take_notice()
+    kept.listen()
 }
 
 /// Whether `url` is a local site the app may open in the browser.
@@ -651,11 +673,11 @@ pub fn run() {
             // With a tray the app goes on without its window; quit from the
             // tray. Without one, closing is quitting, so the daemon stops too.
             if let WindowEvent::CloseRequested { api, .. } = event {
-                if !tray_flag.load(Ordering::Relaxed) {
-                    api.prevent_close();
+                api.prevent_close();
+                if tray_flag.load(Ordering::Relaxed) {
+                    window::close(window);
+                } else {
                     quit(window.app_handle());
-                } else if !window::closed(window) {
-                    api.prevent_close();
                 }
             }
         })
@@ -681,7 +703,7 @@ pub fn run() {
         .build(tauri::generate_context!());
     match result {
         Ok(app) => app.run(|_, event| {
-            // The last window was closed into the tray. Quitting has a code.
+            // The closed window was destroyed. Quitting has a code.
             if let RunEvent::ExitRequested {
                 api, code: None, ..
             } = event

@@ -44,8 +44,13 @@ async fn a_new_daemon_waits_for_the_last_one() {
     let paths = Paths::under(tmp.path());
     std::fs::create_dir_all(paths.data_dir()).expect("data folder");
     // Nothing to wait for before the first daemon.
-    launch::wait_stopped(&paths).await.expect("no lock yet");
+    let me = std::process::id();
+    launch::wait_stopped(&paths, me).await.expect("no lock yet");
     let last = launch::hold_data(&paths).await.expect("lock");
+    // A daemon that has been replaced is gone.
+    launch::wait_stopped(&paths, me + 1)
+        .await
+        .expect("replaced");
 
     let endpoint = test_endpoint(tmp.path());
     let mut daemon = std::process::Command::new(env!("CARGO_BIN_EXE_javal-envd"))
@@ -61,16 +66,23 @@ async fn a_new_daemon_waits_for_the_last_one() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
+    // On Windows a pipe that nobody accepts has room for one client only.
+    let mut second = connect(&endpoint).await.expect("second client");
+    let mut third = connect(&endpoint).await.expect("third client");
     let mut ping = Box::pin(client.call(method::PING, Value::Null));
     let early = tokio::time::timeout(Duration::from_millis(300), &mut ping).await;
     assert!(early.is_err(), "answered next to the last daemon");
     drop(last);
     ping.await.expect("answers once it is alone");
+    for c in [&mut second, &mut third] {
+        c.call(method::PING, Value::Null).await.expect("ping");
+    }
+    let pid = daemon.id();
     client
         .call(method::SHUTDOWN, Value::Null)
         .await
         .expect("shutdown");
-    launch::wait_stopped(&paths).await.expect("stopped");
+    launch::wait_stopped(&paths, pid).await.expect("stopped");
     assert!(daemon.wait().expect("exit").success());
 }
 

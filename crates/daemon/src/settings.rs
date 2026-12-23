@@ -101,7 +101,7 @@ pub(crate) fn edit(
     f(&mut doc)?;
     let out = doc.to_string();
     // Never save something that the loader would reject.
-    toml::from_str::<Config>(&out)
+    javal_env_core::format::from_toml::<Config>(&out)
         .map_err(|e| InstallError::Failed(format!("updated config would not load: {e}")))?;
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)
@@ -120,7 +120,7 @@ mod tests {
         let paths = Paths::under(dir.path());
         let file = paths.config_file();
         fs::create_dir_all(file.parent().expect("dir")).expect("mkdir");
-        fs::write(&file, "# mine\n[php]\nworkers = 2\n").expect("write");
+        fs::write(&file, "# mine\nversion = 1\n[php]\nworkers = 2\n").expect("write");
 
         assert!(
             !get(&paths).expect("get").keep_databases_running,

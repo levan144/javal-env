@@ -483,7 +483,8 @@ starts it. So a daemon crash never kills a database mid-write.
 - **One daemon per data folder:** the daemon holds a lock on `<data>/daemon.lock` until it
   has stopped its services. The next one accepts connections at once but answers when it
   has the lock, so a restart never takes over a database that is shutting down.
-  `jve daemon stop` waits for the same lock (up to 90 s).
+  `<data>/daemon.pid` names the holder. `jve daemon stop` waits until the daemon it
+  asked no longer has the lock.
 
 A version that a running service uses cannot be removed (`versions.remove` answers `-32602`), and
 `services.list` reports the version that is running. Nginx is the first service: the daemon
@@ -1062,7 +1063,7 @@ TypeScript). The app is one more daemon client: it holds no state of its own.
   | command | `follow_log {service, lines}` -> id / `unfollow_log {service, id}` | One subscription task per followed log; a late unfollow of an old id leaves a newer follow running. |
   | command | `connection_state` | Current connection, for a page that loaded after the first event. |
   | command | `start_daemon` | Starts the daemon again after it was stopped. |
-  | command | `restart_daemon` | Stops a daemon of another version and starts this app's. |
+  | command | `restart_daemon` | Stops a daemon of another version, starts this app's, and starts the services that ran. |
   | command | `take_notice` | A message from before the page was loaded (see Tray). |
   | command | `open_url {url}` | Opens a local site (`.test`, `.localhost`, loopback) in the default browser; links with `target=_blank` go through it. |
   | event | `daemon://event` | Every pushed `services` and `metrics` event, as the daemon sent it. |
@@ -1117,10 +1118,10 @@ TypeScript). The app is one more daemon client: it holds no state of its own.
   not call it), which stops its services as the "On exit" setting says. A second launch shows the running instance's
   window (single instance). A failed tray action brings the window up with the reason
   (`app://notice` `{kind, text}`).
-- **Closed window:** it is destroyed, because its web view uses far more memory than the
-  rest of the app, and opening makes a new one in the same size. While a call of the page
-  is under way it is only hidden, so the page can report the result. Unsaved site rules
-  are kept in the page's local storage.
+- **Closed window:** it is hidden, and destroyed five minutes later, because its web view
+  uses far more memory than the rest of the app. Opening then makes a new one in the same
+  size. A call of the page that is still under way delays it, so the page can report the
+  result. Unsaved site rules are kept in the page's local storage.
 - **Idle cost:** CPU and memory samples come over their own connection only while the
   window is shown; closing it ends the subscription, so the daemon stops
   sampling.
@@ -1196,7 +1197,7 @@ origin check (and an audit log).
   `version = 1`, the same as leaving it out. A format that this release cannot read gets
   the next number, so older releases refuse the file and say why.
 - **`jve doctor` has no method of its own:** it reads what every client can read
-  (services, sites, hosts, HTTPS, the daemon's version) and adds what only a terminal can
+  (services, sites, front proxy, hosts, HTTPS, the daemon's version) and adds what only a terminal can
   tell: whether the commands come first on `PATH`. The app shows the same on its overview.
 - **Exit stops everything by default:** quitting stops all services. Databases survive a
   daemon crash, and a clean exit too with `keep_databases_running`; the next daemon takes

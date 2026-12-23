@@ -85,8 +85,8 @@
         <RefreshCw class="size-4 shrink-0 text-warn {restarting ? 'animate-spin' : ''}" />
         <span class="min-w-0 flex-1">
           {restarting
-            ? "Restarting the Javal Env service. Databases may take a moment to stop."
-            : `The Javal Env service still runs version ${app.otherVersion}. Restart it to finish the update.`}
+            ? "Restarting the Javal Env service and what ran. Databases may take a moment to stop."
+            : `The Javal Env service still runs version ${app.otherVersion}. Restart it to finish the update; what runs now is started again.`}
         </span>
         <button class="btn shrink-0" disabled={restarting} onclick={restart}>Restart service</button>
       </div>
