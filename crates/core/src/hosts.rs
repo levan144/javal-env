@@ -164,6 +164,14 @@ pub fn with_block(hosts: &str, owner: &str, names: &[String]) -> Result<String, 
     Ok(out)
 }
 
+/// How many users have a block in `hosts`.
+pub fn count_blocks(hosts: &str) -> usize {
+    hosts
+        .lines()
+        .filter(|l| l.trim().starts_with(BEGIN))
+        .count()
+}
+
 /// `hosts` with every Javal Env block removed (used on uninstall).
 pub fn without_any_block(hosts: &str) -> String {
     let lines: Vec<&str> = hosts.split_inclusive('\n').collect();
@@ -239,6 +247,7 @@ mod tests {
         let c = with_block(&b, ME, &v(&["docs.test", "shop.test"])).expect("c");
         assert_eq!(names_of(&c, ME), v(&["docs.test", "shop.test"]));
         assert_eq!(names_of(&c, YOU), v(&["blog.test"]), "other user kept");
+        assert_eq!([base, &a, &c].map(count_blocks), [0, 1, 2]);
 
         let d = with_block(&c, ME, &[]).expect("d");
         assert!(names_of(&d, ME).is_empty());

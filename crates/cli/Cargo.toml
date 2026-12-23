@@ -35,7 +35,8 @@ serde_json.workspace = true
 tokio.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys.workspace = true
+windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
+winreg.workspace = true
 
 [dev-dependencies]
 javal-env-wasm.workspace = true

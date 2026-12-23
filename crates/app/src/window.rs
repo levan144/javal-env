@@ -110,6 +110,12 @@ pub fn show(app: &AppHandle) {
     });
 }
 
+/// Make the first window. Without one the app would run unseen.
+pub fn first(app: &AppHandle) -> tauri::Result<()> {
+    app.state::<MetricsFeed>().start(app);
+    open(app)
+}
+
 fn open(app: &AppHandle) -> tauri::Result<()> {
     let Some(config) = app.config().app.windows.iter().find(|w| w.label == LABEL) else {
         return Err(tauri::Error::WindowNotFound);

@@ -171,6 +171,10 @@ pub mod method {
     pub const HOSTS_STATUS: &str = "hosts.status";
     /// Send every site's domain to the helper now. Returns [`super::HostsStatus`].
     pub const HOSTS_SYNC: &str = "hosts.sync";
+    /// Drops this user's names from the hosts file, and removes the helper
+    /// when no other user of the computer has any (uninstalling). Returns
+    /// [`super::HostsStatus`].
+    pub const HOSTS_LEAVE: &str = "hosts.leave";
     /// Install the helper service (Windows asks for admin approval).
     /// Returns [`super::HostsStatus`].
     pub const HELPER_INSTALL: &str = "helper.install";
@@ -1278,6 +1282,10 @@ pub struct Settings {
     /// on internal ports. Off: Nginx serves 80/443, Apache 8080/8443.
     #[serde(default = "default_true")]
     pub front_proxy: bool,
+    /// The app starts in the tray when the user signs in. Missing where that
+    /// is not offered (only Windows has it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_with_windows: Option<bool>,
     /// From `settings.set`: the setting was saved, but applying it hit
     /// problems (a web server that did not start again, for example).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1296,6 +1304,8 @@ pub struct SettingsPatch {
     pub keep_databases_running: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub front_proxy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_with_windows: Option<bool>,
 }
 
 /// Result of `proxy.status`.

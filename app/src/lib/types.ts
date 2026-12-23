@@ -315,6 +315,8 @@ export interface Settings {
   keep_databases_running: boolean;
   /** Front proxy on 80/443 in front of Nginx and Apache. */
   front_proxy: boolean;
+  /** Missing where the system does not offer it. */
+  start_with_windows?: boolean;
   /** From `settings.set`: saved, but applying it hit these problems. */
   warnings?: string[];
 }

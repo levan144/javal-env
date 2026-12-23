@@ -45,7 +45,7 @@ are split out once their boundaries are stable.
   `modules.list`, `modules.enable`, `modules.disable`, `services.list`, `services.start`,
   `services.stop`, `services.restart`, `services.logs`, `db.credentials`, `db.set_password`, `db.create`,
   `db.list`, `db.export`, `db.import`, `php.list`, `php.set`, `sites.list`,
-  `sites.detect`, `sites.add`, `sites.templates`, `sites.create`, `sites.update`, `sites.remove`, `sites.set_routes`, `sites.config`, `sites.set_config`, `proxy.status`, `tls.status`, `tls.trust`, `tls.untrust`, `hosts.status`, `hosts.sync`,
+  `sites.detect`, `sites.add`, `sites.templates`, `sites.create`, `sites.update`, `sites.remove`, `sites.set_routes`, `sites.config`, `sites.set_config`, `proxy.status`, `tls.status`, `tls.trust`, `tls.untrust`, `hosts.status`, `hosts.sync`, `hosts.leave`,
   `helper.install`, `helper.uninstall`, `events.subscribe`, `events.unsubscribe`,
   `metrics.history`, `plugins.list`, `plugins.inspect_local`, `plugins.install_local`, `plugins.remove`,
   `plugins.available`, `plugins.install`, `plugins.update`, `plugins.sources.list`,
@@ -487,9 +487,10 @@ starts it. So a daemon crash never kills a database mid-write.
   and takes the process over: same status, metrics through the reopened job, exit seen
   through a pidfd (Linux) or a registered wait (Windows), no polling. A crash after the
   takeover restarts it as usual; a stop removes the record. Stale records are deleted.
-- Settings: RPC `settings.get` / `settings.set {keep_databases_running, front_proxy}`, CLI
-  `jve settings [--keep-databases-running on|off] [--front-proxy on|off]`, Settings page
-  "On exit" and "Front proxy".
+- Settings: RPC `settings.get` / `settings.set {keep_databases_running, front_proxy,
+  start_with_windows}`, CLI `jve settings [--keep-databases-running on|off]
+  [--front-proxy on|off] [--start-with-windows on|off]`, Settings page "On exit", "Front
+  proxy" and "On sign-in".
 - Only Windows and Linux can watch a process that is not their child without polling, so
   on other systems (macOS, later) databases are ordinary services that stop with the
   daemon.
@@ -1143,6 +1144,32 @@ TypeScript). The app is one more daemon client: it holds no state of its own.
 - **Theme:** dark (default), light or system, kept in the page's local storage (a window
   preference, not daemon state) and applied as `data-theme` on `<html>`, which picks the
   `color-scheme`.
+
+## Installer
+
+An NSIS installer made by `tauri bundle` from the release build, for the current user, in
+`%LOCALAPPDATA%\Javal Env`. `crates/app/installer/` holds its settings (which programs go
+in) and hooks. The hooks only call `javal-env.exe`, where the logic has tests:
+
+- **Install:** closes the app (after asking) and the daemon, whose services stop with it.
+  Programs that are in use, such as an editor's `jve mcp`, are renamed to `*.old`, so they
+  run on and the next install deletes them. Then `jve.exe` becomes a hard link to
+  `javal-env.exe`, and `jve path add` runs. That puts the shims folder and the program
+  folder in front of the user's own `PATH`; the machine's `PATH` still comes before both,
+  which `jve doctor` reports when it matters.
+- **Start with Windows** is off. `settings.set {start_with_windows}` writes or deletes the
+  entry in the user's `Run` key, which is the setting itself, and respects what the user
+  switched off in Task Manager. The entry starts the app with `--tray`: no window.
+- **Uninstall** runs `jve cleanup`: stops every service, removes the hosts helper (asks for
+  administrator rights; it stays while another user of the computer has names in the hosts
+  file: RPC `hosts.leave`) and the folders from `PATH`. When a part fails, the user can try
+  again, and no data is deleted. An installer that uninstalls the old version first can
+  leave all of this alone; the user is asked. With "Delete the application data"
+  ticked, and confirmed, `jve cleanup --data` also removes the local CA from the trust store
+  and deletes data and settings, without following links into the user's projects.
+- `scripts/windows-installer.ps1` installs, updates over a running app and MCP server, and
+  uninstalls with and without the data on every pull request; the installer is kept as an artifact of the
+  run. A tag `v<version>` also makes a draft release with it.
 
 ## MCP server
 

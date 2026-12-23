@@ -274,7 +274,13 @@ echo 'php=', PHP_VERSION, ' memory=', ini_get('memory_limit'), ' soap=', (int) e
         Expect (Jve start $tool) "running"
     }
     Expect (Invoke-RestMethod "http://127.0.0.1:8025/api/v1/info" | ConvertTo-Json) "Version"
-    Expect (Invoke-RestMethod "http://127.0.0.1:9200" | ConvertTo-Json) "cluster_name"
+    # It runs for up to a minute before it answers.
+    foreach ($try in 1..60) {
+        $answer = try { Invoke-RestMethod "http://127.0.0.1:9200" | ConvertTo-Json } catch { "$_" }
+        if ($answer.Contains("cluster_name")) { break }
+        Start-Sleep 1
+    }
+    Expect $answer "cluster_name"
     $client = [System.Net.Sockets.TcpClient]::new("127.0.0.1", 6379)
     $stream = $client.GetStream()
     $stream.ReadTimeout = 10000
