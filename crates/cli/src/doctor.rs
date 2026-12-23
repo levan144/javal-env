@@ -344,7 +344,7 @@ mod tests {
         std::fs::write(shims.join(SHIM_MAP_FILE), r#"{"php":{"tool":"php"}}"#).expect("map");
         exe(&xampp, "mysql");
         let c = commands(&shims, std::slice::from_ref(&xampp));
-        assert!(!c.ok && c.fix.expect("fix").contains("add "));
+        assert!(!c.ok && c.fix.expect("fix").contains("new terminal"));
         // Another program before them only matters under the same name.
         assert!(commands(&shims, &[xampp.clone(), shims.clone()]).ok);
         exe(&xampp, "php");
