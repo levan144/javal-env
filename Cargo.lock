@@ -2537,6 +2537,7 @@ dependencies = [
  "javal-env-core",
  "javal-env-mcp",
  "javal-env-wasm",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",

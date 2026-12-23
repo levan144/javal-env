@@ -74,6 +74,7 @@ export async function start(): Promise<void> {
   await d.onConnection((c) => {
     app.connected = c.connected;
     app.error = c.connected ? null : (c.error ?? "not connected to the Javal Env service");
+    app.otherVersion = c.other_version ?? null;
     // Anything may have changed while disconnected.
     if (c.connected) void refreshAll();
   });
@@ -97,6 +98,15 @@ export async function start(): Promise<void> {
 export async function startDaemon(): Promise<void> {
   try {
     await (await daemon()).startDaemon();
+  } catch (e) {
+    toast("error", errorText(e));
+  }
+}
+
+/** Replace a daemon left over from before an update. */
+export async function restartDaemon(): Promise<void> {
+  try {
+    await (await daemon()).restartDaemon();
   } catch (e) {
     toast("error", errorText(e));
   }

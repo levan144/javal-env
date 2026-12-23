@@ -2,6 +2,7 @@
 
 #![deny(unsafe_code)]
 
+mod doctor;
 mod pack;
 mod scaffold;
 
@@ -60,6 +61,9 @@ enum Cmd {
         #[command(subcommand)]
         action: DaemonCmd,
     },
+    /// Look for what keeps your sites and commands from working, and say how
+    /// to fix it.
+    Doctor,
     /// Show where Javal Env keeps its files.
     Paths,
     /// Show which executable a tool resolves to in the current folder.
@@ -646,7 +650,20 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Daemon { action } => daemon(action, &endpoint, cli.json).await,
+        Cmd::Doctor => {
+            let list = doctor::run(&paths, &endpoint).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&list)?);
+            } else {
+                print!("{}", doctor::text(&list));
+            }
+            Ok(if list.iter().all(|c| c.ok) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+        Cmd::Daemon { action } => daemon(action, &paths, &endpoint, cli.json).await,
         Cmd::Versions { tool, available } => {
             let mut c = client(&endpoint).await?;
             let filter = serde_json::to_value(ToolFilter { tool })?;
@@ -2446,7 +2463,12 @@ fn sign_index(index: &Path, key_file: &Path) -> anyhow::Result<PathBuf> {
     Ok(sig_path)
 }
 
-async fn daemon(action: DaemonCmd, endpoint: &Endpoint, json: bool) -> anyhow::Result<ExitCode> {
+async fn daemon(
+    action: DaemonCmd,
+    paths: &Paths,
+    endpoint: &Endpoint,
+    json: bool,
+) -> anyhow::Result<ExitCode> {
     match action {
         DaemonCmd::Status => match status(endpoint).await {
             Ok(s) => {
@@ -2465,7 +2487,18 @@ async fn daemon(action: DaemonCmd, endpoint: &Endpoint, json: bool) -> anyhow::R
         },
         DaemonCmd::Stop => match connect(endpoint).await {
             Ok(mut c) => {
+                let s: StatusResult = c.call_as(method::STATUS, Value::Null).await?;
                 c.call(method::SHUTDOWN, Value::Null).await?;
+                drop(c);
+                let gone = launch::wait_stopped(paths, s.pid);
+                tokio::pin!(gone);
+                match tokio::time::timeout(Duration::from_secs(2), &mut gone).await {
+                    Ok(r) => r?,
+                    Err(_) => {
+                        eprintln!("waiting until the services have stopped...");
+                        gone.await?;
+                    }
+                }
                 println!("daemon stopped");
                 Ok(ExitCode::SUCCESS)
             }

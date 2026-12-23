@@ -55,6 +55,33 @@ export function tokens(text: string): Token[] {
   return out;
 }
 
-/** Edits that are not saved yet and the rules they started from, by site and
- *  server, so that looking at another page does not lose them. */
-export const drafts = new Map<string, { text: string; was: string }>();
+export interface Draft {
+  text: string;
+  /** The rules it started from. */
+  was: string;
+}
+
+const DRAFTS = "javal-env.drafts";
+
+function savedDrafts(): Record<string, Draft> {
+  try {
+    return JSON.parse(globalThis.localStorage?.getItem(DRAFTS) ?? "{}") as Record<string, Draft>;
+  } catch {
+    return {};
+  }
+}
+
+/** The edit of `key` (site and server) that is not saved yet. Kept in the
+ *  page's own storage, because a closed window ends the page after a while. */
+export function draft(key: string): Draft | undefined {
+  return savedDrafts()[key];
+}
+
+/** Keep an edit, or forget it without one. */
+export function setDraft(key: string, d?: Draft): void {
+  const all = savedDrafts();
+  if (!d && !(key in all)) return;
+  if (d) all[key] = d;
+  else delete all[key];
+  globalThis.localStorage?.setItem(DRAFTS, JSON.stringify(all));
+}

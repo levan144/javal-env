@@ -1,11 +1,13 @@
 //! Finding and starting the daemon, for clients (CLI, desktop app).
 
 use std::ffi::OsStr;
+use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::ipc::{Client, Endpoint, IpcError, connect};
+use crate::paths::Paths;
 
 /// A connection to the daemon on this platform.
 #[cfg(unix)]
@@ -107,6 +109,46 @@ pub async fn connect_or_start(endpoint: &Endpoint, exe: &Path) -> Result<DaemonC
         }
     }
 }
+
+/// Take the data folder for a daemon. One that is still stopping its
+/// services goes first, so a database is never started next to its old self.
+/// The system gives the folder back when the holder is gone, however it ended.
+pub async fn hold_data(paths: &Paths) -> io::Result<File> {
+    let file = File::create(paths.daemon_lock())?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) => tokio::time::sleep(LOCK_RETRY).await,
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+    }
+    std::fs::write(paths.daemon_pid(), std::process::id().to_string())?;
+    Ok(file)
+}
+
+/// Wait until the daemon `pid`, which was asked to shut down, has stopped
+/// its services: the data folder is free, or another daemon has it.
+pub async fn wait_stopped(paths: &Paths, pid: u32) -> io::Result<()> {
+    let file = match File::open(paths.daemon_lock()) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    loop {
+        match file.try_lock_shared() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+        let holder = std::fs::read_to_string(paths.daemon_pid()).ok();
+        if holder.is_some_and(|h| h.parse().is_ok_and(|h: u32| h != pid)) {
+            return Ok(());
+        }
+        tokio::time::sleep(LOCK_RETRY).await;
+    }
+}
+
+const LOCK_RETRY: Duration = Duration::from_millis(50);
 
 #[cfg(test)]
 mod tests {

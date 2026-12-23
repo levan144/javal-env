@@ -1,12 +1,12 @@
 <script lang="ts">
-  import { Play, TriangleAlert } from "@lucide/svelte";
+  import { Play, RefreshCw, TriangleAlert } from "@lucide/svelte";
   import { daemon } from "./lib/daemon";
   import Sidebar from "./lib/components/Sidebar.svelte";
   import Toasts from "./lib/components/Toasts.svelte";
   import TopBar from "./lib/components/TopBar.svelte";
   import CommandPalette from "./lib/components/CommandPalette.svelte";
   import { parseRoute, type Route } from "./lib/route";
-  import { app, errorText, start, startDaemon, toast } from "./lib/state.svelte";
+  import { app, errorText, restartDaemon, start, startDaemon, toast } from "./lib/state.svelte";
   import Overview from "./pages/Overview.svelte";
   import Services from "./pages/Services.svelte";
   import Databases from "./pages/Databases.svelte";
@@ -26,7 +26,14 @@
 
   let route = $state.raw<Route>(parseRoute(location.hash));
   let searching = $state(false);
+  let restarting = $state(false);
   let main: HTMLElement | undefined = $state();
+
+  async function restart() {
+    restarting = true;
+    await restartDaemon();
+    restarting = false;
+  }
 
   /** Links to sites open in the default browser, not inside the app. */
   function onclick(e: MouseEvent) {
@@ -64,13 +71,24 @@
   <Sidebar {route} />
   <div class="flex min-w-0 flex-1 flex-col">
     <TopBar onsearch={() => (searching = true)} />
-    {#if app.error}
+    {#if app.error && !restarting}
       <div class="flex items-center gap-2.5 border-b border-line bg-panel px-8 py-2.5 text-sm text-err" role="alert">
         <TriangleAlert class="size-4 shrink-0" />
         <span class="selectable min-w-0 flex-1">{app.error}</span>
         {#if !app.connected}
           <button class="btn shrink-0" onclick={startDaemon}><Play class="size-3.5" /> Start service</button>
         {/if}
+      </div>
+    {/if}
+    {#if app.otherVersion || restarting}
+      <div class="flex items-center gap-2.5 border-b border-line bg-panel px-8 py-2.5 text-sm" role="status">
+        <RefreshCw class="size-4 shrink-0 text-warn {restarting ? 'animate-spin' : ''}" />
+        <span class="min-w-0 flex-1">
+          {restarting
+            ? "Restarting the Javal Env service and what ran. Databases may take a moment to stop."
+            : `The Javal Env service still runs version ${app.otherVersion}. Restart it to finish the update; what runs now is started again.`}
+        </span>
+        <button class="btn shrink-0" disabled={restarting} onclick={restart}>Restart service</button>
       </div>
     {/if}
     <main class="min-h-0 flex-1 overflow-y-auto" bind:this={main}>

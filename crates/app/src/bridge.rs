@@ -15,7 +15,8 @@ use std::time::Duration;
 
 use javal_env_core::ipc::{Client, Endpoint, IpcError, connect};
 use javal_env_core::launch::{self, DaemonClient};
-use javal_env_core::rpc::{Event, RpcError, TopicsParams, code, method};
+use javal_env_core::rpc::{Event, RpcError, ServiceInfo, TopicsParams, code, method};
+use javal_env_core::site::SERVERS;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -173,6 +174,13 @@ impl Bridge {
     /// Ask a running daemon to shut down (Quit). Never starts one; the page
     /// cannot send this, only the app itself.
     pub async fn shutdown_daemon(&self) -> Result<(), UiError> {
+        let asked = self.ask_shutdown().await;
+        // The connections it had are of no use to the next daemon's calls.
+        self.idle.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        asked
+    }
+
+    async fn ask_shutdown(&self) -> Result<(), UiError> {
         // A pooled connection may belong to a daemon that has since
         // restarted; asking twice is harmless, so retry on a fresh one.
         if let Some(mut c) = self.take() {
@@ -221,6 +229,18 @@ impl Bridge {
             UiError::from,
         ))
     }
+}
+
+/// What ran and has to be started after the daemon was replaced: databases,
+/// then web servers, then the PHP pools (`php-8.4`) those did not bring.
+pub fn to_start_again(services: &[ServiceInfo]) -> Vec<String> {
+    let mut names: Vec<String> = services
+        .iter()
+        .filter(|s| matches!(s.status.as_str(), "running" | "restarting"))
+        .map(|s| s.name.clone())
+        .collect();
+    names.sort_by_key(|n| (n.starts_with("php-"), SERVERS.contains(&n.as_str())));
+    names
 }
 
 /// How a followed stream ended.
@@ -299,6 +319,29 @@ mod tests {
     use javal_env_core::rpc::{Notification, Request, Response};
     use serde_json::json;
     use tokio::io::BufReader;
+
+    #[test]
+    fn what_ran_is_started_again_databases_first() {
+        let s = |name: &str, status: &str| -> ServiceInfo {
+            serde_json::from_value(json!({
+                "name": name, "module": "m", "module_enabled": true,
+                "status": status, "ports": [], "log": "",
+            }))
+            .expect("service")
+        };
+        let list = [
+            s("nginx", "running"),
+            s("apache", "stopped"),
+            s("mariadb", "running"),
+            s("mailpit", "sleeping"),
+            s("php-8.4", "running"),
+            s("redis", "restarting"),
+        ];
+        assert_eq!(
+            to_start_again(&list),
+            ["mariadb", "redis", "nginx", "php-8.4"]
+        );
+    }
 
     #[test]
     fn method_allowlist() {

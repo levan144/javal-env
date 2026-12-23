@@ -153,6 +153,17 @@ impl Paths {
         self.data.join("logs")
     }
 
+    /// Locked by the daemon for as long as it, or a service it is stopping,
+    /// uses this data folder.
+    pub fn daemon_lock(&self) -> PathBuf {
+        self.data.join("daemon.lock")
+    }
+
+    /// Process id of the daemon that holds [`Self::daemon_lock`].
+    pub fn daemon_pid(&self) -> PathBuf {
+        self.data.join("daemon.pid")
+    }
+
     /// Main settings file.
     pub fn config_file(&self) -> PathBuf {
         self.config.join("config.toml")

@@ -5,8 +5,9 @@
 use anyhow::Context;
 use clap::Parser;
 use javal_env_core::ipc::{Endpoint, Listener};
+use javal_env_core::launch;
 use javal_env_core::paths::Paths;
-use javal_env_daemon::{State, serve};
+use javal_env_daemon::{State, serve_with};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -47,7 +48,29 @@ async fn run(args: Args) -> anyhow::Result<()> {
         .map(Endpoint::new)
         .unwrap_or_else(|| Endpoint::for_paths(&paths));
 
-    let listener = Listener::bind(&endpoint).await?;
+    let mut listener = Listener::bind(&endpoint).await?;
+    // Clients can connect from here on and get their answers once the last
+    // daemon is gone. Held until this one has stopped its services.
+    let mut early = Vec::new();
+    let _data = {
+        let hold = launch::hold_data(&paths);
+        tokio::pin!(hold);
+        let slow = tokio::time::sleep(std::time::Duration::from_secs(2));
+        tokio::pin!(slow);
+        let mut told = false;
+        loop {
+            tokio::select! {
+                held = &mut hold => break held,
+                Ok(client) = listener.accept() => early.push(client),
+                () = &mut slow, if !told => {
+                    told = true;
+                    let pid = std::fs::read_to_string(paths.daemon_pid()).unwrap_or_default();
+                    tracing::info!(pid, "waiting for the last daemon to stop its services");
+                }
+            }
+        }
+    }
+    .with_context(|| format!("locking {}", paths.daemon_lock().display()))?;
     // Only the instance that owns the endpoint may clean up.
     javal_env_daemon::installer::sweep_tmp(&paths);
     let shim_exe = std::env::current_exe()
@@ -86,6 +109,6 @@ async fn run(args: Args) -> anyhow::Result<()> {
         });
     }
 
-    serve(listener, state).await?;
+    serve_with(listener, early, state).await?;
     Ok(())
 }

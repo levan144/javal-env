@@ -51,7 +51,7 @@ impl ProjectFile {
             path: path.to_owned(),
             source,
         })?;
-        toml::from_str(&text).map_err(|source| ProjectError::Parse {
+        crate::format::from_toml(&text).map_err(|source| ProjectError::Parse {
             path: path.to_owned(),
             source: Box::new(source),
         })
