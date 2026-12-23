@@ -142,8 +142,9 @@ key. It waits for the owner's approval (environment `version-list`), signs with 
 (`scripts/sign-registry.sh`), runs nothing that was built, and refuses a list whose programs
 or plugin packages differ from the reviewed files (`scripts/check-registry.py`). The last job installs from the signed list with the built-in
 keys, so a list that no app accepts never goes out. `OFFICIAL_KEYS` holds two keys: the one
-that signs, and a spare that stays offline. If the first one leaks, the next list is signed with the spare, which released
-apps then already trust.
+that signs, and a spare that stays offline. If the first one leaks, the next list
+is signed with the spare, which released apps already trust. Those apps still trust the leaked
+key too, so a release without it has to follow at once.
 
 Publishing: `jve registry keygen --out key.hex` prints the public key;
 `jve registry sign index.json --key key.hex` writes or extends `index.json.sig`.
