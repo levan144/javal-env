@@ -98,7 +98,7 @@ try {
         $file = Join-Path $Archives $name
         if (-not (Test-Path $file)) {
             foreach ($url in @($entry.url) + @($entry.mirrors | Where-Object { $_ })) {
-                curl.exe --silent --show-error --fail --location --retry 3 --output "$file.part" $url
+                curl.exe --silent --show-error --fail --location --retry 5 --retry-all-errors --output "$file.part" $url
                 if ($LASTEXITCODE -eq 0) { break }
             }
             if ($LASTEXITCODE -ne 0) { throw "downloading $($entry.url): curl exited $LASTEXITCODE" }
