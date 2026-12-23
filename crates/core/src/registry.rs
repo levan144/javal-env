@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -74,9 +74,47 @@ pub struct Index {
     /// Plugins this registry offers, by plugin id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub plugins: BTreeMap<String, PluginEntry>,
+    /// The newest release of Javal Env itself. One this build cannot use
+    /// is left out; it must not stop the installs.
+    #[serde(
+        default,
+        deserialize_with = "usable_release",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub app: Option<AppRelease>,
     /// Plugin entries left out when the index was checked, and why.
     #[serde(skip)]
     pub skipped: Vec<String>,
+}
+
+/// A release of Javal Env, for the notice that a newer one is out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppRelease {
+    pub version: String,
+    /// The page to get it from.
+    pub url: String,
+}
+
+impl AppRelease {
+    pub fn is_newer_than(&self, version: &str) -> bool {
+        matches!(
+            (Version::parse(&self.version), Version::parse(version)),
+            (Some(release), Some(v)) if release > v
+        )
+    }
+}
+
+/// Clients show the version and open the address.
+fn usable_release<'de, D: Deserializer<'de>>(d: D) -> Result<Option<AppRelease>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    let release = serde_json::from_value::<AppRelease>(value).ok();
+    Ok(release.filter(|r| {
+        // Only numbers: what follows them does not count when comparing.
+        Version::parse(&r.version).is_some()
+            && r.version.chars().all(|c| c.is_ascii_digit() || c == '.')
+            && r.url.starts_with("https://")
+            && r.url.chars().all(|c| c.is_ascii_graphic())
+    }))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -716,6 +754,41 @@ mod tests {
                 "{url} {size} {sha}"
             );
         }
+    }
+
+    #[test]
+    fn an_odd_app_release_is_left_out() {
+        let k = key(1);
+        let read = |app: serde_json::Value| {
+            let mut v: serde_json::Value =
+                serde_json::from_slice(&sample_index(1, 100)).expect("json");
+            v["app"] = app;
+            let index = v.to_string().into_bytes();
+            verify_index(&index, &sig_bytes(&index, &k), &trusted(&k), 50, 0).expect("index")
+        };
+        let good = read(serde_json::json!({"version": "0.3.0", "url": "https://a/b", "new": 1}));
+        assert_eq!(good.app.expect("app").version, "0.3.0");
+        for odd in [
+            serde_json::json!({"version": "0.3.0", "url": "http://a"}),
+            serde_json::json!({"version": "0.3.0", "url": "https://a\u{1b}["}),
+            serde_json::json!({"version": "x", "url": "https://a"}),
+            serde_json::json!({"version": "0.3.0-rc1", "url": "https://a"}),
+            serde_json::json!({"version": "0.3.0", "url": {"windows": "https://a"}}),
+            serde_json::json!("0.3.0"),
+        ] {
+            let i = read(odd.clone());
+            assert!(i.app.is_none() && !i.tools.is_empty(), "{odd}");
+        }
+    }
+
+    #[test]
+    fn only_a_higher_release_is_newer() {
+        let r = AppRelease {
+            version: "0.10.0".into(),
+            url: String::new(),
+        };
+        assert!(r.is_newer_than("0.9.1"));
+        assert!(!r.is_newer_than("0.10.0") && !r.is_newer_than("1.0"));
     }
 
     #[test]

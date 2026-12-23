@@ -12,6 +12,9 @@ pub mod method {
     pub const PING: &str = "daemon.ping";
     /// Daemon details. Result: [`super::StatusResult`].
     pub const STATUS: &str = "daemon.status";
+    /// The newest Javal Env, as the signed version list names it.
+    /// Params: [`super::NewestParams`]. Result: [`super::NewestResult`].
+    pub const APP_NEWEST: &str = "app.newest";
     /// Ask the daemon to exit gracefully. Result: `null`.
     pub const SHUTDOWN: &str = "daemon.shutdown";
     /// Installed tool versions. Params: [`super::ToolFilter`].
@@ -317,6 +320,25 @@ pub struct StatusResult {
     pub uptime_secs: u64,
     pub endpoint: String,
     pub data_dir: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewestParams {
+    /// Read the list now. Otherwise an answer of the last day is enough, and
+    /// a list that cannot be read is no error.
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewestResult {
+    /// Version of the daemon.
+    pub current: String,
+    /// Missing when the list names none, or could not be read yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<crate::registry::AppRelease>,
+    /// Whether `release` is newer than `current`.
+    pub newer: bool,
 }
 
 /// Optional tool filter, e.g. `{"tool": "php"}`; omit for every tool.

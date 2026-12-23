@@ -77,7 +77,7 @@ impl std::str::FromStr for Level {
 
 /// Level each tool needs. A tool missing here needs [`Level::Full`], so a
 /// new tool is never offered at a lower level by mistake.
-const NEEDS: [(&str, Level); 53] = [
+const NEEDS: [(&str, Level); 54] = [
     ("status", Level::Read),
     ("list_services", Level::Read),
     ("service_logs", Level::Read),
@@ -91,6 +91,7 @@ const NEEDS: [(&str, Level); 53] = [
     ("https_status", Level::Read),
     ("hosts_status", Level::Read),
     ("proxy_status", Level::Read),
+    ("check_for_update", Level::Read),
     ("list_plugins", Level::Read),
     ("module_settings", Level::Read),
     ("list_available_plugins", Level::Read),
@@ -1424,6 +1425,19 @@ impl JavalEnvMcp {
     async fn proxy_status(&self) -> Result<CallToolResult, McpError> {
         self.simple("proxy_status", method::PROXY_STATUS, Value::Null)
             .await
+    }
+
+    #[tool(
+        description = "Whether a newer Javal Env is out, and the page to get it from. It installs nothing.",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn check_for_update(&self) -> Result<CallToolResult, McpError> {
+        self.simple(
+            "check_for_update",
+            method::APP_NEWEST,
+            json!({ "refresh": true }),
+        )
+        .await
     }
 
     #[tool(

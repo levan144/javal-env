@@ -24,15 +24,15 @@ use javal_env_core::rpc::{
     ActionResult, AvailableResult, DbCreateParams, DbCredentials, DbExportParams, DbExported,
     DbImportParams, DbImported, DbListResult, DbPasswordParams, Event, HostsStatus, InstallParams,
     InstallResult, InstalledResult, LogsParams, LogsResult, ModuleActions, ModuleInfo,
-    ModuleParams, ModuleSettings, ModuleSettingsPatch, ModulesResult, OnDemandParams, PhpInfo,
-    PhpResult, PhpSetParams, PluginIdParams, PluginInfo, PluginInstallLocalParams,
-    PluginInstallParams, PluginRemoveParams, PluginSourceAddParams, PluginSourceRemoveParams,
-    PluginSourcesResult, PluginsAvailableResult, PluginsResult, ProxyStatus, RemoveParams,
-    RunActionParams, ServiceInfo, ServiceParams, ServiceVersionParams, ServicesResult, Settings,
-    SettingsPatch, SiteAddParams, SiteConfig, SiteCreateParams, SiteDetectParams, SiteDetected,
-    SiteInfo, SiteParams, SiteRemoved, SiteRoutesParams, SiteRulesParams, SiteTemplatesResult,
-    SiteUpdateParams, SitesResult, StatusResult, TlsStatus, ToolFilter, TopicsParams, method,
-    topic,
+    ModuleParams, ModuleSettings, ModuleSettingsPatch, ModulesResult, NewestParams, NewestResult,
+    OnDemandParams, PhpInfo, PhpResult, PhpSetParams, PluginIdParams, PluginInfo,
+    PluginInstallLocalParams, PluginInstallParams, PluginRemoveParams, PluginSourceAddParams,
+    PluginSourceRemoveParams, PluginSourcesResult, PluginsAvailableResult, PluginsResult,
+    ProxyStatus, RemoveParams, RunActionParams, ServiceInfo, ServiceParams, ServiceVersionParams,
+    ServicesResult, Settings, SettingsPatch, SiteAddParams, SiteConfig, SiteCreateParams,
+    SiteDetectParams, SiteDetected, SiteInfo, SiteParams, SiteRemoved, SiteRoutesParams,
+    SiteRulesParams, SiteTemplatesResult, SiteUpdateParams, SitesResult, StatusResult, TlsStatus,
+    ToolFilter, TopicsParams, method, topic,
 };
 use serde_json::Value;
 
@@ -66,6 +66,8 @@ enum Cmd {
     /// Look for what keeps your sites and commands from working, and say how
     /// to fix it.
     Doctor,
+    /// Tell whether a newer Javal Env is out, and where to get it.
+    Update,
     /// Show where Javal Env keeps its files.
     Paths,
     /// Show which executable a tool resolves to in the current folder.
@@ -690,6 +692,25 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             } else {
                 ExitCode::FAILURE
             })
+        }
+        Cmd::Update => {
+            let mut c = client(&endpoint).await?;
+            let refresh = serde_json::to_value(NewestParams { refresh: true })?;
+            let mut r: NewestResult = c.call_as(method::APP_NEWEST, refresh).await?;
+            // After an update an older daemon may still run.
+            let mine = javal_env_core::VERSION;
+            r.current = mine.to_owned();
+            r.newer = r.release.as_ref().is_some_and(|n| n.is_newer_than(mine));
+            match &r.release {
+                _ if cli.json => println!("{}", serde_json::to_string(&r)?),
+                Some(n) if r.newer => {
+                    println!("Javal Env {} is out, this is {mine}", n.version);
+                    println!("get it from {}", n.url);
+                }
+                Some(_) => println!("Javal Env {mine} is the newest version"),
+                None => println!("the version list names no release yet, this is {mine}"),
+            }
+            Ok(ExitCode::SUCCESS)
         }
         Cmd::Daemon { action } => daemon(action, &paths, &endpoint, cli.json).await,
         Cmd::Versions { tool, available } => {

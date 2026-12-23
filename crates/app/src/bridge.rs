@@ -64,6 +64,7 @@ pub fn check_method(m: &str) -> Result<(), UiError> {
     ];
     let allowed = match m.split_once('.') {
         Some(("daemon", action)) => matches!(action, "status" | "ping"),
+        Some(("app", action)) => action == "newest",
         Some(("helper", action)) => matches!(action, "install" | "uninstall"),
         Some((area, action)) => AREAS.contains(&area) && !action.is_empty(),
         None => false,
@@ -88,6 +89,7 @@ pub fn is_read_only(m: &str) -> bool {
                 | "ping"
                 | "installed"
                 | "available"
+                | "newest"
                 | "history"
                 | "logs"
                 | "credentials"
@@ -352,6 +354,7 @@ mod tests {
             "helper.install",
             "daemon.status",
             "daemon.ping",
+            "app.newest",
             "settings.get",
             "settings.set",
             "proxy.status",
@@ -381,6 +384,7 @@ mod tests {
         for m in [
             "services.list",
             "daemon.status",
+            "app.newest",
             "metrics.history",
             "db.credentials",
             "proxy.status",

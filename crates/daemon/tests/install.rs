@@ -9,7 +9,8 @@ use javal_env_core::ipc::{Endpoint, Listener, connect};
 use javal_env_core::paths::Paths;
 use javal_env_core::registry::{current_platform, sign};
 use javal_env_core::rpc::{
-    AvailableResult, InstallResult, InstalledResult, ModuleInfo, ModulesResult, code, method,
+    AvailableResult, InstallResult, InstalledResult, ModuleInfo, ModulesResult, NewestResult, code,
+    method,
 };
 use javal_env_daemon::installer::INSTALL_RECORD;
 use javal_env_daemon::{State, serve};
@@ -70,7 +71,10 @@ fn publish(dir: &Path, key: &SigningKey, index: &Value) {
 }
 
 fn index(serial: u64, entries: Value) -> Value {
-    json!({ "schema": 1, "serial": serial, "expires": 4_000_000_000u64, "tools": entries })
+    json!({
+        "schema": 1, "serial": serial, "expires": 4_000_000_000u64, "tools": entries,
+        "app": { "version": "999.0", "url": "https://env.javal.ge" },
+    })
 }
 
 #[tokio::test]
@@ -142,6 +146,24 @@ async fn install_list_remove_and_guards() {
         avail.tools[0].versions,
         vec!["8.3.14", "8.3.9", "8.2.0", "8.1.0", "8.0.0"]
     );
+
+    // The list names the newest Javal Env. A list that cannot be read now
+    // only matters to someone who asks for a fresh answer.
+    let sig = reg.join("index.json.sig");
+    let kept = std::fs::read(&sig).expect("signature");
+    for _ in 0..2 {
+        let r: NewestResult = c
+            .call_as(method::APP_NEWEST, Value::Null)
+            .await
+            .expect("newest");
+        assert!(r.newer);
+        assert_eq!(r.release.expect("release").version, "999.0");
+        std::fs::write(&sig, "gone").expect("signature");
+    }
+    c.call(method::APP_NEWEST, json!({ "refresh": true }))
+        .await
+        .expect_err("the signature is gone");
+    std::fs::write(&sig, kept).expect("signature");
 
     // A prefix installs the highest match; the root folder is stripped.
     let r: InstallResult = c
