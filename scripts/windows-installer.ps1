@@ -1,6 +1,6 @@
 # End-to-end check of the installer on a throwaway Windows machine: installs,
-# updates over a running service in both ways the installer offers and from
-# inside the app, uninstalls with and without the data.
+# updates over a running service, silently, by clicking and from inside the app,
+# uninstalls with and without the data.
 #
 # Usage: scripts/windows-installer.ps1 -Installer path\to\setup.exe
 
@@ -88,6 +88,37 @@ try {
     Check "it still starts with Windows" (Starts-With-Windows)
     Jve daemon start
 
+    Step "Update by clicking"
+    Add-Type -Namespace JavalEnv -Name Window -MemberDefinition @"
+[DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr window, int id);
+[DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr window);
+[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
+"@
+    $entry = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Javal Env"
+    $version = (Get-ItemProperty $entry).DisplayVersion
+    Set-ItemProperty $entry DisplayVersion "0.0.1"
+    $setup = Start-Process $Installer -PassThru
+    # 1 is the button that goes on.
+    function Can-Go-On {
+        $setup.Refresh()
+        $window = $setup.MainWindowHandle
+        $window -ne 0 -and [JavalEnv.Window]::IsWindowEnabled([JavalEnv.Window]::GetDlgItem($window, 1))
+    }
+    foreach ($try in 1..30) { Start-Sleep 1; if (Can-Go-On) { break } }
+    Check "it opened its window" (Can-Go-On)
+    [JavalEnv.Window]::PostMessage($setup.MainWindowHandle, 0x111, 1, 0) | Out-Null
+    # One click is enough: a question in between would wait here.
+    foreach ($try in 1..120) {
+        Start-Sleep 1
+        if ((Get-ItemProperty $entry).DisplayVersion -eq $version -and (Can-Go-On)) { break }
+    }
+    Check "it updated without a question" ((Get-ItemProperty $entry).DisplayVersion -eq $version)
+    Check "it finished" (Can-Go-On)
+    Stop-Process $setup
+    Check "PATH has them once" ((Raw-Path) -eq "$data\shims;$app;$before")
+    Check "it still starts with Windows" (Starts-With-Windows)
+    Jve daemon start
+
     Step "Update from inside"
     # A list of our own says that this installer is a newer version.
     $list = Join-Path $env:TEMP "javal-env-list"
@@ -141,7 +172,7 @@ trusted_keys = ["$public"]
 
     Step "Update by uninstalling first"
     Jve helper install
-    # What the installer runs when the user picks that.
+    # What an installer of an older version runs when the user picks that.
     $p = Start-Process "$app\uninstall.exe" "/S _?=$app" -PassThru
     if (-not $p.WaitForExit(120000)) { throw "the uninstaller did not finish" }
     Check "the app is gone" (-not (Test-Path "$app\javal-env-app.exe"))

@@ -28,7 +28,33 @@
   ${EndIf}
 !macroend
 
+; The installer asks whether to uninstall an older version first, and suggests
+; it. Nothing here needs that, so the page is passed the way `/P` does, from
+; the page before it. Not with `/UPDATE`, which also leaves out WebView2.
+Var JavalEnvUpdating
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE JavalEnvLeaveWelcome
+
+; Only the place for a function that uses the installer's own variables: they
+; do not exist yet where this file is included.
+!macro NSIS_HOOK_PREFINISHPAGE
+  Function JavalEnvLeaveWelcome
+    ReadRegStr $0 SHCTX "${UNINSTKEY}" "DisplayVersion"
+    ${If} $0 != ""
+      nsis_tauri_utils::SemverCompare "${VERSION}" $0
+      Pop $0
+      ${If} $0 = 1
+        StrCpy $JavalEnvUpdating 1
+        StrCpy $PassiveMode 1
+      ${EndIf}
+    ${EndIf}
+  FunctionEnd
+!macroend
+
 !macro NSIS_HOOK_PREINSTALL
+  ${If} $JavalEnvUpdating = 1
+    StrCpy $PassiveMode 0
+  ${EndIf}
+
   ; Asked here and not only after this hook, because the user can cancel.
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
   ; First, or a client that finds no service while this one stops its
@@ -59,7 +85,7 @@
     StrCpy $DeleteAppDataCheckboxState 0
   ${EndIf}
 
-  ; An installer that finds an older version offers to uninstall it first, and
+  ; An installer that finds a newer version offers to uninstall it first, and
   ; runs this program where it lies; started by the user it runs as a copy in
   ; the temporary folder. It does the same when the user picks "Uninstall"
   ; for the same version, so only the user knows which one it is.
