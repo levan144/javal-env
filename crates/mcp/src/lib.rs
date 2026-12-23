@@ -77,7 +77,7 @@ impl std::str::FromStr for Level {
 
 /// Level each tool needs. A tool missing here needs [`Level::Full`], so a
 /// new tool is never offered at a lower level by mistake.
-const NEEDS: [(&str, Level); 54] = [
+const NEEDS: [(&str, Level); 55] = [
     ("status", Level::Read),
     ("list_services", Level::Read),
     ("service_logs", Level::Read),
@@ -133,6 +133,7 @@ const NEEDS: [(&str, Level); 54] = [
     ("update_plugin", Level::Full),
     ("add_plugin_source", Level::Full),
     ("remove_plugin_source", Level::Full),
+    ("install_update", Level::Full),
 ];
 
 pub fn needs(tool: &str) -> Level {
@@ -1438,6 +1439,20 @@ impl JavalEnvMcp {
             json!({ "refresh": true }),
         )
         .await
+    }
+
+    #[tool(
+        description = "Install the newest Javal Env (check_for_update tells whether one is out; can_install, whether this works here). Every service and this connection's daemon stop for about a minute; the app then opens and starts what ran again. Ask the user first.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn install_update(&self) -> Result<CallToolResult, McpError> {
+        self.simple("install_update", method::APP_UPDATE, Value::Null)
+            .await
     }
 
     #[tool(

@@ -219,7 +219,7 @@ async fn restart_daemon(
     bridge.target().allow_start();
     bridge.call(method::PING, Value::Null).await?;
     let mut failed = Vec::new();
-    for name in bridge::to_start_again(&list.services) {
+    for name in launch::to_start_again(&list.services) {
         let params = serde_json::json!({ "service": name });
         if let Err(e) = bridge.call(method::SERVICES_START, params).await {
             failed.push(format!("{}: {}", tray::service_label(&name), e.message));

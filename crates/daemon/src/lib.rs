@@ -34,6 +34,7 @@ pub mod sites;
 pub mod supervisor;
 pub mod templates;
 pub mod tls;
+pub mod update;
 pub mod web;
 
 use std::sync::Arc;
@@ -60,7 +61,7 @@ use serde_json::Value;
 use std::path::PathBuf;
 use supervisor::{ServiceSpec, Status, Supervisor};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, RwLock, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
@@ -77,6 +78,12 @@ pub struct State {
     /// Installs, removals and module switches run one at a time so two
     /// clients cannot race on the same folders.
     changes: Mutex<()>,
+    /// Held while the installer of a newer version is downloaded; when it
+    /// was started.
+    updating: Mutex<Option<Instant>>,
+    /// Read by requests that no update may cut short (see [`is_long_work`]),
+    /// written while an installer is about to stop this daemon.
+    long_work: Arc<RwLock<()>>,
     supervisor: Arc<Supervisor>,
     /// CPU and memory sampling (runs only while followed).
     metrics: Arc<metrics::Metrics>,
@@ -111,6 +118,8 @@ impl State {
                 shim_exe,
                 shutdown,
                 changes: Mutex::new(()),
+                updating: Mutex::new(None),
+                long_work: Arc::default(),
                 supervisor: Arc::new(Supervisor::default()),
                 metrics: Arc::new(metrics::Metrics::default()),
                 helper: std::sync::Mutex::new(hosts::Helper::system()),
@@ -192,7 +201,7 @@ pub async fn serve_with(
     let paths = state.paths.clone();
     let startup = state.clone();
     tokio::spawn(async move {
-        let _guard = startup.changes.lock().await;
+        let guard = startup.changes.lock().await;
         let st = hosts::sync(&paths, &startup.helper()).await;
         if st.supported && !st.helper {
             info!(reason = ?st.warnings, "site names not synced to the hosts file");
@@ -204,6 +213,8 @@ pub async fn serve_with(
         for p in ondemand::sync_ports(&startup).await {
             warn!(problem = %p, "on-demand services at startup");
         }
+        drop(guard);
+        update::start_again(&startup).await;
     });
     loop {
         tokio::select! {
@@ -230,6 +241,7 @@ pub async fn serve_with(
     if drained.is_err() {
         connections.shutdown().await;
     }
+    update::before_stop(&state).await;
     // Nothing may wake a service that is about to stop for good.
     state.held.close().await;
     let keep = settings::keep_databases_running(&state.paths);
@@ -385,6 +397,11 @@ fn may_change_ports(method: &str) -> bool {
 /// Route one request to its handler.
 pub async fn dispatch(req: Request, state: &State) -> Response {
     let sync = may_change_ports(&req.method);
+    let long = is_long_work(&req.method).then(|| state.long_work.try_read());
+    if matches!(long, Some(Err(_))) {
+        let why = "an update of Javal Env is being installed; try again after it";
+        return Response::err(Some(req.id), RpcError::new(code::INSTALL_FAILED, why));
+    }
     let resp = handle(req, state).await;
     // Also after a failure, which may have stopped a service first.
     if sync {
@@ -394,6 +411,14 @@ pub async fn dispatch(req: Request, state: &State) -> Response {
         }
     }
     resp
+}
+
+/// Requests that leave something half done when the daemon stops meanwhile.
+fn is_long_work(m: &str) -> bool {
+    matches!(
+        m,
+        method::DB_EXPORT | method::DB_IMPORT | method::SITES_CREATE | method::MODULES_RUN_ACTION
+    )
 }
 
 async fn handle(req: Request, state: &State) -> Response {
@@ -437,6 +462,7 @@ async fn handle(req: Request, state: &State) -> Response {
             }
             Err(e) => Err(e),
         },
+        method::APP_UPDATE => update::install(state).await.and_then(to_value),
         method::VERSIONS_AVAILABLE => match params::<ToolFilter>(req.params) {
             Ok(p) => {
                 let paths = state.paths.clone();

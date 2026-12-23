@@ -12,8 +12,8 @@ use javal_env_core::rpc::{
     AvailableResult, InstallResult, InstalledResult, ModuleInfo, ModulesResult, NewestResult, code,
     method,
 };
-use javal_env_daemon::installer::INSTALL_RECORD;
-use javal_env_daemon::{State, serve};
+use javal_env_daemon::installer::{INSTALL_RECORD, sweep_tmp};
+use javal_env_daemon::{State, serve, update};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -62,6 +62,8 @@ fn make_zip(path: &Path, files: &[(&str, &[u8])]) -> (String, u64) {
     (hex::encode(Sha256::digest(&bytes)), bytes.len() as u64)
 }
 
+const SETUP: &[u8] = b"an installer";
+
 /// Write `index.json` and its signature into `dir`.
 fn publish(dir: &Path, key: &SigningKey, index: &Value) {
     let bytes = serde_json::to_vec_pretty(index).expect("json");
@@ -73,7 +75,13 @@ fn publish(dir: &Path, key: &SigningKey, index: &Value) {
 fn index(serial: u64, entries: Value) -> Value {
     json!({
         "schema": 1, "serial": serial, "expires": 4_000_000_000u64, "tools": entries,
-        "app": { "version": "999.0", "url": "https://env.javal.ge" },
+        "app": {
+            "version": "999.0", "url": "https://env.javal.ge",
+            "platforms": { &current_platform(): {
+                "url": "setup.exe", "sha256": hex::encode(Sha256::digest(SETUP)),
+                "size": SETUP.len(), "format": "file",
+            } },
+        },
     })
 }
 
@@ -164,6 +172,22 @@ async fn install_list_remove_and_guards() {
         .await
         .expect_err("the signature is gone");
     std::fs::write(&sig, kept).expect("signature");
+
+    // Its installer is used only with the bytes the list names, and not at
+    // all by a copy that no installer put there.
+    std::fs::write(reg.join("setup.exe"), b"bad installer").expect("setup");
+    update::fetch(&paths).expect_err("other bytes");
+    std::fs::write(reg.join("setup.exe"), SETUP).expect("setup");
+    let (release, setup) = update::fetch(&paths).expect("installer");
+    assert_eq!(release.version, "999.0");
+    assert_eq!(std::fs::read(&setup).expect("setup"), SETUP);
+    let err = c
+        .call(method::APP_UPDATE, Value::Null)
+        .await
+        .expect_err("a development build stays as it is");
+    assert!(err.to_string().contains("https://env.javal.ge"), "{err}");
+    sweep_tmp(&paths);
+    assert!(!setup.exists());
 
     // A prefix installs the highest match; the root folder is stripped.
     let r: InstallResult = c

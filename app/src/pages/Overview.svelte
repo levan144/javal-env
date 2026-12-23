@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ExternalLink, LoaderCircle, TriangleAlert } from "@lucide/svelte";
+  import { Download, ExternalLink, LoaderCircle, TriangleAlert } from "@lucide/svelte";
   import Segmented from "../lib/components/Segmented.svelte";
   import ServiceSwitch from "../lib/components/ServiceSwitch.svelte";
   import ServiceTile from "../lib/components/ServiceTile.svelte";
@@ -12,7 +12,7 @@
   import { problems, type Fix } from "../lib/problems";
   import { href, NEW } from "../lib/route";
   import { KIND_LABEL, kindColor, kindOf, ownSites, portsInUse, shownServices, siteState, stateText } from "../lib/services";
-  import { app, errorText, serviceAction, toast } from "../lib/state.svelte";
+  import { app, errorText, installUpdate, serviceAction, toast } from "../lib/state.svelte";
   import type { HostsStatus, ModuleInfo, NewestResult, ProxyStatus, TlsStatus } from "../lib/types";
   import { usage, type Metric } from "../lib/usage";
 
@@ -241,12 +241,29 @@
         <section class="card flex items-center gap-4 px-5 py-4" aria-labelledby="o-newer">
           <div class="min-w-0 flex-1">
             <h2 id="o-newer" class="text-base font-medium">Javal Env {newest.release.version} is out</h2>
-            <p class="text-[13px] text-muted">You have {newest.current}.</p>
+            <p class="text-[13px] text-muted" role="status">
+              {#if app.updating}
+                Downloading. The app then closes, and opens again when it is installed.
+              {:else}
+                You have {newest.current}.{#if newest.can_install}&nbsp;Updating stops what runs for about a minute and starts it again.{/if}
+              {/if}
+            </p>
           </div>
-          <a class="btn border-line bg-panel text-soft hover:text-fg" href={newest.release.url} target="_blank" rel="noreferrer">
-            <ExternalLink class="size-4" strokeWidth={1.75} />
-            Get it
-          </a>
+          {#if newest.can_install}
+            <button class="btn btn-primary shrink-0" disabled={app.updating} onclick={installUpdate}>
+              {#if app.updating}
+                <LoaderCircle class="size-4 animate-spin" />
+              {:else}
+                <Download class="size-4" strokeWidth={1.75} />
+              {/if}
+              {app.updating ? "Updating" : "Update now"}
+            </button>
+          {:else}
+            <a class="btn border-line bg-panel text-soft hover:text-fg" href={newest.release.url} target="_blank" rel="noreferrer">
+              <ExternalLink class="size-4" strokeWidth={1.75} />
+              Get it
+            </a>
+          {/if}
         </section>
       {/if}
 
