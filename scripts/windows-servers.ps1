@@ -4,8 +4,8 @@
 # talk to the database, over HTTP and HTTPS, changes the user's own rules, and
 # installs packages with npm and Composer.
 #
-# The list is scripts/windows-servers.json, in the format of the official
-# one. Archives are kept in -Archives, so that CI asks the download sites only
+# The list is registry/index.json, the source of the official one, so every
+# program in it is tried here before it is published. Archives are kept in -Archives, so that CI asks the download sites only
 # when the list changes. Nginx still comes from its site every time, to test
 # a real download.
 #
@@ -79,7 +79,7 @@ $env:JAVAL_ENV_REGISTRY = "file:///" + ("$root\registry\" -replace '\\', '/' -re
 
 try {
     Step "Get the archives"
-    $index = Get-Content (Join-Path $PSScriptRoot "windows-servers.json") -Raw | ConvertFrom-Json
+    $index = Get-Content (Join-Path $PSScriptRoot "..\registry\index.json") -Raw | ConvertFrom-Json
     $wrong = @()
     foreach ($tool in $index.tools.PSObject.Properties) {
         $entry = @($tool.Value.versions[0].platforms.PSObject.Properties)[0].Value
@@ -101,7 +101,7 @@ try {
             $entry.url = $name
         }
     }
-    if ($wrong) { throw "size or sha256 differ from windows-servers.json: $($wrong -join ', ')" }
+    if ($wrong) { throw "size or sha256 differ from registry/index.json: $($wrong -join ', ')" }
 
     Step "Sign the version list"
     $plugins = @{}

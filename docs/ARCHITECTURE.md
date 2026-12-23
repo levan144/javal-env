@@ -101,7 +101,8 @@ A registry is two static files under a base URL (default
 `JAVAL_ENV_REGISTRY`):
 
 - `index.json`: `schema`, `serial`, `expires` (unix seconds) and
-  `tools.<tool>.versions[].platforms.<os-arch>` = `{ url, sha256, size, format, root? }`;
+  `tools.<tool>.versions[].platforms.<os-arch>` = `{ url, mirrors?, sha256, size, format, root? }`;
+  `mirrors` are other places with the same bytes, tried in order when `url` fails;
   `format` is `zip` (default) or `file`, one file kept under the name its URL ends with
   (`composer.phar`);
   `root` names the archive folder to unpack when other files sit beside it (Apache Lounge).
@@ -125,6 +126,16 @@ folder is stripped only when its name contains the tool or version. Downloads ti
 after 60 s without data. Leftover staging folders are swept when the daemon starts.
 `file://` registries work for mirrors and tests. HTTPS uses the OS TLS stack (SChannel on
 Windows) with the system root store.
+
+The official list: `registry/index.json` holds the programs, with their own download sites
+as `url`. The Windows release job installs and runs every one of them. The workflow
+"Version list" (started by hand) adds the packages of `plugins/`, stamps `serial` (the time)
+and `expires` (a year), signs the list and publishes it on GitHub Pages behind
+`env.javal.ge`, an address that can move elsewhere. Building and signing are separate jobs:
+only the second can read the key, and it waits for the owner's approval (environment
+`version-list`). Before publishing it installs from the signed list with the built-in
+keys, so a list that no app accepts never goes out. A second official key stays offline; if the first
+one leaks, the next list is signed with the spare, which released apps already trust.
 
 Publishing: `jve registry keygen --out key.hex` prints the public key;
 `jve registry sign index.json --key key.hex` writes or extends `index.json.sig`.
