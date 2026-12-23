@@ -1,6 +1,6 @@
 //! Whether a newer Javal Env is out. The signed version list names the
 //! newest release. It is read when someone asks; nothing is downloaded or
-//! installed.
+//! installed here (see [`crate::update`]).
 
 use std::path::Path;
 
@@ -50,8 +50,10 @@ pub fn get(paths: &Paths, refresh: bool) -> Result<NewestResult, InstallError> {
         None => look(paths, &file, registry, refresh)?,
     };
     let current = javal_env_core::VERSION.to_owned();
+    let newer = release.as_ref().filter(|r| r.is_newer_than(&current));
     Ok(NewestResult {
-        newer: release.as_ref().is_some_and(|r| r.is_newer_than(&current)),
+        newer: newer.is_some(),
+        can_install: newer.is_some_and(crate::update::can_install),
         current,
         release,
     })
@@ -129,6 +131,7 @@ mod tests {
             release: Some(AppRelease {
                 version: "999.0".into(),
                 url: "https://env.javal.ge".into(),
+                platforms: Default::default(),
             }),
             until: 1,
         };

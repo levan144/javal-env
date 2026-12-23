@@ -91,7 +91,8 @@
         <button class="btn shrink-0" disabled={restarting} onclick={restart}>Restart service</button>
       </div>
     {/if}
-    <main class="min-h-0 flex-1 overflow-y-auto" bind:this={main}>
+    <!-- `relative`, or hidden inputs far down the page make the window scroll too. -->
+    <main class="relative min-h-0 flex-1 overflow-y-auto" bind:this={main}>
       <!-- While disconnected the figures are stale: dim them and block actions. -->
       <div class="min-h-full {app.connected ? '' : 'opacity-50'}" inert={!app.connected}>
         <!-- Keyed so each visit reloads the page's data. -->

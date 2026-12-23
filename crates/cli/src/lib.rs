@@ -67,7 +67,12 @@ enum Cmd {
     /// to fix it.
     Doctor,
     /// Tell whether a newer Javal Env is out, and where to get it.
-    Update,
+    Update {
+        /// Download and install it. Services stop meanwhile, the app opens
+        /// when it is done.
+        #[arg(long)]
+        install: bool,
+    },
     /// Show where Javal Env keeps its files.
     Paths,
     /// Show which executable a tool resolves to in the current folder.
@@ -693,7 +698,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 ExitCode::FAILURE
             })
         }
-        Cmd::Update => {
+        Cmd::Update { install } => {
             let mut c = client(&endpoint).await?;
             let refresh = serde_json::to_value(NewestParams { refresh: true })?;
             let mut r: NewestResult = c.call_as(method::APP_NEWEST, refresh).await?;
@@ -702,10 +707,27 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             r.current = mine.to_owned();
             r.newer = r.release.as_ref().is_some_and(|n| n.is_newer_than(mine));
             match &r.release {
+                Some(n) if r.newer && install => {
+                    eprintln!(
+                        "downloading Javal Env {}; this goes on if you leave the command",
+                        n.version
+                    );
+                    let done = c.call(method::APP_UPDATE, Value::Null).await?;
+                    if cli.json {
+                        println!("{done}");
+                    } else {
+                        println!("its installer runs now and opens the app when it is done");
+                        println!("what ran is started again then");
+                    }
+                }
                 _ if cli.json => println!("{}", serde_json::to_string(&r)?),
                 Some(n) if r.newer => {
                     println!("Javal Env {} is out, this is {mine}", n.version);
-                    println!("get it from {}", n.url);
+                    if r.can_install {
+                        println!("install it with `jve update --install`");
+                    } else {
+                        println!("get it from {}", n.url);
+                    }
                 }
                 Some(_) => println!("Javal Env {mine} is the newest version"),
                 None => println!("the version list names no release yet, this is {mine}"),

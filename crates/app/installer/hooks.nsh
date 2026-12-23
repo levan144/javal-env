@@ -31,6 +31,9 @@
 !macro NSIS_HOOK_PREINSTALL
   ; Asked here and not only after this hook, because the user can cancel.
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  ; First, or a client that finds no service while this one stops its
+  ; databases would start the old version again.
+  !insertmacro JavalEnvMoveAway "javal-envd.exe"
   !insertmacro JavalEnvStop
   !insertmacro JavalEnvMoveAllAway
 !macroend

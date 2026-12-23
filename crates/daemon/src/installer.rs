@@ -306,16 +306,7 @@ pub fn install(paths: &Paths, tool: &str, request: Option<&str>) -> Result<Insta
     }
 
     info!(%tool, %version, url = artifact.url, "installing");
-    let tmp_root = paths.data_dir().join("tmp");
-    fs::create_dir_all(&tmp_root).map_err(io_err(format!("creating {}", tmp_root.display())))?;
-    let staging = tempfile::Builder::new()
-        .prefix("install-")
-        .tempdir_in(&tmp_root)
-        .map_err(io_err(format!(
-            "creating a folder in {}",
-            tmp_root.display()
-        )))?;
-
+    let staging = staging(paths)?;
     let unpacked = staging.path().join("unpacked");
     let archive = staging.path().join("archive");
     let url = fetch(&base, artifact, &archive, &unpacked, &[tool, &version])?;
@@ -389,15 +380,7 @@ pub fn unpack_newest(paths: &Paths, tool: &str, dest: &Path) -> Result<()> {
         .find(tool, &VersionRequest::Latest, &current_platform())
         .ok_or_else(|| InstallError::NotFound(format!("no {tool} in the registry")))?;
     info!(%tool, version = %entry.version, url = artifact.url, "downloading for a new project");
-    let tmp_root = paths.data_dir().join("tmp");
-    fs::create_dir_all(&tmp_root).map_err(io_err(format!("creating {}", tmp_root.display())))?;
-    let staging = tempfile::Builder::new()
-        .prefix("install-")
-        .tempdir_in(&tmp_root)
-        .map_err(io_err(format!(
-            "creating a folder in {}",
-            tmp_root.display()
-        )))?;
+    let staging = staging(paths)?;
     let archive = staging.path().join("archive");
     fetch(&base, artifact, &archive, dest, &[tool, &entry.version]).map(|_| ())
 }
@@ -464,6 +447,19 @@ pub fn sweep_tmp(paths: &Paths) {
             warn!(path = %entry.path().display(), error = %e, "could not delete leftover");
         }
     }
+}
+
+/// A folder for one download; [`sweep_tmp`] deletes what a crash leaves.
+pub(crate) fn staging(paths: &Paths) -> Result<tempfile::TempDir> {
+    let tmp_root = paths.data_dir().join("tmp");
+    fs::create_dir_all(&tmp_root).map_err(io_err(format!("creating {}", tmp_root.display())))?;
+    tempfile::Builder::new()
+        .prefix("install-")
+        .tempdir_in(&tmp_root)
+        .map_err(io_err(format!(
+            "creating a folder in {}",
+            tmp_root.display()
+        )))
 }
 
 /// Download `artifact` of the registry at `base` into `dest` from the first

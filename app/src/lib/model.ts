@@ -12,6 +12,8 @@ export interface Model {
   connected: boolean;
   /** Version of the daemon, when it is not this app's. */
   otherVersion: string | null;
+  /** The installer of a newer version is being downloaded or runs. */
+  updating: boolean;
   /** Last connection problem, for the banner. */
   error: string | null;
   services: ServiceInfo[];
@@ -23,7 +25,7 @@ export interface Model {
 }
 
 export function emptyModel(): Model {
-  return { connected: false, otherVersion: null, error: null, services: [], sites: [], startErrors: {}, metrics: {} };
+  return { connected: false, otherVersion: null, updating: false, error: null, services: [], sites: [], startErrors: {}, metrics: {} };
 }
 
 /** What the UI must fetch again after an event. */

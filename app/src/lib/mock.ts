@@ -567,7 +567,11 @@ export function mockTransport(): Transport {
         .filter((m) => !p.tool || m.tool === p.tool)
         .flatMap((m) => m.installed.map((version) => ({ tool: m.tool, version, path: "" }))),
     }),
-    "app.newest": () => ({ current: "0.3.0", newer: true, release: { version: "0.3.1", url: "https://env.javal.ge" } }),
+    "app.newest": () => ({ current: "0.3.0", newer: true, can_install: true, release: { version: "0.3.1", url: "https://env.javal.ge" } }),
+    "app.update": async () => {
+      await new Promise((r) => setTimeout(r, 2500));
+      return { current: "0.3.0", newer: true, can_install: true, release: { version: "0.3.1", url: "https://env.javal.ge" } };
+    },
     "versions.available": () => ({
       platform: "windows-x86_64",
       registry: "https://env.javal.ge/registry",

@@ -103,6 +103,24 @@ export async function startDaemon(): Promise<void> {
   }
 }
 
+/** The installer closes the app soon after it starts; this long after, it failed. */
+const INSTALLER_MS = 3 * 60_000;
+
+/** Install the newest Javal Env. */
+export async function installUpdate(): Promise<void> {
+  app.updating = true;
+  try {
+    await (await daemon()).call("app.update");
+    setTimeout(() => {
+      app.updating = false;
+      toast("error", "The update was not installed. Try it again, or get the installer from the website.");
+    }, INSTALLER_MS);
+  } catch (e) {
+    app.updating = false;
+    toast("error", errorText(e));
+  }
+}
+
 /** Replace a daemon left over from before an update. */
 export async function restartDaemon(): Promise<void> {
   try {

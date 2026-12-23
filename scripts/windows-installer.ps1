@@ -1,6 +1,6 @@
 # End-to-end check of the installer on a throwaway Windows machine: installs,
-# updates over a running service in both ways the installer offers, uninstalls
-# with and without the data.
+# updates over a running service in both ways the installer offers and from
+# inside the app, uninstalls with and without the data.
 #
 # Usage: scripts/windows-installer.ps1 -Installer path\to\setup.exe
 
@@ -40,6 +40,10 @@ function Uninstall {
 function Jve {
     & "$app\jve.exe" @args | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "jve $args exited $LASTEXITCODE" }
+}
+function Process-Id($service) {
+    $list = & "$app\jve.exe" services --json | ConvertFrom-Json
+    return ($list.services | Where-Object name -eq $service).pid
 }
 
 # One with a variable in it, which must stay as it is.
@@ -83,6 +87,57 @@ try {
     Check "PATH has them once" ((Raw-Path) -eq "$data\shims;$app;$before")
     Check "it still starts with Windows" (Starts-With-Windows)
     Jve daemon start
+
+    Step "Update from inside"
+    # A list of our own says that this installer is a newer version.
+    $list = Join-Path $env:TEMP "javal-env-list"
+    New-Item -ItemType Directory -Force $list | Out-Null
+    Copy-Item $Installer "$list\setup.exe"
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $reviewed = Get-Content (Join-Path $PSScriptRoot "..\registry\index.json") -Raw | ConvertFrom-Json
+    @{
+        schema = 1; serial = $now; expires = $now + 86400
+        tools = @{ nginx = $reviewed.tools.nginx }
+        app = @{
+            version = "999.0"; url = "https://env.javal.ge"
+            platforms = @{ "windows-x86_64" = @{
+                url = "setup.exe"; format = "file"; size = (Get-Item $Installer).Length
+                sha256 = (Get-FileHash $Installer -Algorithm SHA256).Hash.ToLower()
+            } }
+        }
+    } | ConvertTo-Json -Depth 20 | Set-Content "$list\index.json"
+    $public = & "$app\jve.exe" registry keygen --out "$list\key.hex"
+    Jve registry sign "$list\index.json" --key "$list\key.hex"
+    New-Item -ItemType Directory -Force "$env:APPDATA\Javal\Env" | Out-Null
+    Add-Content "$env:APPDATA\Javal\Env\config.toml" @"
+
+[registry]
+url = "file:///$($list -replace '\\', '/')/"
+trusted_keys = ["$public"]
+"@
+    Jve install nginx
+    Jve start nginx
+    $nginx = Process-Id nginx
+    Check "Nginx runs" $nginx
+    $tray = Start-Process "$app\javal-env-app.exe" --tray -PassThru
+    Start-Sleep 5
+    Jve update --install
+    foreach ($try in 1..120) {
+        Start-Sleep 1
+        $opened = Get-Process javal-env-app -ErrorAction SilentlyContinue | Where-Object Id -ne $tray.Id
+        # Asked only now, because `jve` would start the service itself.
+        if ($opened) { break }
+    }
+    Check "the old app was closed" $tray.HasExited
+    Check "the new app was opened" $opened
+    foreach ($try in 1..60) {
+        $again = Process-Id nginx
+        if ($again -and $again -ne $nginx) { break }
+        Start-Sleep 1
+    }
+    Check "Nginx was started again" ($again -and $again -ne $nginx)
+    Check "PATH has them once" ((Raw-Path) -eq "$data\shims;$app;$before")
+    Jve stop nginx
 
     Step "Update by uninstalling first"
     Jve helper install

@@ -95,6 +95,28 @@ pub struct AppRelease {
     pub version: String,
     /// The page to get it from.
     pub url: String,
+    /// Platform key (see [`current_platform`]) to installer.
+    #[serde(
+        default,
+        deserialize_with = "usable_installers",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub platforms: BTreeMap<String, Artifact>,
+}
+
+/// One a newer list describes in another way is left out; the page is still
+/// there to get it from.
+fn usable_installers<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, Artifact>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    let found = serde_json::from_value::<BTreeMap<String, serde_json::Value>>(value);
+    let usable = found.unwrap_or_default().into_iter().filter_map(|(k, v)| {
+        let a = serde_json::from_value::<Artifact>(v).ok()?;
+        (a.format == ArchiveFormat::File && check_artifact("installer", &a).is_ok())
+            .then_some((k, a))
+    });
+    Ok(usable.collect())
 }
 
 impl AppRelease {
@@ -781,6 +803,25 @@ mod tests {
         };
         let good = read(serde_json::json!({"version": "0.3.0", "url": "https://a/b", "new": 1}));
         assert_eq!(good.app.expect("app").version, "0.3.0");
+        let setup = serde_json::json!({
+            "url": "https://a/setup.exe", "sha256": "a".repeat(64), "size": 9, "format": "file"
+        });
+        let mut zip = setup.clone();
+        zip["format"] = "zip".into();
+        let mut plain = setup.clone();
+        plain["url"] = "http://a/setup.exe".into();
+        for platforms in [
+            serde_json::json!({ "p": setup, "zip": zip, "plain": plain, "new": { "store": 1 } }),
+            serde_json::json!("soon"),
+        ] {
+            let some = platforms.is_object();
+            let app = read(serde_json::json!({
+                "version": "0.3.0", "url": "https://a/b", "platforms": platforms
+            }));
+            let found = app.app.expect("app").platforms;
+            let expected: &[&str] = if some { &["p"] } else { &[] };
+            assert_eq!(found.keys().collect::<Vec<_>>(), expected);
+        }
         for odd in [
             serde_json::json!({"version": "0.3.0", "url": "http://a"}),
             serde_json::json!({"version": "0.3.0", "url": "https://a\u{1b}["}),
@@ -799,6 +840,7 @@ mod tests {
         let r = AppRelease {
             version: "0.10.0".into(),
             url: String::new(),
+            platforms: BTreeMap::new(),
         };
         assert!(r.is_newer_than("0.9.1"));
         assert!(!r.is_newer_than("0.10.0") && !r.is_newer_than("1.0"));

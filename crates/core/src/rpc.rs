@@ -15,6 +15,10 @@ pub mod method {
     /// The newest Javal Env, as the signed version list names it.
     /// Params: [`super::NewestParams`]. Result: [`super::NewestResult`].
     pub const APP_NEWEST: &str = "app.newest";
+    /// Download the newest Javal Env and start its installer, which stops
+    /// the daemon and opens the app again; what ran is started again then.
+    /// Result: [`super::NewestResult`], once the installer runs.
+    pub const APP_UPDATE: &str = "app.update";
     /// Ask the daemon to exit gracefully. Result: `null`.
     pub const SHUTDOWN: &str = "daemon.shutdown";
     /// Installed tool versions. Params: [`super::ToolFilter`].
@@ -339,6 +343,9 @@ pub struct NewestResult {
     pub release: Option<crate::registry::AppRelease>,
     /// Whether `release` is newer than `current`.
     pub newer: bool,
+    /// Whether `app.update` can install it here.
+    #[serde(default)]
+    pub can_install: bool,
 }
 
 /// Optional tool filter, e.g. `{"tool": "php"}`; omit for every tool.

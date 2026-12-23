@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use crate::ipc::{Client, Endpoint, IpcError, connect};
 use crate::paths::Paths;
+use crate::rpc::ServiceInfo;
+use crate::site::SERVERS;
 
 /// A connection to the daemon on this platform.
 #[cfg(unix)]
@@ -148,11 +150,53 @@ pub async fn wait_stopped(paths: &Paths, pid: u32) -> io::Result<()> {
     }
 }
 
+/// What ran and has to be started after the daemon was replaced: databases,
+/// then web servers, then the PHP pools (`php-8.4`) those did not bring.
+pub fn to_start_again(services: &[ServiceInfo]) -> Vec<String> {
+    let mut names: Vec<String> = services
+        .iter()
+        .filter(|s| matches!(s.status.as_str(), "running" | "restarting"))
+        .map(|s| s.name.clone())
+        .collect();
+    names.sort_by_key(|n| (n.starts_with("php-"), SERVERS.contains(&n.as_str())));
+    names
+}
+
+/// Run the installer `setup` over this Javal Env. It shows its progress and
+/// asks nothing, stops what runs and opens the app when it is done.
+pub fn run_installer(setup: &Path) -> io::Result<()> {
+    let args = ["/P".as_ref(), "/R".as_ref(), "/UPDATE".as_ref()];
+    spawn_detached(setup, &args, None, Console::None)
+}
+
 const LOCK_RETRY: Duration = Duration::from_millis(50);
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_ran_is_started_again_databases_first() {
+        let s = |name: &str, status: &str| -> ServiceInfo {
+            serde_json::from_value(serde_json::json!({
+                "name": name, "module": "m", "module_enabled": true,
+                "status": status, "ports": [], "log": "",
+            }))
+            .expect("service")
+        };
+        let list = [
+            s("nginx", "running"),
+            s("apache", "stopped"),
+            s("mariadb", "running"),
+            s("mailpit", "sleeping"),
+            s("php-8.4", "running"),
+            s("redis", "restarting"),
+        ];
+        assert_eq!(
+            to_start_again(&list),
+            ["mariadb", "redis", "nginx", "php-8.4"]
+        );
+    }
 
     const ASK: &str = "please-write";
     const DONE: &str = "written";
@@ -265,6 +309,11 @@ mod detached {
         out.push(QUOTE);
     }
 
+    fn is_plain(arg: &OsStr) -> bool {
+        let special = |c: u16| c == QUOTE || c == u16::from(b' ') || c == u16::from(b'\t');
+        !arg.is_empty() && !arg.encode_wide().any(special)
+    }
+
     /// NUL-terminated copy; refuses a NUL inside, which would cut it short.
     fn wide(s: &OsStr) -> std::io::Result<Vec<u16>> {
         let mut w: Vec<u16> = s.encode_wide().collect();
@@ -287,7 +336,12 @@ mod detached {
         quote(exe.as_os_str(), &mut line);
         for a in args {
             line.push(u16::from(b' '));
-            quote(a, &mut line);
+            // Installers look for `/P`, not `"/P"`.
+            if is_plain(a) {
+                line.extend(a.encode_wide());
+            } else {
+                quote(a, &mut line);
+            }
         }
         if line.contains(&0) {
             return Err(std::io::ErrorKind::InvalidInput.into());
@@ -342,6 +396,14 @@ mod detached {
             assert_eq!(q(r"dir\"), r#""dir\\""#);
             assert_eq!(q(r#"a"b"#), r#""a\"b""#);
             assert_eq!(q(r#"a\"b"#), r#""a\\\"b""#);
+        }
+
+        #[test]
+        fn only_plain_arguments_go_without_quotes() {
+            assert!(super::is_plain("/P".as_ref()) && super::is_plain(r"C:\x\".as_ref()));
+            for special in ["", "a b", "a\tb", "a\"b"] {
+                assert!(!super::is_plain(special.as_ref()), "{special}");
+            }
         }
     }
 }

@@ -393,6 +393,8 @@ export interface PluginInfo {
 export interface NewestResult {
   current: string;
   newer: boolean;
+  /** Whether `app.update` can install it here. */
+  can_install?: boolean;
   release?: { version: string; url: string };
 }
 

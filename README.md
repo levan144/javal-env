@@ -60,7 +60,7 @@ jve daemon status     # pid, version, uptime
 jve paths             # where data, config, versions and logs live
 jve which php         # which PHP the current folder resolves to
 jve doctor            # what does not work yet, and how to fix it
-jve update            # whether a newer Javal Env is out
+jve update            # whether a newer Javal Env is out; --install installs it
 jve daemon stop       # waits until the databases have stopped
 jve path add          # puts php and the others on your PATH (the installer does it)
 jve settings --start-with-windows on
