@@ -1,15 +1,28 @@
 <script lang="ts">
   import { FolderOpen } from "@lucide/svelte";
   import { daemon } from "../daemon";
-  import { isSiteName, parsePort } from "../sites";
+  import { inFolder, isSiteName, parsePort } from "../sites";
   import { app, errorText, refreshServices, refreshSites, toast } from "../state.svelte";
-  import type { SiteAddParams, SiteDetected, SiteInfo } from "../types";
+  import type { SiteAddParams, SiteCreateParams, SiteDetected, SiteInfo, SiteTemplates } from "../types";
   import Segmented from "./Segmented.svelte";
 
   /** Dialog that adds a site. `onclose` gets the new site's name, or null. */
   let { php, onclose }: { php: string[]; onclose: (added: string | null) => void } = $props();
 
-  const form = $state({ kind: "folder" as "folder" | "app", name: "", root: "", php: "", server: "nginx", port: "" });
+  /** Where the last new project went. */
+  const PARENT = "new-project-folder";
+
+  const form = $state({
+    kind: "folder" as "folder" | "new" | "app",
+    name: "",
+    root: "",
+    php: "",
+    server: "nginx",
+    port: "",
+    template: "",
+    parent: localStorage.getItem(PARENT) ?? "",
+  });
+  let templates = $state<SiteTemplates["templates"]>([]);
   let box: HTMLDialogElement | undefined = $state();
   let saving = $state(false);
   let error = $state<string | null>(null);
@@ -33,18 +46,41 @@
   const nameOk = $derived(form.name === "" || isSiteName(form.name));
   // Adding a name again would replace that site without a word.
   const taken = $derived(app.sites.some((s) => s.name === form.name && !s.module));
-  const ready = $derived(
-    isSiteName(form.name) && !taken && (form.kind === "folder" ? !!form.root.trim() : parsePort(form.port) !== null),
+  const template = $derived(templates.find((t) => t.id === form.template));
+  const filled = $derived(
+    form.kind === "folder"
+      ? !!form.root.trim()
+      : form.kind === "app"
+        ? parsePort(form.port) !== null
+        : !!template && !template.missing?.length && !!form.parent.trim() && !!phpChoice,
   );
+  const ready = $derived(isSiteName(form.name) && !taken && filled);
 
   $effect(() => {
     box?.showModal();
   });
 
+  async function choose(kind: typeof form.kind) {
+    form.kind = kind;
+    if (kind !== "new") return;
+    try {
+      const r = await (await daemon()).call<SiteTemplates>("sites.templates");
+      templates = r.templates;
+      form.parent ||= r.folder;
+      form.template ||= (r.templates.find((t) => !t.missing?.length) ?? r.templates[0])?.id ?? "";
+    } catch (e) {
+      error = errorText(e);
+    }
+  }
+
   async function pick() {
     try {
       const dir = await (await daemon()).pickFolder();
       if (!dir) return;
+      if (form.kind === "new") {
+        form.parent = dir;
+        return;
+      }
       form.root = dir;
       await (looking = detect());
     } catch (e) {
@@ -76,6 +112,12 @@
     form.port = `${port}`;
   }
 
+  function siteParams(): SiteAddParams {
+    return form.kind === "app"
+      ? { name: form.name, root: "", proxy: parsePort(form.port) ?? undefined }
+      : { name: form.name, root: form.root.trim(), server: form.server, ...(phpChoice ? { php: phpChoice } : {}) };
+  }
+
   async function save(e: SubmitEvent) {
     e.preventDefault();
     if (!ready || saving) return;
@@ -89,19 +131,31 @@
       saving = false;
       return;
     }
-    const params: SiteAddParams =
-      form.kind === "app"
-        ? { name: form.name, root: "", proxy: parsePort(form.port) ?? undefined }
-        : { name: form.name, root: form.root.trim(), server: form.server, ...(phpChoice ? { php: phpChoice } : {}) };
+    const [method, params]: [string, SiteAddParams | SiteCreateParams] =
+      form.kind === "new"
+        ? [
+            "sites.create",
+            {
+              name: form.name,
+              template: form.template,
+              folder: inFolder(form.parent, form.name),
+              php: phpChoice,
+              server: form.server,
+            },
+          ]
+        : ["sites.add", siteParams()];
     try {
-      const site = await (await daemon()).call<SiteInfo>("sites.add", params);
+      const site = await (await daemon()).call<SiteInfo>(method, params);
+      if (form.kind === "new") localStorage.setItem(PARENT, form.parent.trim());
       toast("ok", `${site.domain} is ready`);
       for (const w of site.warnings ?? []) toast("error", w);
       await Promise.all([refreshSites(), refreshServices()]).catch(() => {});
       added = site.name;
       box?.close();
     } catch (err) {
-      error = errorText(err);
+      // Closed meanwhile: nobody would see it here.
+      if (box?.open) error = errorText(err);
+      else toast("error", errorText(err));
     } finally {
       saving = false;
     }
@@ -120,10 +174,12 @@
       label="Serves"
       options={[
         { id: "folder", label: "A project folder" },
+        { id: "new", label: "A new project" },
         { id: "app", label: "An app on a port" },
       ]}
       value={form.kind}
-      onchange={(k) => (form.kind = k)}
+      disabled={saving}
+      onchange={choose}
     />
     {#if form.kind === "folder"}
       <div>
@@ -143,6 +199,37 @@
             <span>Choose the project folder. Javal Env finds the part to serve.</span>
           {/if}
         </div>
+      </div>
+    {:else if form.kind === "new"}
+      <fieldset class="flex flex-col gap-2" disabled={saving}>
+        <legend class="label">Start with</legend>
+        {#each templates as t (t.id)}
+          <label
+            class="flex cursor-pointer gap-3 rounded-xl border p-3 {form.template === t.id ? 'border-fg/40 bg-lift' : 'border-line hover:border-line-2'}"
+          >
+            <input type="radio" name="template" class="mt-1 self-start" value={t.id} bind:group={form.template} />
+            <span class="text-sm">
+              <span class="font-medium">{t.name}</span>
+              <span class="mt-0.5 block text-[13px] text-muted">{t.description}</span>
+              {#each t.missing ?? [] as tool (tool)}
+                <span class="mt-1 block text-[13px] text-warn">
+                  Needs {tool} first.
+                  <a class="link" href={tool === "composer" ? "#/plugins" : "#/modules"}>Install it</a>
+                </span>
+              {/each}
+            </span>
+          </label>
+        {/each}
+      </fieldset>
+      <div>
+        <label class="label" for="ns-parent">Create it in</label>
+        <div class="flex gap-2">
+          <input id="ns-parent" class="field" bind:value={form.parent} required spellcheck="false" />
+          <button type="button" class="btn shrink-0" onclick={pick}><FolderOpen class="size-4" /> Browse</button>
+        </div>
+        {#if form.parent.trim()}
+          <p class="mt-1.5 text-[13px] break-all text-muted">Makes the folder {inFolder(form.parent, form.name || "shop")}</p>
+        {/if}
       </div>
     {:else}
       <div>
@@ -164,7 +251,7 @@
         {/if}
       </p>
     </div>
-    {#if form.kind === "folder"}
+    {#if form.kind !== "app"}
       <div class="grid grid-cols-2 gap-4">
         <div>
           <label class="label" for="ns-php">PHP</label>
@@ -178,7 +265,7 @@
             }}
           >
             {#each php as v (v)}<option value={v}>PHP {v}</option>{/each}
-            <option value="">Off, static files</option>
+            {#if form.kind === "folder"}<option value="">Off, static files</option>{/if}
           </select>
         </div>
         <div>
@@ -190,10 +277,13 @@
         </div>
       </div>
     {/if}
-    {#if error}<p class="selectable text-sm text-err" role="alert">{error}</p>{/if}
+    {#if saving && form.kind === "new"}
+      <p class="text-[13px] text-muted" role="status">Downloading. This can take a few minutes; you can close this window meanwhile.</p>
+    {/if}
+    {#if error}<p class="selectable text-sm whitespace-pre-wrap text-err" role="alert">{error}</p>{/if}
     <div class="flex justify-end gap-2">
       <button type="button" class="btn" onclick={() => box?.close()}>Cancel</button>
-      <button class="btn btn-primary" disabled={saving || !ready}>{saving ? "Adding…" : "Add site"}</button>
+      <button class="btn btn-primary" disabled={saving || !ready}>{form.kind === "new" ? (saving ? "Creating…" : "Create site") : saving ? "Adding…" : "Add site"}</button>
     </div>
   </form>
 </dialog>

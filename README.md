@@ -186,6 +186,7 @@ jve sites                                 # name, URL, PHP version, folder
 jve site set shop --php 8.4               # change one thing, keep the rest
 jve site config shop --from rules.conf    # your own Nginx rules, checked before they count
 jve site detect C:\www\blog               # what is it, and how to add it
+jve site new blog --from laravel          # a new project: laravel, wordpress or php
 jve site open shop --in vscode            # or folder, terminal, phpstorm...
 jve site rm docs
 ```

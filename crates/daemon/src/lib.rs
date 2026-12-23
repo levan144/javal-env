@@ -30,6 +30,7 @@ pub mod services;
 pub mod settings;
 pub mod sites;
 pub mod supervisor;
+pub mod templates;
 pub mod tls;
 pub mod web;
 
@@ -46,9 +47,9 @@ use javal_env_core::rpc::{
     PluginInstallLocalParams, PluginInstallParams, PluginRemoveParams, PluginSourceAddParams,
     PluginSourceRemoveParams, PluginSourcesResult, PluginsResult, ProxyStatus, RemoveParams,
     Request, Response, RpcError, RunActionParams, ServiceParams, ServiceVersionParams,
-    ServicesResult, SettingsPatch, SiteAddParams, SiteConfig, SiteDetectParams, SiteInfo,
-    SiteParams, SiteRemoved, SiteRoutesParams, SiteRulesParams, SiteUpdateParams, SitesResult,
-    StatusResult, ToolFilter, TopicsParams, TopicsResult, code, method,
+    ServicesResult, SettingsPatch, SiteAddParams, SiteConfig, SiteCreateParams, SiteDetectParams,
+    SiteInfo, SiteParams, SiteRemoved, SiteRoutesParams, SiteRulesParams, SiteUpdateParams,
+    SitesResult, StatusResult, ToolFilter, TopicsParams, TopicsResult, code, method,
 };
 use javal_env_core::site;
 use plugin_code::Preparation;
@@ -588,6 +589,16 @@ async fn handle(req: Request, state: &State) -> Response {
             Ok(p) => save_site(state, move |paths| sites::add(paths, p))
                 .await
                 .and_then(to_value),
+            Err(e) => Err(e),
+        },
+        method::SITES_TEMPLATES => {
+            let paths = state.paths.clone();
+            blocking(move || templates::list(&paths))
+                .await
+                .and_then(to_value)
+        }
+        method::SITES_CREATE => match params::<SiteCreateParams>(req.params) {
+            Ok(p) => templates::create(state, p).await.and_then(to_value),
             Err(e) => Err(e),
         },
         method::SITES_UPDATE => match params::<SiteUpdateParams>(req.params) {

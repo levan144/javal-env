@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isSiteName, minors, parsePort, withRoute } from "./sites";
+import { inFolder, isSiteName, minors, parsePort, withRoute } from "./sites";
 
 describe("site forms", () => {
   it("knows site names", () => {
@@ -11,6 +11,12 @@ describe("site forms", () => {
   it("reads ports", () => {
     expect(parsePort(" 3000 ")).toBe(3000);
     for (const bad of ["", "0", "65536", "3.5", "x"]) expect(parsePort(bad)).toBeNull();
+  });
+
+  it("puts a new project in a folder", () => {
+    expect(inFolder("C:\\www", "shop")).toBe("C:\\www\\shop");
+    expect(inFolder("C:\\ ", "shop")).toBe("C:\\shop");
+    expect(inFolder("/home/ana/Sites", "shop")).toBe("/home/ana/Sites/shop");
   });
 
   it("replaces the rule of the same path", () => {

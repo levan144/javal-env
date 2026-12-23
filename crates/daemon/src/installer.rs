@@ -317,42 +317,9 @@ pub fn install(paths: &Paths, tool: &str, request: Option<&str>) -> Result<Insta
             tmp_root.display()
         )))?;
 
-    let unknown_format = || {
-        InstallError::Failed(format!(
-            "{tool} {version} is packed in a way this version of Javal Env does not know; \
-             update Javal Env"
-        ))
-    };
-    if artifact.format == ArchiveFormat::Unknown {
-        return Err(unknown_format());
-    }
-    let archive = staging.path().join("archive");
-    download_verified(&url, artifact, &archive)?;
     let unpacked = staging.path().join("unpacked");
-    match artifact.format {
-        ArchiveFormat::Zip => extract_zip(
-            &archive,
-            &unpacked,
-            artifact.root.as_deref(),
-            &[tool, &version],
-        )?,
-        ArchiveFormat::File => {
-            let name = artifact.file_name().ok_or_else(|| {
-                InstallError::Failed(format!("{url} does not end in a file name"))
-            })?;
-            let file = unpacked.join(name);
-            fs::create_dir(&unpacked)
-                .and_then(|()| fs::rename(&archive, &file))
-                .map_err(io_err(format!("writing {}", file.display())))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&file, fs::Permissions::from_mode(0o755))
-                    .map_err(io_err(format!("changing {}", file.display())))?;
-            }
-        }
-        ArchiveFormat::Unknown => return Err(unknown_format()),
-    }
+    let archive = staging.path().join("archive");
+    fetch(&url, artifact, &archive, &unpacked, &[tool, &version])?;
     let record = InstallRecord {
         tool: tool.to_owned(),
         version: version.clone(),
@@ -377,6 +344,62 @@ pub fn install(paths: &Paths, tool: &str, request: Option<&str>) -> Result<Insta
         installed,
         downloaded: true,
     })
+}
+
+/// Download `artifact` to the file `archive`, check it and unpack it into the
+/// folder `dest`, which may exist if it is empty.
+fn fetch(
+    url: &str,
+    artifact: &Artifact,
+    archive: &Path,
+    dest: &Path,
+    wrapper_hints: &[&str],
+) -> Result<()> {
+    if artifact.format == ArchiveFormat::Unknown {
+        return Err(InstallError::Failed(format!(
+            "{url} is packed in a way this version of Javal Env does not know; update Javal Env"
+        )));
+    }
+    download_verified(url, artifact, archive)?;
+    if artifact.format != ArchiveFormat::File {
+        return extract_zip(archive, dest, artifact.root.as_deref(), wrapper_hints);
+    }
+    let name = artifact
+        .file_name()
+        .ok_or_else(|| InstallError::Failed(format!("{url} does not end in a file name")))?;
+    let file = dest.join(name);
+    fs::create_dir_all(dest)
+        .and_then(|()| fs::rename(archive, &file))
+        .map_err(io_err(format!("writing {}", file.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755))
+            .map_err(io_err(format!("changing {}", file.display())))?;
+    }
+    Ok(())
+}
+
+/// Unpack the newest `tool` of the official registry into the empty folder
+/// `dest`: the start of the user's own project, not an installed version.
+pub fn unpack_newest(paths: &Paths, tool: &str, dest: &Path) -> Result<()> {
+    let (index, base) = load_index(paths)?;
+    let (entry, artifact) = index
+        .find(tool, &VersionRequest::Latest, &current_platform())
+        .ok_or_else(|| InstallError::NotFound(format!("no {tool} in the registry")))?;
+    let url = artifact_url(&base, artifact);
+    info!(%tool, version = %entry.version, %url, "downloading for a new project");
+    let tmp_root = paths.data_dir().join("tmp");
+    fs::create_dir_all(&tmp_root).map_err(io_err(format!("creating {}", tmp_root.display())))?;
+    let staging = tempfile::Builder::new()
+        .prefix("install-")
+        .tempdir_in(&tmp_root)
+        .map_err(io_err(format!(
+            "creating a folder in {}",
+            tmp_root.display()
+        )))?;
+    let archive = staging.path().join("archive");
+    fetch(&url, artifact, &archive, dest, &[tool, &entry.version])
 }
 
 /// Delete an installed version.

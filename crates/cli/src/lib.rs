@@ -26,9 +26,10 @@ use javal_env_core::rpc::{
     PluginInstallParams, PluginRemoveParams, PluginSourceAddParams, PluginSourceRemoveParams,
     PluginSourcesResult, PluginsAvailableResult, PluginsResult, ProxyStatus, RemoveParams,
     RunActionParams, ServiceInfo, ServiceParams, ServiceVersionParams, ServicesResult, Settings,
-    SettingsPatch, SiteAddParams, SiteConfig, SiteDetectParams, SiteDetected, SiteInfo, SiteParams,
-    SiteRemoved, SiteRoutesParams, SiteRulesParams, SiteUpdateParams, SitesResult, StatusResult,
-    TlsStatus, ToolFilter, TopicsParams, method, topic,
+    SettingsPatch, SiteAddParams, SiteConfig, SiteCreateParams, SiteDetectParams, SiteDetected,
+    SiteInfo, SiteParams, SiteRemoved, SiteRoutesParams, SiteRulesParams, SiteTemplatesResult,
+    SiteUpdateParams, SitesResult, StatusResult, TlsStatus, ToolFilter, TopicsParams, method,
+    topic,
 };
 use serde_json::Value;
 
@@ -443,6 +444,24 @@ enum SiteCmd {
         #[arg(long, conflicts_with_all = ["path", "php", "server"])]
         proxy: Option<u16>,
     },
+    /// Make a new project from a template and serve it as `<name>.test`.
+    New {
+        /// Site name: a-z, 0-9 and `-`; its database gets the same one.
+        name: String,
+        /// `laravel`, `wordpress` or `php` (`jve site templates`).
+        #[arg(long = "from", value_name = "TEMPLATE")]
+        template: String,
+        /// The project's new folder; `Sites/<name>` in your home folder if omitted.
+        path: Option<PathBuf>,
+        /// PHP version; the newest installed one if omitted.
+        #[arg(long)]
+        php: Option<String>,
+        /// Web server: nginx (default) or apache.
+        #[arg(long, value_parser = ["nginx", "apache"])]
+        server: Option<String>,
+    },
+    /// What a new project can start from.
+    Templates,
     /// Open a site's project folder in the file manager, a terminal or an editor.
     Open {
         name: String,
@@ -1134,6 +1153,61 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 println!("{}", serde_json::to_string(&s)?);
             } else {
                 print_site(&s);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Site {
+            action:
+                SiteCmd::New {
+                    name,
+                    template,
+                    path,
+                    php,
+                    server,
+                },
+        } => {
+            // The daemon may run with another working folder.
+            let folder = path
+                .map(std::path::absolute)
+                .transpose()?
+                .map(|p| p.display().to_string());
+            if !cli.json {
+                eprintln!("creating {name}; downloading can take a few minutes...");
+            }
+            let mut c = client(&endpoint).await?;
+            let s: SiteInfo = c
+                .call_as(
+                    method::SITES_CREATE,
+                    serde_json::to_value(SiteCreateParams {
+                        name,
+                        template,
+                        folder,
+                        php,
+                        server,
+                    })?,
+                )
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&s)?);
+            } else {
+                print_site(&s);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Site {
+            action: SiteCmd::Templates,
+        } => {
+            let mut c = client(&endpoint).await?;
+            let r: SiteTemplatesResult = c.call_as(method::SITES_TEMPLATES, Value::Null).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&r)?);
+                return Ok(ExitCode::SUCCESS);
+            }
+            for t in r.templates {
+                println!("{:<10} {}: {}", t.id, t.name, t.description);
+                if !t.missing.is_empty() {
+                    println!("{:<10} install first: {}", "", t.missing.join(", "));
+                }
             }
             Ok(ExitCode::SUCCESS)
         }

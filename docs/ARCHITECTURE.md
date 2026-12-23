@@ -45,7 +45,7 @@ are split out once their boundaries are stable.
   `modules.list`, `modules.enable`, `modules.disable`, `services.list`, `services.start`,
   `services.stop`, `services.restart`, `services.logs`, `db.credentials`, `db.set_password`, `db.create`,
   `db.list`, `db.export`, `db.import`, `php.list`, `php.set`, `sites.list`,
-  `sites.detect`, `sites.add`, `sites.update`, `sites.remove`, `sites.set_routes`, `sites.config`, `sites.set_config`, `proxy.status`, `tls.status`, `tls.trust`, `tls.untrust`, `hosts.status`, `hosts.sync`,
+  `sites.detect`, `sites.add`, `sites.templates`, `sites.create`, `sites.update`, `sites.remove`, `sites.set_routes`, `sites.config`, `sites.set_config`, `proxy.status`, `tls.status`, `tls.trust`, `tls.untrust`, `hosts.status`, `hosts.sync`,
   `helper.install`, `helper.uninstall`, `events.subscribe`, `events.unsubscribe`,
   `metrics.history`, `plugins.list`, `plugins.inspect_local`, `plugins.install_local`, `plugins.remove`,
   `plugins.available`, `plugins.install`, `plugins.update`, `plugins.sources.list`,
@@ -692,6 +692,17 @@ report `project` and `folder`, the project's own folder. Clients open that folde
 (`core/desktop.rs`: the app's site buttons, `jve site open`), because the file manager, terminal
 and editors belong to the user's session. Only programs in that table run, by full path, without
 a shell; the page passes a site name, never a path.
+
+`sites.create {name, template, folder?, php?, server?}` starts a new project and adds it as a site
+(`daemon/templates.rs`). A template is one file in `crates/core/site-templates/`, with only what
+it needs of: `unpack` (a tool of the official version list, checked like any download, unpacked
+into the folder), `files`, `run` (a command of Javal Env, run without a shell in the new folder
+with the site's PHP) and `database` with `config` (a database and user of its own, written into
+the project's settings file). Laravel, WordPress and an empty PHP page ship today;
+`sites.templates` lists them with the tools still to install. The folder must be new or empty,
+no site or database is ever replaced, and a project that could not be finished is deleted again.
+Clients: `jve site new`, MCP `create_site`, the New site window. The official list must
+therefore have a `wordpress` entry for platform `any`.
 
 On every web server start, and after a site is added, changed or removed while it runs, the daemon
 writes `services/<server>/sites/site-<name>.conf` for that server's sites plus

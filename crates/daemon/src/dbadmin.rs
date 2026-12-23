@@ -29,7 +29,7 @@ const SQL_TIMEOUT: Duration = Duration::from_secs(60);
 /// The system tables are few and small, whatever the databases hold.
 const UPGRADE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Longest name for a database or user (PostgreSQL's limit is 63 bytes).
-const MAX_NAME: usize = 63;
+pub(crate) const MAX_NAME: usize = 63;
 /// Hosts a MariaDB account gets: every way to reach the server on loopback.
 const LOOPBACK: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
 
@@ -60,7 +60,7 @@ pub(crate) struct Server {
     pub service: String,
     pub kind: Kind,
     client: PathBuf,
-    port: u16,
+    pub port: u16,
     state: PathBuf,
 }
 
@@ -514,6 +514,26 @@ pub(crate) async fn drop_database(server: &Server, db: &str) -> Result<()> {
         Kind::Postgres => format!("DROP DATABASE \"{db}\";\n"),
     };
     run_sql(server, &sql).await.map(drop)
+}
+
+/// Whether [`create`] would make the new database and user `name`, for a
+/// caller with long work to do before it.
+pub(crate) async fn check_free(server: &Server, name: &str) -> Result<()> {
+    check_name("database", name)?;
+    check_not_reserved("database", name, RESERVED_DATABASES)?;
+    check_not_reserved("user", name, RESERVED_USERS)?;
+    for (what, taken) in [
+        ("database", exists(server, name).await?),
+        ("user", user_exists(server, name).await?),
+    ] {
+        if taken {
+            return Err(InstallError::Invalid(format!(
+                "{} already has a {what} `{name}`",
+                server.service
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// `db.create`.

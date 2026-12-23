@@ -96,6 +96,12 @@ pub mod method {
     /// Add or replace a site ([`super::SiteAddParams`]); reloads the web server
     /// when it runs. Returns [`super::SiteInfo`].
     pub const SITES_ADD: &str = "sites.add";
+    /// What a new site can start from. Returns [`super::SiteTemplatesResult`].
+    pub const SITES_TEMPLATES: &str = "sites.templates";
+    /// Make a new project from a template, with its database if it needs
+    /// one, and add it as a site ([`super::SiteCreateParams`]). Can take
+    /// minutes. Returns [`super::SiteInfo`].
+    pub const SITES_CREATE: &str = "sites.create";
     /// Change some fields of a site ([`super::SiteUpdateParams`]) and reload
     /// the web servers that run. Returns [`super::SiteInfo`].
     pub const SITES_UPDATE: &str = "sites.update";
@@ -1121,6 +1127,44 @@ pub struct SiteDetected {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SitesResult {
     pub sites: Vec<SiteInfo>,
+}
+
+/// Result of `sites.templates`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteTemplatesResult {
+    pub templates: Vec<SiteTemplateInfo>,
+    /// Where `sites.create` puts a project when no folder is given.
+    pub folder: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteTemplateInfo {
+    /// `laravel`, `wordpress` or `php`.
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    /// Tools to install first, such as `composer`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
+}
+
+/// Params of `sites.create`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteCreateParams {
+    /// Name of the new site; its database gets the same one.
+    pub name: String,
+    pub template: String,
+    /// Full path of the project's new folder, which must be empty or not
+    /// exist; `Sites/<name>` in the home folder when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// PHP version request; the newest installed one when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub php: Option<String>,
+    /// `nginx` (default) or `apache`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

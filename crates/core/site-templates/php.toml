@@ -1,0 +1,9 @@
+name = "Empty PHP"
+description = "One page in a public folder to start from."
+
+[files]
+"public/index.php" = """
+<?php
+
+echo 'It works. PHP ', PHP_VERSION;
+"""
