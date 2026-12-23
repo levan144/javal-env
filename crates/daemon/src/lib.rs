@@ -574,9 +574,22 @@ async fn handle(req: Request, state: &State) -> Response {
         },
         method::SERVICES_START | method::SERVICES_STOP | method::SERVICES_RESTART => {
             match params::<ServiceParams>(req.params) {
-                Ok(p) => service_action(state, &req.method, &p.service)
-                    .await
-                    .and_then(to_value),
+                Ok(p) => {
+                    // Between two tries after a crash: start it now, with
+                    // the settings of now, instead of leaving the old try.
+                    let retrying = matches!(
+                        state.supervisor.status(&p.service).await,
+                        Status::Restarting { .. }
+                    );
+                    let action = if retrying && req.method == method::SERVICES_START {
+                        method::SERVICES_RESTART
+                    } else {
+                        &req.method
+                    };
+                    service_action(state, action, &p.service)
+                        .await
+                        .and_then(to_value)
+                }
                 Err(e) => Err(e),
             }
         }

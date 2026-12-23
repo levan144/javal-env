@@ -870,6 +870,13 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             } else {
                 print_service(&s);
             }
+            if m != method::SERVICES_STOP && stopped_again(&s) {
+                eprintln!(
+                    "error: {0} started and stopped again; `jve logs {0}` says why",
+                    s.name
+                );
+                return Ok(ExitCode::FAILURE);
+            }
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Use { service, version } => {
@@ -2380,6 +2387,12 @@ fn on_demand_text(s: &ServiceInfo) -> String {
     }
 }
 
+/// Whether a service that was just started is already down, or on its next
+/// try. One that sleeps wakes up when it is needed.
+fn stopped_again(s: &ServiceInfo) -> bool {
+    !matches!(s.status.as_str(), "running" | "sleeping")
+}
+
 fn print_service(s: &ServiceInfo) {
     let ports: Vec<String> = s.ports.iter().map(u16::to_string).collect();
     let detail = match (&s.pid, &s.message) {
@@ -2952,6 +2965,23 @@ mod tests {
         });
         assert!(on_demand_text(&s).contains("nothing can wake it"));
         assert_eq!(minutes(1), "1 minute");
+    }
+
+    #[test]
+    fn a_service_that_crashed_at_once_has_not_started() {
+        let with = |status: &str| -> ServiceInfo {
+            serde_json::from_value(serde_json::json!({
+                "name": "garnet", "module": "m", "module_enabled": true,
+                "status": status, "ports": [6379], "log": "",
+            }))
+            .expect("service")
+        };
+        for status in ["restarting", "failed", "stopped"] {
+            assert!(stopped_again(&with(status)), "{status}");
+        }
+        for status in ["running", "sleeping"] {
+            assert!(!stopped_again(&with(status)), "{status}");
+        }
     }
 
     #[test]
