@@ -27,14 +27,15 @@ function Install {
     if (-not $p.WaitForExit(120000)) { throw "the installer did not finish" }
     Check "the installer succeeded" ($p.ExitCode -eq 0)
 }
-# The uninstaller goes on in a copy of itself, so wait for what it does last.
+# The uninstaller goes on in a copy of itself, so wait for what it does last:
+# it takes the start with Windows away after the folder.
 function Uninstall {
     Start-Process "$app\uninstall.exe" (@("/S") + $args)
     foreach ($try in 1..120) {
-        if (-not (Test-Path $app)) { return }
+        if (-not (Test-Path $app) -and -not (Starts-With-Windows)) { return }
         Start-Sleep 1
     }
-    throw "still there: $(Get-ChildItem $app -Name)"
+    throw "still there: $(Get-ChildItem $app -Name -ErrorAction SilentlyContinue); starts with Windows: $(Starts-With-Windows)"
 }
 function Jve {
     & "$app\jve.exe" @args | Out-Host
