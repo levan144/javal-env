@@ -2509,7 +2509,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "javal-env-app"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "javal-env-core",
  "serde",
@@ -2527,7 +2527,7 @@ dependencies = [
 
 [[package]]
 name = "javal-env-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2549,7 +2549,7 @@ dependencies = [
 
 [[package]]
 name = "javal-env-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -2566,7 +2566,7 @@ dependencies = [
 
 [[package]]
 name = "javal-env-daemon"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2607,7 +2607,7 @@ dependencies = [
 
 [[package]]
 name = "javal-env-helper"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "javal-env-core",
@@ -2622,7 +2622,7 @@ dependencies = [
 
 [[package]]
 name = "javal-env-mcp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "javal-env-core",
  "javal-env-daemon",
@@ -2636,7 +2636,7 @@ dependencies = [
 
 [[package]]
 name = "javal-env-shim"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "javal-env-core",
  "tempfile",
@@ -2645,7 +2645,7 @@ dependencies = [
 
 [[package]]
 name = "javal-env-wasm"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "javal-env-core",
