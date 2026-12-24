@@ -6,7 +6,7 @@ members = ["crates/core", "crates/daemon", "crates/cli", "crates/shim", "crates/
 exclude = ["crates/wasm/tests/guest"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -15,9 +15,9 @@ homepage = "https://env.javal.ge"
 authors = ["Javal"]
 
 [workspace.dependencies]
-javal-env-core = { path = "crates/core", version = "0.2.0" }
-javal-env-mcp = { path = "crates/mcp", version = "0.2.0" }
-javal-env-wasm = { path = "crates/wasm", version = "0.2.0" }
+javal-env-core = { path = "crates/core", version = "0.2.1" }
+javal-env-mcp = { path = "crates/mcp", version = "0.2.1" }
+javal-env-wasm = { path = "crates/wasm", version = "0.2.1" }
 anyhow = "1"
 cap-std = "4"
 clap = { version = "4.5", features = ["derive", "env"] }
