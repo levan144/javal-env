@@ -198,8 +198,12 @@ async fn pools_follow_sites() {
             .starts_with(paths.versions_dir().join("php/8.3.14"))
     );
 
+    // An installed version that no site uses is listed too.
+    exe(&paths.versions_dir().join("php").join("8.2.1"), "php-cgi");
     let r = call(&state, method::SERVICES_LIST, Value::Null).await;
     let list: ServicesResult = serde_json::from_value(r.result.expect("list")).expect("list");
+    let unused = list.services.iter().find(|s| s.name == "php-8.2");
+    assert_eq!(unused.expect("unused pool").status, "stopped");
     let pool = list
         .services
         .iter()

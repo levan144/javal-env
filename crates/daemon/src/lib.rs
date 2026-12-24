@@ -477,17 +477,27 @@ async fn handle(req: Request, state: &State) -> Response {
                 let _guard = state.changes.lock().await;
                 let paths = state.paths.clone();
                 let shim = state.shim_exe.clone();
-                let tool = p.tool.clone();
                 let r = blocking(move || {
                     let r = installer::install(&paths, &p.tool, p.version.as_deref())?;
                     modules::sync_shims_or_warn(&paths, shim.as_deref());
-                    Ok(r)
+                    let off = modules::off_module(&paths, &p.tool)?;
+                    Ok((r, off))
                 })
                 .await;
-                if r.is_ok() {
-                    sites_after_tool_change(state, &tool).await;
+                match r {
+                    // Who installs it wants to use it.
+                    Ok((mut r, Some(module))) => {
+                        switch_module(state, module, true).await.and_then(|_| {
+                            r.turned_on = true;
+                            to_value(r)
+                        })
+                    }
+                    Ok((r, None)) => {
+                        sites_after_tool_change(state, &r.installed.tool).await;
+                        to_value(r)
+                    }
+                    Err(e) => Err(e),
                 }
-                r.and_then(to_value)
             }
             Err(e) => Err(e),
         },
@@ -540,41 +550,7 @@ async fn handle(req: Request, state: &State) -> Response {
             match params::<ModuleParams>(req.params) {
                 Ok(p) => {
                     let _guard = state.changes.lock().await;
-                    let paths = state.paths.clone();
-                    let shim = state.shim_exe.clone();
-                    let r = blocking(move || {
-                        modules::set_enabled(&paths, shim.as_deref(), &p.module, on)
-                    })
-                    .await;
-                    // A module that is off runs no services.
-                    if let Ok(m) = &r
-                        && !on
-                    {
-                        for s in services::of_module(&state.paths, &m.id) {
-                            state.supervisor.stop(&s).await;
-                        }
-                        // PHP pools need both PHP and a web server.
-                        if m.tool == "php" || SITE_SERVERS.contains(&m.tool.as_str()) {
-                            for p in sync_pools(state, None).await {
-                                warn!(problem = %p, "PHP pools after turning a module off");
-                            }
-                        }
-                    }
-                    if let Ok(m) = &r {
-                        // The proxy lets go of 80/443 when no server is left,
-                        // and wakes an on-demand one that is back.
-                        if SITE_SERVERS.contains(&m.tool.as_str()) {
-                            for p in sync_proxy(state).await {
-                                warn!(problem = %p, "front proxy after a module change");
-                            }
-                        }
-                        sites_after_tool_change(state, &m.tool).await;
-                        // Its web pages gain or lose their names.
-                        if !m.web.is_empty() {
-                            web_pages_changed(state).await;
-                        }
-                    }
-                    r.and_then(to_value)
+                    switch_module(state, p.module, on).await.and_then(to_value)
                 }
                 Err(e) => Err(e),
             }
@@ -1591,6 +1567,43 @@ async fn sites_after_tool_change(state: &State, tool: &str) {
             warn!(problem = %w, "hosts after a phpMyAdmin change");
         }
     }
+}
+
+/// Turn a module on or off, with everything that follows from it. Call with
+/// the change lock held.
+async fn switch_module(
+    state: &State,
+    module: String,
+    on: bool,
+) -> Result<javal_env_core::rpc::ModuleInfo, RpcError> {
+    let paths = state.paths.clone();
+    let shim = state.shim_exe.clone();
+    let m = blocking(move || modules::set_enabled(&paths, shim.as_deref(), &module, on)).await?;
+    // A module that is off runs no services.
+    if !on {
+        for s in services::of_module(&state.paths, &m.id) {
+            state.supervisor.stop(&s).await;
+        }
+        // PHP pools need both PHP and a web server.
+        if m.tool == "php" || SITE_SERVERS.contains(&m.tool.as_str()) {
+            for p in sync_pools(state, None).await {
+                warn!(problem = %p, "PHP pools after turning a module off");
+            }
+        }
+    }
+    // The proxy lets go of 80/443 when no server is left, and wakes an
+    // on-demand one that is back.
+    if SITE_SERVERS.contains(&m.tool.as_str()) {
+        for p in sync_proxy(state).await {
+            warn!(problem = %p, "front proxy after a module change");
+        }
+    }
+    sites_after_tool_change(state, &m.tool).await;
+    // Its web pages gain or lose their names.
+    if !m.web.is_empty() {
+        web_pages_changed(state).await;
+    }
+    Ok(m)
 }
 
 /// The module web pages now; empty when they cannot be read.

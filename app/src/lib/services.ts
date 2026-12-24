@@ -99,6 +99,7 @@ export function stateText(m: Model, s: ServiceInfo): string {
       return "Asleep, wakes when needed";
     case "stopped":
       if (m.startErrors[s.name]) return "Could not start";
+      if (isPool(s.name)) return "Stopped, starts with a site that uses it";
       return s.version ? "Stopped" : "Not installed";
   }
 }

@@ -108,9 +108,8 @@
     void run(m, "Installing", async () => {
       const d = await daemon();
       const r = await d.call<InstallResult>("versions.install", { tool: m.tool, version });
-      return r.downloaded
-        ? `${m.name} ${r.version} installed`
-        : `${m.name} ${r.version} was already installed`;
+      const done = r.downloaded ? "installed" : "was already installed";
+      return `${m.name} ${r.version} ${done}${r.turned_on ? " and turned on" : ""}`;
     });
   }
 
@@ -133,8 +132,8 @@
   <header>
     <h1 class="title">Modules</h1>
     <p class="mt-1.5 text-soft">
-      Turn on what you use and install the versions you need. Modules that are off take no memory and
-      leave the sidebar alone.
+      Install what you use, in the versions you need. Turn off what you don't: it then takes no memory
+      and leaves the sidebar alone.
     </p>
   </header>
 

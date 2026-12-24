@@ -396,6 +396,9 @@ pub struct InstallResult {
     pub installed: InstalledVersion,
     /// `false` when that exact version was already installed.
     pub downloaded: bool,
+    /// The tool's module was off and is on now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub turned_on: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

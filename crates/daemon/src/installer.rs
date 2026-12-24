@@ -283,7 +283,6 @@ pub fn install(paths: &Paths, tool: &str, request: Option<&str>) -> Result<Insta
     let req_text = request.unwrap_or("latest");
     let req = VersionRequest::parse(req_text)
         .ok_or_else(|| InstallError::Invalid(format!("invalid version `{req_text}`")))?;
-    crate::modules::require_enabled(paths, tool)?;
     let (index, base) = load_index_for(paths, tool)?;
     let platform = current_platform();
     let (entry, artifact) = index.find(tool, &req, &platform).ok_or_else(|| {
@@ -302,6 +301,7 @@ pub fn install(paths: &Paths, tool: &str, request: Option<&str>) -> Result<Insta
         return Ok(InstallResult {
             installed,
             downloaded: false,
+            turned_on: false,
         });
     }
 
@@ -333,6 +333,7 @@ pub fn install(paths: &Paths, tool: &str, request: Option<&str>) -> Result<Insta
     Ok(InstallResult {
         installed,
         downloaded: true,
+        turned_on: false,
     })
 }
 

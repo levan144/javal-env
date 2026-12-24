@@ -158,9 +158,9 @@ fn site_pool(paths: &Paths, site: &Site, installed: &[String], n: u16) -> Option
     pool_for(paths, &v, installed, n)
 }
 
-/// Every site server, for [`needed_pools`] when the caller does not care
-/// which ones run.
-pub fn all_servers() -> Vec<String> {
+/// Every site server, for [`needed_pools`].
+#[cfg(test)]
+fn all_servers() -> Vec<String> {
     site::SERVERS.iter().map(|s| (*s).to_owned()).collect()
 }
 

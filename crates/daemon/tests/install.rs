@@ -9,8 +9,7 @@ use javal_env_core::ipc::{Endpoint, Listener, connect};
 use javal_env_core::paths::Paths;
 use javal_env_core::registry::{current_platform, sign};
 use javal_env_core::rpc::{
-    AvailableResult, InstallResult, InstalledResult, ModuleInfo, ModulesResult, NewestResult, code,
-    method,
+    AvailableResult, InstallResult, InstalledResult, ModulesResult, NewestResult, code, method,
 };
 use javal_env_daemon::installer::{INSTALL_RECORD, sweep_tmp};
 use javal_env_daemon::{State, serve, update};
@@ -271,32 +270,33 @@ async fn install_list_remove_and_guards() {
         .count();
     assert_eq!(leftovers, 0, "staging folders must be cleaned up");
 
-    // A tool whose module is off cannot be installed until it is enabled.
-    let err = c
-        .call(method::VERSIONS_INSTALL, json!({ "tool": "mysql" }))
-        .await
-        .expect_err("module off");
-    assert!(
-        err.to_string().contains(&code::MODULE_DISABLED.to_string()),
-        "{err}"
-    );
-    let m: ModuleInfo = c
-        .call_as(method::MODULES_ENABLE, json!({ "module": "mysql" }))
-        .await
-        .expect("enable");
-    assert!(m.enabled);
-    c.call_as::<InstallResult>(method::VERSIONS_INSTALL, json!({ "tool": "mysql" }))
-        .await
-        .expect("install mysql");
+    // Installing a tool turns its module on. A failed install does not.
+    c.call(
+        method::VERSIONS_INSTALL,
+        json!({ "tool": "mysql", "version": "1" }),
+    )
+    .await
+    .expect_err("no such version");
     let mods: ModulesResult = c
         .call_as(method::MODULES_LIST, Value::Null)
         .await
         .expect("list");
-    let mysql = mods
-        .modules
-        .iter()
-        .find(|m| m.tool == "mysql")
-        .expect("mysql");
+    let mysql = mods.modules.iter().find(|m| m.tool == "mysql");
+    assert!(!mysql.expect("mysql").enabled);
+    for (downloaded, turned_on) in [(true, true), (false, false)] {
+        let r: InstallResult = c
+            .call_as(method::VERSIONS_INSTALL, json!({ "tool": "mysql" }))
+            .await
+            .expect("install mysql");
+        assert_eq!((r.downloaded, r.turned_on), (downloaded, turned_on));
+    }
+    let mods: ModulesResult = c
+        .call_as(method::MODULES_LIST, Value::Null)
+        .await
+        .expect("list");
+    let mysql = mods.modules.iter().find(|m| m.tool == "mysql");
+    let mysql = mysql.expect("mysql");
+    assert!(mysql.enabled);
     assert_eq!(mysql.installed, vec!["8.4.3"]);
     let map = javal_env_core::module::read_shim_map(&javal_env_core::module::shim_map_path(&paths));
     assert_eq!(map.get("mysqld").map(|t| t.tool.as_str()), Some("mysql"));

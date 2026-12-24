@@ -120,6 +120,15 @@ pub fn require_enabled(paths: &Paths, tool: &str) -> Result<()> {
     }
 }
 
+/// The id of the module `tool` belongs to, when it is off.
+pub fn off_module(paths: &Paths, tool: &str) -> Result<Option<String>> {
+    let enabled = load_config(paths)?.enabled_modules();
+    Ok(catalog(paths)?
+        .for_tool(tool)
+        .filter(|m| !enabled.contains(&m.id))
+        .map(|m| m.id.clone()))
+}
+
 /// Turn a module on or off, save `config.toml` and update the shims.
 pub fn set_enabled(
     paths: &Paths,

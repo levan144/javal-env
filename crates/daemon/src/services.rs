@@ -213,13 +213,10 @@ pub async fn list(paths: &Paths, sup: &Supervisor) -> Result<Vec<ServiceInfo>> {
     Ok(out)
 }
 
-/// Pools that sites need plus any that run anyway (started by hand).
+/// The pool of every installed PHP version, used by a site or not, plus any
+/// that still runs without its files.
 async fn visible_pools(paths: &Paths, sup: &Supervisor) -> Result<Vec<Pool>> {
-    // A broken site file must not hide every other service.
-    let mut pools = sites::needed_pools(paths, &sites::all_servers()).unwrap_or_else(|e| {
-        tracing::warn!(error = %e, "cannot read sites; listing running PHP pools only");
-        Vec::new()
-    });
+    let mut pools = sites::all_pools(paths)?;
     for name in sup.names().await {
         if let Some(pool) = pool_of_worker(&name)
             && !pools.iter().any(|p| p.name == pool)
