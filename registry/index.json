@@ -3,13 +3,13 @@
   "serial": 1,
   "expires": 4102444800,
   "app": {
-    "version": "0.2.0",
-    "url": "https://github.com/levan144/javal-env/releases/tag/v0.2.0",
+    "version": "0.2.1",
+    "url": "https://github.com/levan144/javal-env/releases/tag/v0.2.1",
     "platforms": {
       "windows-x86_64": {
-        "url": "https://github.com/levan144/javal-env/releases/download/v0.2.0/Javal-Env_0.2.0_x64-setup.exe",
-        "sha256": "6debf9b90e9264aaf7d04c4daf4a0d3eb0231876955afc77bc2d044b3f27e48e",
-        "size": 9664057,
+        "url": "https://github.com/levan144/javal-env/releases/download/v0.2.1/Javal-Env_0.2.1_x64-setup.exe",
+        "sha256": "f5344233321aa323ae4c76e6f72132a42cab49ed9cc2e154d7b941a39ab503e7",
+        "size": 9574446,
         "format": "file"
       }
     }
