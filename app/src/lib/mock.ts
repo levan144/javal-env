@@ -585,7 +585,11 @@ export function mockTransport(): Transport {
       await new Promise((r) => setTimeout(r, 1500));
       const downloaded = !m.installed.includes(version);
       if (downloaded) m.installed = [...m.installed, version].sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-      return { tool: p.tool, version, path: "", downloaded };
+      const turned_on = !m.enabled;
+      if (turned_on) setModule(m.id, true);
+      const minor = `php-${version.split(".", 2).join(".")}`;
+      if (p.tool === "php" && !services.some((s) => s.name === minor)) services.push(service(minor, "stopped", version, []));
+      return { tool: p.tool, version, path: "", downloaded, turned_on };
     },
     "versions.remove": (p) => {
       const m = moduleFor(p.tool);

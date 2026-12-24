@@ -264,6 +264,8 @@ export interface AvailableResult {
 
 export interface InstallResult extends InstalledVersion {
   downloaded: boolean;
+  /** Its module was off and is on now. */
+  turned_on?: boolean;
 }
 
 export interface DbCredentials {

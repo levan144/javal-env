@@ -786,6 +786,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     r.installed.tool, r.installed.version
                 );
             }
+            if r.turned_on && !cli.json {
+                println!("its module was off and is on now");
+            }
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Uninstall { tool, version } => {

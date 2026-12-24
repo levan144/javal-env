@@ -82,6 +82,7 @@ describe("services", () => {
     expect(stateText(m, svc("mariadb", "running", { ports: [3307] }))).toBe("Running on port 3307");
     expect(stateText(m, svc("mailpit", "running", { ports: [1025, 8025] }))).toBe("Running on ports 1025, 8025");
     expect(stateText(m, svc("php-8.3", "running", { ports: [1, 2] }))).toBe("Running, 2 workers");
+    expect(stateText(m, svc("php-8.4", "stopped"))).toBe("Stopped, starts with a site that uses it");
     expect(stateText(m, svc("nginx", "stopped", { version: undefined }))).toBe("Not installed");
     m.startErrors.nginx = "port 80 is in use";
     expect(stateText(m, svc("nginx", "stopped"))).toBe("Could not start");

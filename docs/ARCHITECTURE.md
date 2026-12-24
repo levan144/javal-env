@@ -171,7 +171,8 @@ translations (`[description] en = "..." ka = "..."`).
 
 `config.toml` `[modules] enabled` lists the modules that are on; without it PHP, Nginx and
 MariaDB are on. The daemon edits only that key and keeps comments. A module that is off
-keeps its installed versions, has no shims and cannot install new versions (`-32004`).
+keeps its installed versions and has no shims; its services do not start (`-32004`).
+`versions.install` turns the module of the tool on and says so (`turned_on`).
 Services join manifests in Phase 2.
 
 Shims are derived state, rebuilt at daemon start and after every install, removal or
@@ -776,8 +777,9 @@ turned off. While the PHP module is off, PHP sites are written with the "no PHP"
 daemon waits until the pool ports listen (a bounded check of at most 5 s during start, not
 background polling). A pool starts all or nothing; a pool that cannot start is reported as a
 warning (on the `services.start` result or the `sites.*` result) and never keeps Nginx or
-the other pools down. A broken site file is a warning in `services.list` too, not an error. `services.list` shows one entry per pool; `jve start php-8.2` starts a pool
-by hand. Service names starting with `php-` are reserved for pools.
+the other pools down. `services.list` shows one entry per installed PHP version, used by a
+site or not; `jve start php-8.2` starts a pool by hand. Service names starting with `php-`
+are reserved for pools.
 
 ### Built-in sites (phpMyAdmin)
 

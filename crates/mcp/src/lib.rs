@@ -1782,7 +1782,7 @@ impl JavalEnvMcp {
     }
 
     #[tool(
-        description = "Download, verify (signed registry) and install a version of a tool. Can take minutes.",
+        description = "Download, verify (signed registry) and install a version of a tool, and turn its module on. Can take minutes.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,

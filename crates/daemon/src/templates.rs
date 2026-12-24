@@ -100,7 +100,7 @@ fn missing(paths: &Paths, t: &SiteTemplate) -> Result<Vec<String>> {
 fn how_to_get(paths: &Paths, tool: &str) -> String {
     let known = modules::catalog(paths).is_ok_and(|c| c.for_tool(tool).is_some());
     if known {
-        format!("Run `jve enable {tool}` and `jve install {tool}`")
+        format!("Run `jve install {tool}`")
     } else {
         format!(
             "It is a plugin: run `jve plugin install ge.javal.env.{tool}` and `jve install {tool}`"

@@ -74,8 +74,9 @@ are on by default.
 
 ```sh
 jve modules              # on/off, category and installed versions
-jve enable postgresql    # creates shims once a version is installed
+jve install postgresql   # installs it and switches its module on
 jve disable apache       # removes shims; installed versions stay
+jve enable apache        # on again
 ```
 
 ### Services
@@ -158,7 +159,6 @@ Import only files you trust: SQL written for harm can do anything on the server.
 ### PostgreSQL
 
 ```sh
-jve enable postgresql
 jve install postgresql
 jve start postgresql   # first start creates the data folder
 jve db postgresql
@@ -173,7 +173,6 @@ settings go in `services\postgresql\conf.d\custom.conf` under the data folder.
 ### phpMyAdmin
 
 ```sh
-jve enable phpmyadmin
 jve install phpmyadmin
 jve install php
 jve start mariadb
@@ -210,7 +209,6 @@ daemon owns ports 80 and 443 and passes each site to its server, so every site h
 URL:
 
 ```sh
-jve enable apache
 jve install apache
 jve site add legacy C:\www\legacy --php 7.4 --server apache   # http://legacy.test/
 jve start apache
