@@ -204,6 +204,30 @@ async fn pools_follow_sites() {
     let list: ServicesResult = serde_json::from_value(r.result.expect("list")).expect("list");
     let unused = list.services.iter().find(|s| s.name == "php-8.2");
     assert_eq!(unused.expect("unused pool").status, "stopped");
+    // Started by hand, it is listed as it runs, also once a newer patch is
+    // installed.
+    let start = json!({"service": "php-8.2"});
+    let r = call(&state, method::SERVICES_START, start.clone()).await;
+    assert!(r.error.is_none(), "{r:?}");
+    exe(&paths.versions_dir().join("php").join("8.2.5"), "php-cgi");
+    let r = call(&state, method::SERVICES_LIST, Value::Null).await;
+    let by_hand: ServicesResult = serde_json::from_value(r.result.expect("list")).expect("list");
+    let by_hand = by_hand.services.iter().find(|s| s.name == "php-8.2");
+    let by_hand = by_hand.expect("pool by hand");
+    assert_eq!(by_hand.status, "running");
+    assert_eq!(by_hand.version.as_deref(), Some("8.2.1"));
+    let r = call(&state, method::SERVICES_STOP, start).await;
+    assert!(r.error.is_none(), "{r:?}");
+    // Clients that follow services hear when a version comes or goes.
+    let mut changes = state.supervisor().subscribe();
+    let r = call(
+        &state,
+        method::VERSIONS_REMOVE,
+        json!({"tool": "php", "version": "8.2.1"}),
+    )
+    .await;
+    assert!(r.error.is_none(), "{r:?}");
+    assert_eq!(changes.recv().await.expect("change"), "");
     let pool = list
         .services
         .iter()

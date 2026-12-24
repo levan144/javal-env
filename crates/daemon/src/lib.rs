@@ -44,15 +44,16 @@ use javal_env_core::ipc::{IpcError, Listener, ServerStream, read_message, write_
 use javal_env_core::paths::Paths;
 use javal_env_core::rpc::{
     DbCreateParams, DbExportParams, DbImportParams, DbPasswordParams, Event, Id, InstallParams,
-    InstalledResult, LogsParams, LogsResult, METRICS_INTERVAL_MS, MetricsHistoryParams,
-    MetricsHistoryResult, ModuleParams, ModuleSettingsPatch, ModulesResult, NewestParams,
-    Notification, OnDemandParams, PhpInfo, PhpResult, PhpSetParams, PingResult, PluginIdParams,
-    PluginInstallLocalParams, PluginInstallParams, PluginRemoveParams, PluginSourceAddParams,
-    PluginSourceRemoveParams, PluginSourcesResult, PluginsResult, ProxyStatus, RemoveParams,
-    Request, Response, RpcError, RunActionParams, ServiceParams, ServiceVersionParams,
-    ServicesResult, SettingsPatch, SiteAddParams, SiteConfig, SiteCreateParams, SiteDetectParams,
-    SiteInfo, SiteParams, SiteRemoved, SiteRoutesParams, SiteRulesParams, SiteUpdateParams,
-    SitesResult, StatusResult, ToolFilter, TopicsParams, TopicsResult, code, method,
+    InstallResult, InstalledResult, LogsParams, LogsResult, METRICS_INTERVAL_MS,
+    MetricsHistoryParams, MetricsHistoryResult, ModuleParams, ModuleSettingsPatch, ModulesResult,
+    NewestParams, Notification, OnDemandParams, PhpInfo, PhpResult, PhpSetParams, PingResult,
+    PluginIdParams, PluginInstallLocalParams, PluginInstallParams, PluginRemoveParams,
+    PluginSourceAddParams, PluginSourceRemoveParams, PluginSourcesResult, PluginsResult,
+    ProxyStatus, RemoveParams, Request, Response, RpcError, RunActionParams, ServiceParams,
+    ServiceVersionParams, ServicesResult, SettingsPatch, SiteAddParams, SiteConfig,
+    SiteCreateParams, SiteDetectParams, SiteInfo, SiteParams, SiteRemoved, SiteRoutesParams,
+    SiteRulesParams, SiteUpdateParams, SitesResult, StatusResult, ToolFilter, TopicsParams,
+    TopicsResult, code, method,
 };
 use javal_env_core::site;
 use plugin_code::Preparation;
@@ -480,22 +481,11 @@ async fn handle(req: Request, state: &State) -> Response {
                 let r = blocking(move || {
                     let r = installer::install(&paths, &p.tool, p.version.as_deref())?;
                     modules::sync_shims_or_warn(&paths, shim.as_deref());
-                    let off = modules::off_module(&paths, &p.tool)?;
-                    Ok((r, off))
+                    Ok(r)
                 })
                 .await;
                 match r {
-                    // Who installs it wants to use it.
-                    Ok((mut r, Some(module))) => {
-                        switch_module(state, module, true).await.and_then(|_| {
-                            r.turned_on = true;
-                            to_value(r)
-                        })
-                    }
-                    Ok((r, None)) => {
-                        sites_after_tool_change(state, &r.installed.tool).await;
-                        to_value(r)
-                    }
+                    Ok(r) => turn_on_installed(state, r).await.and_then(to_value),
                     Err(e) => Err(e),
                 }
             }
@@ -533,7 +523,7 @@ async fn handle(req: Request, state: &State) -> Response {
                 })
                 .await;
                 if r.is_ok() {
-                    sites_after_tool_change(state, &tool).await;
+                    after_tool_change(state, &tool).await;
                 }
                 r.map(|()| Value::Null)
             }
@@ -1554,12 +1544,11 @@ async fn sync_pools(state: &State, starting: Option<&str>) -> Vec<String> {
 /// PHP sites answer 503 until their PHP is installed), write the sites
 /// again and update the hosts file. Problems are logged; the change itself
 /// already happened.
-async fn sites_after_tool_change(state: &State, tool: &str) {
-    if tool != phpmyadmin::NAME && tool != "php" {
-        return;
-    }
-    for p in apply_sites(state).await {
-        warn!(problem = %p, tool, "sites after a tool change");
+async fn after_tool_change(state: &State, tool: &str) {
+    if tool == phpmyadmin::NAME || tool == "php" {
+        for p in apply_sites(state).await {
+            warn!(problem = %p, tool, "sites after a tool change");
+        }
     }
     if tool == phpmyadmin::NAME {
         let st = hosts::sync(&state.paths, &state.helper()).await;
@@ -1567,6 +1556,8 @@ async fn sites_after_tool_change(state: &State, tool: &str) {
             warn!(problem = %w, "hosts after a phpMyAdmin change");
         }
     }
+    // Last, so that the list they get is the final one.
+    state.supervisor.notify_list();
 }
 
 /// Turn a module on or off, with everything that follows from it. Call with
@@ -1598,12 +1589,37 @@ async fn switch_module(
             warn!(problem = %p, "front proxy after a module change");
         }
     }
-    sites_after_tool_change(state, &m.tool).await;
+    after_tool_change(state, &m.tool).await;
     // Its web pages gain or lose their names.
     if !m.web.is_empty() {
         web_pages_changed(state).await;
     }
     Ok(m)
+}
+
+/// Who installs a tool wants to use it: turn its module on when it is off.
+async fn turn_on_installed(state: &State, mut r: InstallResult) -> Result<InstallResult, RpcError> {
+    let paths = state.paths.clone();
+    let tool = r.installed.tool.clone();
+    let turned_on = match blocking(move || modules::off_module(&paths, &tool)).await {
+        Ok(Some(module)) => switch_module(state, module, true).await.map(|_| true),
+        Ok(None) => Ok(false),
+        Err(e) => Err(e),
+    };
+    match turned_on {
+        // The switch did the rest already.
+        Ok(true) => r.turned_on = true,
+        Ok(false) => after_tool_change(state, &r.installed.tool).await,
+        Err(mut e) => {
+            state.supervisor.notify_list();
+            e.message = format!(
+                "{} {} is installed, but its module could not be turned on: {}",
+                r.installed.tool, r.installed.version, e.message
+            );
+            return Err(e);
+        }
+    }
+    Ok(r)
 }
 
 /// The module web pages now; empty when they cannot be read.

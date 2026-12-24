@@ -314,6 +314,12 @@ impl Supervisor {
         let _ = self.events.send(name.to_owned());
     }
 
+    /// Tell subscribers that services came or went. No service has an empty
+    /// name, so they are told to list services again.
+    pub fn notify_list(&self) {
+        self.notify("");
+    }
+
     /// CPU and memory of every service with live processes.
     pub async fn usage(&self) -> Vec<(String, Usage)> {
         let groups: Vec<(String, Arc<Group>)> = {
